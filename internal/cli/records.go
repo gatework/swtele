@@ -95,7 +95,10 @@ func (a *app) diffCmd() *cobra.Command {
 			if len(kinds) > 0 {
 				changes = slices.DeleteFunc(changes, func(c delta.Change) bool { return !slices.Contains(kinds, string(c.Kind)) })
 			}
-			if len(changes) == 0 && !a.json {
+			if changes == nil {
+				changes = []delta.Change{}
+			}
+			if len(changes) == 0 && a.outputFormat(o.format) == "table" {
 				fmt.Fprintf(a.out(), "%s → %s：无变化\n", fromB, toB)
 				return nil
 			}

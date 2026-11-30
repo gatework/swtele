@@ -38,13 +38,17 @@ func (o *outFlags) add(cmd *cobra.Command, limit int) {
 
 var errFormat = errors.New("cli: unknown format")
 
+func (a *app) outputFormat(format string) string {
+	if a.json {
+		return "json"
+	}
+	return format
+}
+
 // emit renders t in the chosen format. data is what JSON prints (rows of
 // the model, English enums); notes follow a table.
 func (a *app) emit(o *outFlags, title string, t *report.Table, data any, notes ...string) error {
-	format := o.format
-	if a.json {
-		format = "json"
-	}
+	format := a.outputFormat(o.format)
 	if o.sort != "" {
 		if err := sortTable(t, o.sort, o.desc); err != nil {
 			return err

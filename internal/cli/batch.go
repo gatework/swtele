@@ -86,6 +86,9 @@ func (a *app) rebuildCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if a.json {
+				return term.WriteJSON(a.out(), res)
+			}
 			fmt.Fprintf(a.out(), "由 %s 的来源重建为批次 %s：解析 %d 台设备\n", v.Manifest.Batch, res.Manifest.Batch, res.Decoded)
 			return nil
 		},
@@ -112,17 +115,19 @@ func (a *app) reportCmd() *cobra.Command {
 				return err
 			}
 			doc := summary(s, res, floor)
-			switch format {
+			switch a.outputFormat(format) {
 			case "markdown", "md":
 				return report.Markdown(a.out(), doc)
 			case "json":
 				return report.JSON(a.out(), doc)
-			default:
+			case "text", "table":
 				return report.Text(a.out(), doc)
+			default:
+				return fmt.Errorf("%w: %s", errFormat, format)
 			}
 		},
 	}
-	cmd.Flags().StringVar(&format, "format", "text", flagFormat)
+	cmd.Flags().StringVar(&format, "format", "text", "报告格式：text、json、markdown")
 	cmd.Flags().StringVar(&sev, "severity", "", flagSev)
 	return cmd
 }

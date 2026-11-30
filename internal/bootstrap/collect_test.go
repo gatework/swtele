@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/expect/record"
 	"github.com/gatework/netops/assess"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/capture"
@@ -76,7 +77,7 @@ func TestCollect(t *testing.T) {
 	fd := &fakeDialer{}
 	sw := device.Device{ID: "sw1", Name: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}
 	fw := device.Device{ID: "fw1", Name: "fw1", Mgmt: netip.MustParseAddr("192.0.2.2"), Platform: "fortinet"}
-	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw, fw}, raw: raw, rawDir: rawDir, dialer: fd, workers: 2, timeout: time.Minute}
+	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw, fw}, raw: raw, rawDir: rawDir, liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
 
 	st, err := store.Open(data)
 	if err != nil {
@@ -107,7 +108,7 @@ func TestCollectWithoutCredentials(t *testing.T) {
 	t.Parallel()
 	fd := &fakeDialer{}
 	sw := device.Device{ID: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}
-	c := &collector{creds: credential.Env{Environ: map[string]string{}}, inv: []device.Device{sw}, dialer: fd}
+	c := &collector{creds: credential.Env{Environ: map[string]string{}}, inv: []device.Device{sw}, liveDialer: func() (ops.Dialer, error) { return fd, nil }}
 	if _, err := c.Collect(t.Context(), nil); !errors.Is(err, ErrNoCredentials) || len(fd.asked) != 0 {
 		t.Fatalf("err %v, asked %d commands", err, len(fd.asked))
 	}
@@ -166,7 +167,7 @@ func TestRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	fd := &fakeDialer{own: map[string]string{"display cpu-usage": "Slot 1 CPU 0 CPU usage:\n     55% in last 5 seconds\n     50% in last 1 minute\n     45% in last 5 minutes\n"}}
-	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw1, sw2}, raw: raw, rawDir: rawDir, dialer: fd, workers: 2, timeout: time.Minute}
+	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw1, sw2}, raw: raw, rawDir: rawDir, liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
 	st, err := store.Open(data)
 	if err != nil {
 		t.Fatal(err)
@@ -220,5 +221,16 @@ func TestRefresh(t *testing.T) {
 	again, same, err := app.Refresh(t.Context(), nv, workflow.RefreshRequest{Devices: []*swtele.Device{d}, Dims: dims, MaxAge: time.Hour})
 	if err != nil || again.Batch != "" || same != nv || len(fd.asked) != 0 || len(again.Fresh) != 1 {
 		t.Errorf("fresh refresh %+v asked %v err %v", again, fd.asked, err)
+	}
+}
+
+func TestCollectorParsesRecordingSettingsOnlyForLiveWork(t *testing.T) {
+	env := map[string]string{"EXPECT_RECORD": "invalid"}
+	c, err := newCollector(Config{}, env, nil, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.liveDialer(); !errors.Is(err, record.ErrConfig) {
+		t.Fatalf("live dialer error = %v", err)
 	}
 }

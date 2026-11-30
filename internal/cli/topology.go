@@ -46,7 +46,7 @@ func (a *app) topologyCmd() *cobra.Command {
 			}
 			all := s.q.Links(devs)
 			rows := query.Filter(all, query.All(ps...))
-			switch o.format {
+			switch a.outputFormat(o.format) {
 			case "mermaid":
 				fmt.Fprint(a.out(), mermaid(rows))
 				return nil
@@ -171,7 +171,7 @@ func (a *app) discoverCmd() *cobra.Command {
 					rows = append(rows, c)
 				}
 			}
-			if o.format == "yaml" {
+			if a.outputFormat(o.format) == "yaml" {
 				fmt.Fprint(a.out(), inventoryYAML(rows))
 				return nil
 			}

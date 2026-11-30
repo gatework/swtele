@@ -11,13 +11,19 @@ import (
 
 	nboot "github.com/gatework/netops/bootstrap"
 
+	nterm "github.com/gatework/netops/term"
+
 	"github.com/gatework/swtele/internal/cli"
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	home, _ := os.UserHomeDir()
-	code := cli.Run(ctx, os.Args[1:], cli.Env{Stdout: os.Stdout, Stderr: os.Stderr, Environ: nboot.Environ(os.Environ()), Home: home})
+	code := nterm.RunQuiet(ctx, os.Stdin, os.Stderr, run)
 	stop()
 	os.Exit(code)
+}
+
+func run(ctx context.Context) int {
+	home, _ := os.UserHomeDir()
+	return cli.Run(ctx, os.Args[1:], cli.Env{Stdout: os.Stdout, Stderr: os.Stderr, Environ: nboot.Environ(os.Environ()), Home: home})
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/net-connector/transport/ssh"
@@ -46,14 +47,14 @@ type SSH struct {
 // collector collects the profile commands of each device into the raw
 // snapshot store with netops ops.Collect over net-connector sessions.
 type collector struct {
-	creds   credential.Provider
-	inv     []device.Device
-	raw     *nsnap.Store
-	rawDir  string
-	dialer  ops.Dialer
-	workers int
-	timeout time.Duration
-	extra   bool
+	creds      credential.Provider
+	inv        []device.Device
+	raw        *nsnap.Store
+	rawDir     string
+	liveDialer func() (ops.Dialer, error)
+	workers    int
+	timeout    time.Duration
+	extra      bool
 }
 
 var (
@@ -76,15 +77,26 @@ func newCollector(cfg Config, env map[string]string, devices []device.Device, da
 	if err != nil {
 		return nil, fmt.Errorf("%w: ssh: %w", ErrCollect, err)
 	}
-	d, err := connector.NewDialer(connector.Options{
-		Registry: ncvendors.Builtin(), Credentials: creds,
-		Transport: transport.Retrying{Dialer: sshDialer, Retries: cfg.SSH.ConnectRetries},
-		Port:      cfg.SSH.Port, Timeout: duration(cfg.SSH.CommandTimeout, 5*time.Minute),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrCollect, err)
+	liveDialer := func() (ops.Dialer, error) {
+		cfgRecord, err := record.ParseConfig(env)
+		if err != nil {
+			return nil, err
+		}
+		recorder, err := record.New(cfgRecord)
+		if err != nil {
+			return nil, err
+		}
+		d, err := connector.NewDialer(connector.Options{
+			Recorder: recorder, Registry: ncvendors.Builtin(), Credentials: creds,
+			Transport: transport.Retrying{Dialer: sshDialer, Retries: cfg.SSH.ConnectRetries},
+			Port:      cfg.SSH.Port, Timeout: duration(cfg.SSH.CommandTimeout, 5*time.Minute),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrCollect, err)
+		}
+		return d.Port(), nil
 	}
-	return &collector{creds: creds, inv: devices, raw: raw, rawDir: rawDir, dialer: d.Port(), workers: or(cfg.Workers, 16),
+	return &collector{creds: creds, inv: devices, raw: raw, rawDir: rawDir, liveDialer: liveDialer, workers: or(cfg.Workers, 16),
 		timeout: duration(cfg.DeviceTimeout, 15*time.Minute), extra: cfg.ExtraCommands}, nil
 }
 
@@ -160,6 +172,10 @@ func (c *collector) collect(ctx context.Context, targets []device.Device, comman
 			return workflow.CollectResult{}, fmt.Errorf("%w: platform %s", ErrNoCredentials, d.Platform)
 		}
 	}
+	dialer, err := c.liveDialer()
+	if err != nil {
+		return workflow.CollectResult{}, fmt.Errorf("%w: %w", ErrCollect, err)
+	}
 	if seed != nil {
 		for _, d := range targets {
 			if _, ok, err := c.raw.Load(ctx, d.Mgmt); err == nil && !ok {
@@ -181,7 +197,7 @@ func (c *collector) collect(ctx context.Context, targets []device.Device, comman
 	}
 	rep, err := ops.Collect(ctx, ops.CollectRequest{
 		Devices: targets, Dimensions: dims, Probes: probes{commands: commands},
-		Dialer: c.dialer, Snapshots: c.raw, Workers: c.workers, Timeout: c.timeout,
+		Dialer: dialer, Snapshots: c.raw, Workers: c.workers, Timeout: c.timeout,
 	})
 	res := workflow.CollectResult{Devices: len(targets)}
 	for _, r := range rep.Results {

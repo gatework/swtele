@@ -3,8 +3,9 @@ module github.com/gatework/swtele
 go 1.26.0
 
 require (
-	github.com/gatework/net-connector v0.10.3
-	github.com/gatework/netops v0.9.0
+	github.com/gatework/expect v0.4.2
+	github.com/gatework/net-connector v0.13.1
+	github.com/gatework/netops v0.10.0
 	github.com/spf13/cobra v1.10.2
 )
 
@@ -13,7 +14,6 @@ require (
 	github.com/charmbracelet/x/ansi v0.11.9 // indirect
 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
-	github.com/gatework/expect v0.2.0 // indirect
 	github.com/gobwas/glob v1.1.0 // indirect
 	github.com/gofrs/flock v0.13.2 // indirect
 	github.com/google/renameio/v2 v2.0.2 // indirect
@@ -22,9 +22,11 @@ require (
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jackc/pgx/v5 v5.13.0 // indirect
 	github.com/joho/godotenv v1.5.1 // indirect
+	github.com/kr/fs v0.1.0 // indirect
 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
 	github.com/mattn/go-runewidth v0.0.27 // indirect
 	github.com/muesli/cancelreader v0.2.2 // indirect
+	github.com/pkg/sftp v1.13.12 // indirect
 	github.com/saintfish/chardet v0.0.0-20230101081208-5e3ef4b5456d // indirect
 	github.com/sirikothe/gotextfsm v1.2.0 // indirect
 	github.com/skeema/knownhosts v1.3.3 // indirect

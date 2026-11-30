@@ -116,17 +116,48 @@ func (a *app) watchCmd() *cobra.Command {
 				return err
 			}
 			if once {
-				run := s.RunNow(cmd.Context(), j)
-				fmt.Fprintf(a.out(), "%s：%s %v\n", run.Status, run.Summary, run.Codes)
-				return nil
+				return a.writeWatchResult(s.RunNow(cmd.Context(), j))
 			}
-			fmt.Fprintf(a.out(), "按计划 %s 定时采集与评估，Ctrl-C 结束\n", spec)
-			return s.Run(cmd.Context())
+			out := a.out()
+			if a.json {
+				out = cmd.ErrOrStderr()
+			}
+			fmt.Fprintf(out, "按计划 %s 定时采集与评估，Ctrl-C 结束\n", spec)
+			err = s.Run(cmd.Context())
+			if a.json && errors.Is(err, context.Canceled) {
+				if writeErr := term.WriteJSON(a.out(), map[string]any{"job": j.Name, "status": job.StatusCancelled}); writeErr != nil {
+					return writeErr
+				}
+			}
+			return err
 		},
 	}
 	cmd.Flags().StringVar(&every, "every", "", flagEvery)
 	cmd.Flags().BoolVar(&once, "once", false, flagOnce)
 	return cmd
+}
+
+// writeWatchResult reports a single run and maps its status to the command result.
+func (a *app) writeWatchResult(run job.Run) error {
+	var err error
+	if a.json {
+		err = term.WriteJSON(a.out(), run)
+	} else {
+		_, err = fmt.Fprintf(a.out(), "%s：%s %v\n", run.Status, run.Summary, run.Codes)
+	}
+	if err != nil {
+		return err
+	}
+	switch run.Status {
+	case job.StatusSucceeded:
+		return nil
+	case job.StatusCancelled:
+		return context.Canceled
+	case job.StatusFailed:
+		return fmt.Errorf("巡检失败：%v", run.Codes)
+	default:
+		return fmt.Errorf("未知巡检状态：%q", run.Status)
+	}
 }
 
 // bus publishes events to the configured routes (events file, webhook).
