@@ -74,8 +74,10 @@ func endpointDevices(s *session, args []string) []*swtele.Device {
 		for _, g := range append(append([]locate.Gateway(nil), l.Gateways...), l.Seen...) {
 			add(g.Mgmt)
 		}
-		for _, p := range append(append([]locate.Port(nil), l.Access...), l.Path...) {
-			add(p.Mgmt)
+		for _, ports := range [][]locate.Port{l.Access, l.Candidates, l.Path} {
+			for _, p := range ports {
+				add(p.Mgmt)
+			}
 		}
 		if l.Device != "" {
 			add(l.Device)

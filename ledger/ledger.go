@@ -60,7 +60,7 @@ type Ledger struct {
 	arp    map[netip.Addr][]ARPRef
 	arpMAC map[swtele.MAC][]ARPRef
 	macs   map[swtele.MAC][]MACRef
-	ports  map[portKey]int // MAC entries learned per port
+	ports  map[portKey]int // distinct local forwarding MACs per port
 	router map[*swtele.Device]bool
 	// gateway are the devices other devices use as their default gateway.
 	gateway map[*swtele.Device]bool
@@ -147,10 +147,13 @@ func (l *Ledger) Len() int { return len(l.devices) }
 // interfaces, or host name.
 func (l *Ledger) Device(query string) *swtele.Device {
 	if a, err := netip.ParseAddr(strings.TrimSpace(query)); err == nil {
-		return l.byMgmt[a]
+		return l.AddressOwner(a)
 	}
 	return l.byName[NameKey(query)]
 }
+
+// AddressOwner returns the device with ip as a management or interface address.
+func (l *Ledger) AddressOwner(ip netip.Addr) *swtele.Device { return l.byMgmt[ip] }
 
 // Remote resolves the device a neighbor advertisement names: by chassis
 // MAC, then system name, then management address. Link-local management
@@ -183,7 +186,7 @@ func (l *Ledger) ARPByMAC(mac swtele.MAC) []ARPRef { return slices.Clone(l.arpMA
 // MACs returns every forwarding entry for mac across the fleet.
 func (l *Ledger) MACs(mac swtele.MAC) []MACRef { return slices.Clone(l.macs[mac]) }
 
-// PortMACs returns how many forwarding entries d learned on port.
+// PortMACs returns how many distinct local MACs d learned on port across VLANs.
 func (l *Ledger) PortMACs(d *swtele.Device, port string) int {
 	return l.ports[portKey{d, swtele.InterfaceKey(port)}]
 }
@@ -323,10 +326,20 @@ func (l *Ledger) index(d *swtele.Device) {
 			l.arpMAC[e.MAC] = append(l.arpMAC[e.MAC], ref)
 		}
 	}
+	type learnedMAC struct {
+		port string
+		mac  swtele.MAC
+	}
+	seen := map[learnedMAC]bool{}
 	for _, e := range d.L2.MACs {
 		l.macs[e.MAC] = append(l.macs[e.MAC], MACRef{Device: d, Entry: e})
-		if e.Port != "" {
-			l.ports[portKey{d, swtele.InterfaceKey(e.Port)}]++
+		if !e.OnPort() {
+			continue
+		}
+		key := learnedMAC{swtele.InterfaceKey(e.Port), e.MAC}
+		if !seen[key] {
+			seen[key] = true
+			l.ports[portKey{d, key.port}]++
 		}
 	}
 }

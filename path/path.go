@@ -136,6 +136,7 @@ func firstErr(errs ...error) error {
 
 func (t *Tracer) end(loc locate.Location) (end, error) {
 	var e end
+	p, attached := loc.Attachment()
 	switch {
 	case loc.Confidence == locate.Device && len(loc.Access) == 0:
 		d := t.l.Device(loc.Device)
@@ -143,10 +144,9 @@ func (t *Tracer) end(loc locate.Location) (end, error) {
 			return e, fmt.Errorf("%s 是网络设备 %s 的地址，但找不到它的上联口", loc.Query, loc.Device)
 		}
 		e.dev, e.port = d, loc.Interface
-	case len(loc.Access) == 0:
+	case !attached:
 		return e, fmt.Errorf("%s 未定位到接入口（%s）", loc.Query, loc.Confidence)
 	default:
-		p := loc.Access[0]
 		e.dev, e.port, e.vlan = t.l.Device(p.Mgmt), p.Interface, p.VLAN
 		if e.dev == nil {
 			return e, fmt.Errorf("%s 的接入设备 %s 不在台账中", loc.Query, p.Device)

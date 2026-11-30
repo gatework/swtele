@@ -42,7 +42,7 @@ var kindText = map[swtele.Kind]string{
 }
 
 var roleText = map[topology.Role]string{
-	topology.RoleEdge: "接入", topology.RoleInfra: "互联", topology.RoleStack: "堆叠/对等", topology.RoleUnused: "未用",
+	topology.RoleEdge: "接入", topology.RoleInfra: "互联", topology.RoleStack: "堆叠/对等", topology.RoleUnused: "未用", topology.RoleUnknown: "待核实",
 }
 
 var linkText = map[topology.State]string{
@@ -67,7 +67,7 @@ var coverageText = map[evidence.Status]string{
 var levelText = map[swtele.Level]string{swtele.LevelNormal: "正常", swtele.LevelWarn: "预警", swtele.LevelAlarm: "告警"}
 
 var confidenceText = map[locate.Confidence]string{
-	locate.Exact: "精确", locate.Shared: "共享接入口", locate.Ambiguous: "不唯一",
+	locate.Candidate: "接入位置待核实", locate.Exact: "精确", locate.Shared: "共享接入口", locate.Ambiguous: "不唯一",
 	locate.GatewayOnly: "仅网关可见", locate.Unknown: "未找到", locate.Device: "网络设备地址",
 }
 

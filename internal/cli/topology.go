@@ -66,8 +66,7 @@ func (a *app) topologyCmd() *cobra.Command {
 				for _, m := range query.Mismatches(r) {
 					diff = append(diff, mismatchNames[m])
 				}
-				t.Add(r.Link.A.Device.Name(), r.Link.A.Port, peerText(r.Link.B, true), "", linkText[r.Link.State], sp, dash(strings.Join(diff, "、")))
-				t.Rows[len(t.Rows)-1][2], t.Rows[len(t.Rows)-1][3] = peerName(r.Link.B), dash(r.Link.B.Port)
+				t.Add(r.Link.A.Device.Name(), r.Link.A.Port, peerName(r.Link.B), dash(r.Link.B.Port), linkText[r.Link.State], sp, dash(strings.Join(diff, "、")))
 			}
 			return a.emit(&o, "拓扑", t, rows,
 				fmt.Sprintf("%s：双向确认 %d，单向 %d，共享网段 %d，非受管邻居 %d", matched(len(rows), len(all), "条链路"),
@@ -127,11 +126,16 @@ func mermaid(rows []query.LinkRow) string {
 	b.WriteString("graph LR\n")
 	for _, r := range rows {
 		a, z := r.Link.A.Device.Name(), peerName(r.Link.B)
-		style := "---"
-		if r.Link.State != topology.Confirmed {
-			style = "-.-"
+		var style, direction string
+		switch r.Link.State {
+		case topology.Confirmed:
+			style, direction = "---", "↔"
+		case topology.OneWay:
+			style, direction = "-.->", "→"
+		case topology.Shared, topology.Unmanaged:
+			style, direction = "-.-", "–"
 		}
-		fmt.Fprintf(&b, "  %s[\"%s\"] %s|%s ↔ %s| %s[\"%s\"]\n", nodeID(a), a, style, r.Link.A.Port, r.Link.B.Port, nodeID(z), z)
+		fmt.Fprintf(&b, "  %s[\"%s\"] %s|%s %s %s| %s[\"%s\"]\n", nodeID(a), a, style, r.Link.A.Port, direction, r.Link.B.Port, nodeID(z), z)
 	}
 	return b.String()
 }
@@ -144,7 +148,11 @@ func dot(rows []query.LinkRow) string {
 		if r.Link.State != topology.Confirmed {
 			style = "dashed"
 		}
-		fmt.Fprintf(&b, "  %q -- %q [label=%q, style=%s];\n", r.Link.A.Device.Name(), peerName(r.Link.B), r.Link.A.Port+" - "+r.Link.B.Port, style)
+		direction := "none"
+		if r.Link.State == topology.OneWay {
+			direction = "forward"
+		}
+		fmt.Fprintf(&b, "  %q -- %q [label=%q, style=%s, dir=%s];\n", r.Link.A.Device.Name(), peerName(r.Link.B), r.Link.A.Port+" - "+r.Link.B.Port, style, direction)
 	}
 	b.WriteString("}\n")
 	return b.String()
