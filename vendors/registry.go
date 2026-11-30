@@ -45,11 +45,14 @@ var aliases = map[string]string{
 	"cisco_ios": IOS, "cisco_xe": IOS, "ios": IOS,
 }
 
+// OutputReport summarizes the result of dispatching one raw output.
+type OutputReport = clidoc.OutputReport
+
 // Options tune decoding.
 type Options struct {
 	// Location is the zone of device clocks that print no offset.
 	Location *time.Location
-	// OnOutput receives each decoded command's status, for diagnostics.
+	// OnOutput receives a text-free diagnostic for every raw response.
 	OnOutput clidoc.Observer
 }
 

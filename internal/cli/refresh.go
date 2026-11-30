@@ -74,8 +74,10 @@ func endpointDevices(s *session, args []string) []*swtele.Device {
 		for _, g := range append(append([]locate.Gateway(nil), l.Gateways...), l.Seen...) {
 			add(g.Mgmt)
 		}
-		for _, p := range append(append([]locate.Port(nil), l.Access...), l.Path...) {
-			add(p.Mgmt)
+		for _, ports := range [][]locate.Port{l.Access, l.Candidates, l.Path} {
+			for _, p := range ports {
+				add(p.Mgmt)
+			}
 		}
 		if l.Device != "" {
 			add(l.Device)
@@ -120,6 +122,8 @@ func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error 
 	}
 	res, nv, err := s.r.App.Refresh(cmd.Context(), s.v, workflow.RefreshRequest{Devices: targets, Dims: sp.dims, MaxAge: maxAge, Configs: cfg})
 	switch {
+	case errors.Is(err, workflow.ErrNoSource):
+		return fmt.Errorf("无法核验父批次回显，%d 台设备沿用原批次：%w", len(res.Failed), err)
 	case errors.Is(err, workflow.ErrNoRefresher):
 		return errors.New("刷新需要在线采集：请在配置中设置 inventory，并在 ~/.gatework/.env 提供设备凭据")
 	case errors.Is(err, bootstrap.ErrNoCredentials):

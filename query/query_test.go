@@ -156,3 +156,37 @@ func TestEndpoints(t *testing.T) {
 		t.Errorf("join %+v", rows[0])
 	}
 }
+
+func TestPortEvidence(t *testing.T) {
+	t.Parallel()
+	c, d := setup(t)
+	row := func() query.PortRow { return c.Ports([]*swtele.Device{d})[0] }
+	r := row()
+	r.Prev.Counters.CRC = swtele.Opt[uint64]{}
+	r.Prev.Counters.In.Errors = swtele.Some[uint64](43)
+	if g, ok := query.Growth(r); ok {
+		t.Errorf("growth across different or missing counters = %d", g)
+	}
+	r.Prev.Counters.CRC = swtele.Some[uint64](0)
+	if g, ok := query.Growth(r); !ok || g != 50 {
+		t.Errorf("growth from observed zero = %d, %v", g, ok)
+	}
+	d.Collect(swtele.DimCounters, c.Prev.Device("sw1").Observed)
+	if g, ok := query.Growth(row()); ok {
+		t.Errorf("growth at repeated sample time = %d", g)
+	}
+	i := r.Port
+	i.Speed = swtele.Some[uint64](1_000)
+	if u, ok := query.Utilization(i); ok {
+		t.Errorf("utilization without rates = %g", u)
+	}
+	i.Rates.OutBps = swtele.Some(0.)
+	if u, ok := query.Utilization(i); !ok || u != 0 {
+		t.Errorf("observed zero utilization = %g, %v", u, ok)
+	}
+	i.Oper, i.Flap.Never = swtele.StateDown, true
+	d.Config = &swtele.DeviceConfig{Ports: map[string]*swtele.PortConfig{i.Name: {Shutdown: swtele.Some(true)}}}
+	if query.Idle(0)(row()) || !query.Status("admin-down")(row()) {
+		t.Error("configured shutdown port appeared available")
+	}
+}

@@ -57,7 +57,7 @@ func (a *app) trendCmd() *cobra.Command {
 			rows := slices.DeleteFunc(slices.Clone(all), func(x metrics.Series) bool {
 				// A counter that never grew is no trend; neither is a
 				// series that did not worsen every time, with --sustained.
-				return m.Counter() && port == "" && x.Growth() == 0 || sustained && !x.Sustained()
+				return m.Counter() && port == "" && x.Growing() == 0 || sustained && !x.Sustained()
 			})
 			span := fmt.Sprintf("%d 个批次（%s ～ %s）", len(snaps), s.clk.time(snaps[0].At), s.clk.time(snaps[len(snaps)-1].At))
 			if len(rows) == 1 && !a.json {
@@ -82,16 +82,16 @@ func (a *app) trendCmd() *cobra.Command {
 // summaryTable ranks series: counters by growth, gauges by change in the
 // bad direction.
 func summaryTable(rows []metrics.Series, m metrics.Metric) *report.Table {
-	bad := func(x metrics.Series) float64 {
+	slices.SortStableFunc(rows, func(x, y metrics.Series) int {
 		switch {
 		case m.Counter():
-			return x.Growth()
+			return y.TotalGrowth().Cmp(x.TotalGrowth())
 		case m == metrics.Rx:
-			return -x.Change()
+			return cmp.Compare(x.Change(), y.Change())
+		default:
+			return cmp.Compare(y.Change(), x.Change())
 		}
-		return x.Change()
-	}
-	slices.SortStableFunc(rows, func(x, y metrics.Series) int { return cmp.Compare(bad(y), bad(x)) })
+	})
 	cols := []string{"设备", "端口", "起始", "最新", "变化", "持续"}
 	if m.Counter() {
 		cols = []string{"设备", "端口", "起始", "最新", "累计增长", "每小时", "增长批次", "持续"}
@@ -104,15 +104,25 @@ func summaryTable(rows []metrics.Series, m metrics.Metric) *report.Table {
 			mark = "是"
 		}
 		if m.Counter() {
-			var hours float64
-			if h := last.At.Sub(first.At).Hours(); h > 0 {
-				hours = x.Growth() / h
+			growth := x.TotalGrowth()
+			total, _ := growth.Float64()
+			var elapsed float64
+			var known int
+			for n, p := range x.Points {
+				if n > 0 && p.Delta.OK {
+					known++
+					elapsed += p.At.Sub(x.Points[n-1].At).Hours()
+				}
 			}
-			t.Add(x.Device, dash(x.Port), num(first.Value), num(last.Value), num(x.Growth()), strconv.FormatFloat(hours, 'f', 1, 64),
-				fmt.Sprintf("%d/%d", x.Growing(), len(x.Points)-1), mark)
+			hourly, delta := "-", "-"
+			if known > 0 {
+				hourly, delta = strconv.FormatFloat(total/elapsed, 'f', 1, 64), growth.String()
+			}
+			t.Add(x.Device, dash(x.Port), first.Value.String(), last.Value.String(), delta, hourly,
+				fmt.Sprintf("%d/%d", x.Growing(), known), mark)
 			continue
 		}
-		t.Add(x.Device, dash(x.Port), num(first.Value), num(last.Value), signed(x.Change()), mark)
+		t.Add(x.Device, dash(x.Port), pointText(first, m), pointText(last, m), signed(x.Change()), mark)
 	}
 	return t
 }
@@ -124,12 +134,20 @@ func seriesTable(s *session, x metrics.Series) *report.Table {
 		switch {
 		case p.Reset:
 			delta = "计数清零或重启"
-		case x.Metric.Counter() && p.Delta > 0:
-			delta, rate = num(p.Delta), strconv.FormatFloat(p.PerHour, 'f', 1, 64)
+		case p.Delta.OK:
+			delta, rate = count(p.Delta), strconv.FormatFloat(p.PerHour.V, 'f', 1, 64)
 		}
-		t.Add(p.Batch, s.clk.time(p.At), num(p.Value), delta, rate)
+		t.Add(p.Batch, s.clk.time(p.At), pointText(p, x.Metric), delta, rate)
 	}
 	return t
+}
+
+func pointText(p metrics.Point, m metrics.Metric) string {
+	if m.Counter() {
+		return p.Value.String()
+	}
+	gauge, _ := p.Value.Float64()
+	return num(gauge)
 }
 
 func num(v float64) string {

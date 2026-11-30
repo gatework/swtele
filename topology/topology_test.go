@@ -35,6 +35,32 @@ func TestDuplicateAdvertisements(t *testing.T) {
 	if len(g.Links) != 1 || g.Links[0].State != topology.Confirmed {
 		t.Fatalf("links %+v", g.Links)
 	}
+
+	// The reverse advertisement can identify leaf by an interface MAC
+	// and its port by a different CLI spelling.
+	mgmt := leaf.Interfaces.Ensure("mgmt0")
+	mgmt.Kind, mgmt.MAC = swtele.KindMgmt, mac("0000-0000-0a00")
+	mg.Neighbors[0].System, mg.Neighbors[0].ChassisMAC, mg.Neighbors[0].Port = "", mgmt.MAC, mgmt.MAC.String()
+	l := ledger.New("t", time.Unix(0, 0), []*swtele.Device{leaf, mg})
+	if g := topology.Build(l); len(g.Links) != 1 || g.Links[0].State != topology.Confirmed {
+		t.Fatalf("interface MAC reverse advertisement: %+v", g.Links)
+	}
+
+	mg.Neighbors[0].Port = "mgmt1"
+	g = topology.Build(l)
+	if len(g.Links) != 2 || g.Links[0].State != topology.OneWay || g.Links[1].State != topology.OneWay {
+		t.Errorf("different return port: %+v", g.Links)
+	}
+
+	mg.Neighbors[0].Port = "mgmt0"
+	mg.Neighbors = append(mg.Neighbors, swtele.Neighbor{Protocol: "lldp", LocalPort: ge.Name, System: "other"},
+		swtele.Neighbor{Protocol: "cdp", LocalPort: ge.Name, System: "leaf", Port: "mgmt0"})
+	g = topology.Build(l)
+	for _, link := range g.Links {
+		if link.B.Device != nil && link.State != topology.Shared {
+			t.Errorf("shared segment claimed as %s", link.State)
+		}
+	}
 }
 
 func TestHostAdapter(t *testing.T) {

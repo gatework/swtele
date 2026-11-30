@@ -51,17 +51,24 @@ func (s *Store) Record(ctx context.Context, batch string, at time.Time, seen []l
 	}
 	var moves []locate.Move
 	for _, x := range seen {
-		place := locate.Place{Device: x.Device, Mgmt: x.Mgmt, Port: x.Port, VLAN: x.VLAN, Since: at}
+		if x.Confidence != "" && x.Confidence != locate.Exact && x.Confidence != locate.Shared {
+			continue
+		}
+		when := x.ObservedAt
+		if when.IsZero() {
+			when = at
+		}
+		place := locate.Place{Device: x.Device, Mgmt: x.Mgmt, Port: x.Port, VLAN: x.VLAN, Since: when}
 		k := x.MAC.String() + "|" + x.IP.String()
 		r, ok := all[k]
 		if !ok {
-			all[k] = &locate.Record{IP: x.IP.String(), MAC: x.MAC.String(), First: at, Last: at, Batch: batch, Place: place}
+			all[k] = &locate.Record{IP: x.IP.String(), MAC: x.MAC.String(), First: when, Last: when, Batch: batch, Place: place}
 			continue
 		}
-		if at.Before(r.Last) {
+		if !when.After(r.Last) {
 			continue // an older batch imported late
 		}
-		r.Last, r.Batch = at, batch
+		r.Last, r.Batch = when, batch
 		if r.Place.Mgmt != place.Mgmt || !strings.EqualFold(r.Place.Port, place.Port) {
 			moves = append(moves, locate.Move{IP: r.IP, MAC: r.MAC, From: r.Place, To: place})
 			r.Moves = append([]locate.Place{r.Place}, r.Moves...)

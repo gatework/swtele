@@ -9,7 +9,6 @@ package query
 import (
 	"cmp"
 	"slices"
-	"time"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -52,15 +51,6 @@ func (c Context) prev(d *swtele.Device) *swtele.Device {
 		return nil
 	}
 	return c.Prev.Device(d.Identity.Mgmt.String())
-}
-
-// elapsed returns the time between the previous and current observation
-// of d, or 0.
-func (c Context) elapsed(d *swtele.Device) time.Duration {
-	if p := c.prev(d); p != nil {
-		return d.Observed.Sub(p.Observed)
-	}
-	return 0
 }
 
 // sortDevices orders rows by device address.

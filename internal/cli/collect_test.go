@@ -1,0 +1,104 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"net/netip"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/evidence"
+	nsnap "github.com/gatework/netops/store/snapshot"
+
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/internal/bootstrap"
+	"github.com/gatework/swtele/internal/workflow"
+)
+
+// oneHostRound supplies only the selected device's new answers.
+type oneHostRound struct {
+	source workflow.Source
+	input  capture.Capture
+}
+
+func (o oneHostRound) Source() workflow.Source { return o.source }
+func (o oneHostRound) Collect(context.Context, []string) (workflow.CollectResult, error) {
+	return workflow.CollectResult{Devices: 1, Collected: 1, Captures: []capture.Capture{o.input}}, nil
+}
+func (o oneHostRound) Refresh(ctx context.Context, _ []netip.Addr, _ []evidence.Dimension) (workflow.CollectResult, error) {
+	return o.Collect(ctx, nil)
+}
+func (oneHostRound) Dimensions(string) []evidence.Dimension {
+	return []evidence.Dimension{swtele.DimCPU}
+}
+
+func TestCLIRefreshAndScopedWatch(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	var out bytes.Buffer
+	a := &app{env: Env{Home: t.TempDir(), Now: time.Now, Stdout: &out, Stderr: &out}}
+	r, err := a.load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	src, err := bootstrap.Source(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-24 * time.Hour).UTC()
+	var fresh capture.Capture
+	for _, host := range []string{"192.0.2.1", "192.0.2.2"} {
+		c := capture.Capture{Host: netip.MustParseAddr(host), Prompt: "<sw>", Outputs: []capture.Output{
+			{Command: "display interface brief", Raw: "Brief information on interfaces in bridge mode:\n", RecordedAt: at},
+			{Command: "display cpu-usage", Raw: "Slot 1 CPU 0 CPU usage:\n      95% in last 5 minutes\n", RecordedAt: at},
+		}}
+		if err := nsnap.WriteDir(ctx, filepath.Join(dir, host), c); err != nil {
+			t.Fatal(err)
+		}
+		if !fresh.Host.IsValid() {
+			fresh = c
+			fresh.Outputs[1].Raw = strings.ReplaceAll(c.Outputs[1].Raw, "95%", "5%")
+			for i := range fresh.Outputs {
+				fresh.Outputs[i].RecordedAt = time.Now().UTC()
+			}
+		}
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		out.Reset()
+		cmd := a.root() //nolint:contextcheck // Cobra passes the ExecuteContext context to each command.
+		cmd.SetArgs(args)
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		if err := cmd.ExecuteContext(ctx); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		return out.String()
+	}
+	run("import", dir)
+	online := oneHostRound{source: src, input: fresh}
+	r.App.Collector, r.App.Refresher = online, online
+	if got := run("device", "192.0.2.1", "--refresh"); !strings.Contains(got, "已刷新 1 台") {
+		t.Fatalf("refresh: %s", got)
+	}
+	if got := run("watch", "--once", "site=hq"); !strings.Contains(got, "高危发现 0") {
+		t.Fatalf("watch: %s", got)
+	}
+	v, err := r.App.Open(ctx, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run("rebuild")
+	replayed, err := r.App.Open(ctx, "", false)
+	if err != nil || replayed.Manifest.ReplayedFrom != v.Manifest.Batch || replayed.Ledger.Device("192.0.2.1").System.CPU[0].Min5.V != 5 {
+		t.Fatalf("rebuild lost the online answer: %v", err)
+	}
+	other := replayed.Ledger.Device("192.0.2.2")
+	if other == nil || !other.Observed.Equal(at) || other.System.CPU[0].Min5.V != 95 || len(v.Manifest.Refreshed.Hosts) != 1 {
+		t.Fatal("scoped watch lost the unselected high-CPU device")
+	}
+}

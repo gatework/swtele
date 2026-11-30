@@ -132,4 +132,18 @@ func TestTrace(t *testing.T) {
 	if p := tr.Trace("203.0.113.9", "198.51.100.10"); p.Status != path.Unlocated {
 		t.Errorf("unknown end %s", p.Status)
 	}
+	a1 := l.Device("a1")
+	a1.Interfaces.Get("GE1/0/1").Switching = nil
+	if p := tr.Trace("198.51.100.10", "198.51.100.11"); p.Status != path.Unlocated || p.From.Confidence != locate.Candidate || len(p.Hops) != 0 {
+		t.Errorf("candidate end: %+v", p)
+	}
+	a1.Interfaces.Get("GE1/0/1").Switching = access(10)
+	a2 := l.Device("a2")
+	a2.L2.MACs = append(a2.L2.MACs, swtele.MACEntry{MAC: mac("aaaa-0000-0001"), Port: "GE1/0/1", VLAN: 10, Kind: swtele.MACDynamic})
+	l = ledger.New("ambiguous", l.At, l.Devices())
+	g = topology.Build(l)
+	tr = path.New(l, g, locate.New(l, g, locate.Options{}))
+	if p := tr.Trace("198.51.100.10", "198.51.100.11"); p.Status != path.Unlocated || p.From.Confidence != locate.Ambiguous || len(p.Hops) != 0 {
+		t.Errorf("ambiguous end: %+v", p)
+	}
 }

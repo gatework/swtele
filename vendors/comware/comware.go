@@ -63,7 +63,7 @@ type state struct {
 	loc *time.Location
 	// lldpListed counts neighbors in the list output, for the cross-check
 	// against the verbose output.
-	lldpListed int
+	lldpListed swtele.Opt[int]
 }
 
 // steps run in order: display interface first, as the master list.
@@ -83,6 +83,8 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep(cmdLAG, decodeLAG, swtele.DimAggregates),
 	clidoc.NewStep(cmdCPU, decodeCPU, swtele.DimCPU),
 	clidoc.NewStep(cmdMemory, decodeMemory, swtele.DimMemory),
+	clidoc.NewStep("display alarm", decodeAlarms, swtele.DimAlarms),
+	clidoc.NewStep("display alarm active", decodeAlarms, swtele.DimAlarms),
 	clidoc.NewStep(cmdEnvironment, decodeEnvironment, swtele.DimEnvironment),
 	clidoc.NewStep(cmdIRF, decodeIRF, swtele.DimStack),
 	clidoc.NewStep(cmdIRFTopology, decodeIRFTopology, swtele.DimStack),
@@ -117,11 +119,11 @@ func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options)
 		loc = time.UTC
 	}
 	dev := swtele.New(id, c.RecordedAt())
-	st := &state{dev: dev, loc: loc}
-	if err := clidoc.Run(ctx, dev, c, steps, st, o.OnOutput); err != nil {
+	newState := func(d *swtele.Device) *state { return &state{dev: d, loc: loc} }
+	if err := clidoc.Run(ctx, dev, c, steps, newState, o.OnOutput); err != nil {
 		return nil, fmt.Errorf("comware: %w", err)
 	}
-	finish(st)
+	linkAggregates(dev)
 	return dev, nil
 }
 
@@ -130,11 +132,6 @@ func Commands() []string { return clidoc.Commands(steps) }
 
 // Feeds returns the dimensions command feeds.
 func Feeds(command string) []evidence.Dimension { return clidoc.Feeds(steps, command) }
-
-// finish runs the cross-command consistency checks and derivations.
-func finish(st *state) {
-	linkAggregates(st.dev)
-}
 
 // linkAggregates records each member's aggregate on the interface.
 func linkAggregates(dev *swtele.Device) {

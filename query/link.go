@@ -18,24 +18,22 @@ func (c Context) Links(devs []*swtele.Device) []LinkRow {
 	for _, d := range devs {
 		in[d] = true
 	}
-	seen := map[[2]string]bool{}
 	var out []LinkRow
-	for _, d := range devs {
-		for _, l := range c.Graph.LinksOf(d) {
-			key := [2]string{d.Identity.Mgmt.String() + "|" + swtele.InterfaceKey(l.A.Port), ""}
-			if l.B.Device != nil {
-				key[1] = l.B.Device.Identity.Mgmt.String() + "|" + swtele.InterfaceKey(l.B.Port)
-				if seen[[2]string{key[1], key[0]}] {
-					continue
-				}
+	for _, l := range c.Graph.Links {
+		if !in[l.A.Device] {
+			if !in[l.B.Device] {
+				continue
 			}
-			seen[key] = true
-			r := LinkRow{Link: l, Local: d.Interfaces.Get(l.A.Port)}
-			if l.B.Device != nil {
-				r.Remote = l.B.Device.Interfaces.Get(l.B.Port)
+			// Keep a one-way advertisement oriented from its observer.
+			if back := l.Reversed(); back.Neighbor.LocalPort != "" {
+				l = back
 			}
-			out = append(out, r)
 		}
+		r := LinkRow{Link: l, Local: l.A.Device.Interfaces.Get(l.A.Port)}
+		if l.B.Device != nil {
+			r.Remote = l.B.Device.Interfaces.Get(l.B.Port)
+		}
+		out = append(out, r)
 	}
 	return out
 }
@@ -53,7 +51,7 @@ func LinkState(s string) Link {
 // speed, duplex, mtu, pvid, vlans.
 func Mismatches(r LinkRow) []string {
 	a, b := r.Local, r.Remote
-	if r.Link.State != topology.Confirmed || a == nil || b == nil || !a.Up() || !b.Up() {
+	if !r.Link.ConfirmedWith(swtele.DimInterfaces) || a == nil || b == nil || !a.Up() || !b.Up() {
 		return nil
 	}
 	var out []string

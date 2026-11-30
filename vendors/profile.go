@@ -103,6 +103,16 @@ func CommandsFor(platform string, dims []evidence.Dimension, extra bool) []strin
 	return out
 }
 
+// ProfileDimensions returns the dimensions fed by this collection profile.
+func ProfileDimensions(platform string, extra bool) []evidence.Dimension {
+	var out []evidence.Dimension
+	for _, command := range Profile(platform, extra) {
+		out = append(out, feeds(aliases[platform], command)...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // Platforms lists the platform keys with a profile.
 func Platforms() []string {
 	out := make([]string, 0, len(aliases))

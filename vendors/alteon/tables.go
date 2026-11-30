@@ -139,6 +139,32 @@ var (
 	statsInfo = regexp.MustCompile(`^(?:-{10,}|Interface statistics for port|\s+ifHCIn Counters|Per second Interface statistics:)`)
 )
 
+// Some collectors flag the change to Alteon's port statistics menu as a
+// refusal. Only accept the matching port and populated cumulative and rate
+// sections as proof that the command actually answered.
+func portStatsAnswer(doc *clidoc.Doc) bool {
+	m := statsPort.FindStringSubmatch(doc.Command)
+	if m == nil {
+		return false
+	}
+	want := "Interface statistics for port " + m[1] + ":"
+	header, octets, rates := false, false, false
+	for _, line := range doc.Lines {
+		switch text := strings.TrimSpace(line.Text); {
+		case text == want:
+			header = true
+		case header && octets && text == "Per second Interface statistics:":
+			rates = true
+		case header && strings.HasPrefix(text, "Octets:") && statsRow.MatchString(line.Text):
+			if rates {
+				return true
+			}
+			octets = true
+		}
+	}
+	return false
+}
+
 // decodePortStats reads one "/stats/port N/if": cumulative counters, then
 // per-second rates.
 func decodePortStats(doc *clidoc.Doc, st *state) {
@@ -345,5 +371,29 @@ func decodeLog(doc *clidoc.Doc, st *state) {
 			continue
 		}
 		doc.Mark(l)
+	}
+}
+
+// A menu row is a command name followed by its help, within its own
+// heading. It says nothing about the state of the corresponding protocol.
+var menuRow = regexp.MustCompile(`^\s*[a-z][a-z0-9]*\s+-\s+(?:Show .+|.+ Menu)\s*$`)
+
+func decodeMenu(title string) func(*clidoc.Doc, *state) {
+	return func(doc *clidoc.Doc, _ *state) {
+		found := false
+		for _, line := range doc.Lines {
+			text := strings.TrimSpace(line.Text)
+			switch {
+			case text == title:
+				found = true
+			case clidoc.Rule(text), found && menuRow.MatchString(text):
+			default:
+				continue
+			}
+			doc.Mark(line)
+		}
+		if !found {
+			doc.Issue(clidoc.IssueValue, nil)
+		}
 	}
 }

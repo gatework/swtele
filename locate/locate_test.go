@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -43,6 +44,7 @@ func port(d *swtele.Device, name string, up bool) *swtele.Interface {
 func fleet() *ledger.Ledger {
 	core := sw("core", "192.0.2.1", "0000-0000-0c01")
 	access := sw("access", "192.0.2.2", "0000-0000-0a01")
+	access.Observe(swtele.DimNeighbors, evidence.StatusComplete)
 	port(core, "Ten-GigabitEthernet1/0/1", true)
 	for n, pfx := range []string{"192.0.2.1/26", "198.51.100.1/24"} {
 		svi := core.Interfaces.Ensure("Vlan-interface" + []string{"10", "20"}[n])
@@ -69,6 +71,10 @@ func fleet() *ledger.Ledger {
 	}
 	access.L2.MACs = []swtele.MACEntry{
 		{MAC: pc, VLAN: 10, Port: "GE1/0/5", Kind: swtele.MACDynamic},
+		{MAC: pc, VLAN: 20, Port: "GigabitEthernet1/0/5", Kind: swtele.MACDynamic},
+		{MAC: mac("0000-0000-0009"), Port: "GE1/0/5", Kind: swtele.MACSystem},
+		{MAC: mac("0000-0000-0008"), Port: "GE1/0/5", Kind: swtele.MACRemote},
+		{Port: "GE1/0/5", Kind: swtele.MACDynamic},
 		{MAC: w1, VLAN: 10, Port: "GigabitEthernet1/0/7", Kind: swtele.MACDynamic},
 		{MAC: w2, VLAN: 10, Port: "GigabitEthernet1/0/7", Kind: swtele.MACDynamic},
 	}
@@ -108,5 +114,27 @@ func TestLocate(t *testing.T) {
 	}
 	if r := g.Role(l.Device("access"), "GigabitEthernet1/0/9"); r != topology.RoleUnused {
 		t.Errorf("down port role %s", r)
+	}
+	if own := x.Locate("198.51.100.1"); own.Confidence != locate.Device || own.Device != "core" || own.Interface != "Vlan-interface20" {
+		t.Errorf("owned interface IP without ARP: %+v", own)
+	}
+	if own := x.Locate("192.0.2.2"); own.Confidence != locate.Device || own.Device != "access" || own.Interface != "" {
+		t.Errorf("management IP without known interface: %+v", own)
+	}
+
+	access := l.Device("access")
+	access.Observe(swtele.DimNeighbors, evidence.StatusPartial)
+	weak := x.Locate("192.0.2.10")
+	if weak.Confidence != locate.Candidate || len(weak.Access) != 0 || len(weak.Candidates) != 1 || len(weak.Notes) == 0 {
+		t.Errorf("partial neighbors: %+v", weak)
+	}
+	if got := x.Sightings(); len(got) != 1 || got[0].IP.String() != "192.0.2.11" {
+		t.Errorf("sightings with partial neighbors: %+v", got)
+	}
+	access.L2.MACs = nil
+	l = ledger.New("aged", l.At, l.Devices())
+	aged := locate.New(l, topology.Build(l), locate.Options{}).Locate("192.0.2.10")
+	if aged.Confidence != locate.GatewayOnly || len(aged.Path) != 1 || len(aged.Access)+len(aged.Candidates) != 0 {
+		t.Errorf("managed transit after peer aged the entry: %+v", aged)
 	}
 }

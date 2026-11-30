@@ -1,0 +1,198 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	nstore "github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/snapshot"
+
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/ledger"
+)
+
+func TestFailedSecondInputPreservesPublishedBatch(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, err := OpenContext(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(1000, 0)
+	var devs []*swtele.Device
+	var inputs []capture.Capture
+	m := ledger.Manifest{At: at, Inputs: map[string]evidence.Digest{}}
+	for _, addr := range []string{"192.0.2.1", "192.0.2.2"} {
+		h := netip.MustParseAddr(addr)
+		o := capture.Output{Command: "show clock", Raw: "first generation", RecordedAt: at}
+		inputs = append(inputs, capture.Capture{Host: h, Outputs: []capture.Output{o}})
+		devs = append(devs, swtele.New(device.Device{Mgmt: h}, at))
+		m.Inputs[addr] = o.Digest()
+	}
+	ctx := t.Context()
+	parent, err := s.Publish(ctx, "", m, devs, inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range inputs {
+		inputs[i].Outputs[0].Raw = "second generation"
+	}
+	// The second sidecar cannot represent this timestamp. The first host
+	// was already written by a publisher that saves hosts one at a time.
+	inputs[1].Outputs[0].RecordedAt = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	m.Parent = parent.Batch
+	m.At = at.Add(time.Minute)
+	if _, err := s.Publish(ctx, parent.Batch, m, devs, inputs); err == nil {
+		t.Fatal("unrepresentable second input published")
+	}
+	assertParent := func() {
+		t.Helper()
+		latest, err := s.Latest(ctx)
+		if err != nil || latest != parent.Batch {
+			t.Fatalf("latest=%q err=%v", latest, err)
+		}
+		raw, err := snapshot.Open(filepath.Join(dir, "raw"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range devs {
+			h := d.Identity.Mgmt
+			c, ok, err := raw.Load(ctx, h)
+			if err != nil || !ok || len(c.Outputs) != 1 || c.Outputs[0].Digest() != parent.Inputs[h.String()] {
+				t.Errorf("published device %s lost its verified source", h)
+			}
+		}
+	}
+	assertParent()
+	// Hold the second device's public lock, then cancel once the first
+	// new directory is live. This exercises rollback after activation.
+	inputs[1].Outputs[0].RecordedAt = at
+	cache, err := snapshot.Open(filepath.Join(dir, "raw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := cache.Lock(ctx, inputs[1].Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	stopping, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := s.Publish(stopping, parent.Batch, m, devs, inputs); done <- err }()
+	promoted := filepath.Join(cache.Root(), inputs[0].Host.String(), "01-show-clock.output")
+	for {
+		data, _ := os.ReadFile(promoted)
+		if string(data) == "second generation" {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("publication stopped before the first host switched: %v", err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted publication: %v", err)
+	}
+	assertParent()
+}
+
+// Reopen at the boundary between a complete manifest and the LATEST write.
+// The first host starts with only its native backup, the second is new.
+func TestInterruptedInputPublication(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"before latest", "after latest"} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			ctx, root := t.Context(), t.TempDir()
+			s, err := OpenContext(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := time.Unix(2000, 0)
+			h1, h2 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+			one := swtele.New(device.Device{Mgmt: h1}, at)
+			two := swtele.New(device.Device{Mgmt: h2}, at)
+			answer := func(h netip.Addr, text string) capture.Capture {
+				return capture.Capture{Host: h, Outputs: []capture.Output{{Command: "show clock", Raw: text, RecordedAt: at, RecordedPrompts: &capture.Prompts{Before: "<fixture>", After: "\x00<fixture>"}}}}
+			}
+			parent, err := s.Publish(ctx, "", ledger.Manifest{At: at}, []*swtele.Device{one}, []capture.Capture{answer(h1, "previous")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldDir := filepath.Join(root, "raw", h1.String())
+			sidecar := filepath.Join(oldDir, "01-show-clock.json")
+			original, err := os.ReadFile(sidecar)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(oldDir, oldDir+".old"); err != nil {
+				t.Fatal(err)
+			}
+			b, err := nstore.NewBatch(filepath.Join(root, "ledger"), at.Add(time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			child := ledger.Manifest{Batch: filepath.Base(b.Root()), At: at.Add(time.Minute), Parent: parent.Batch, Schema: swtele.Schema}
+			inputs := []capture.Capture{answer(h1, "changed"), answer(h2, "created")}
+			if err := s.writeBatch(ctx, b, &child, parent, []*swtele.Device{one, two}, inputs); err != nil {
+				t.Fatal(err)
+			}
+			committed := state == "after latest"
+			if committed {
+				if _, err := s.root.Write(ctx, "ledger/LATEST", []byte(child.Batch+"\n")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			all, err := s.Batches()
+			if err != nil || slices.Contains(all, child.Batch) != committed {
+				t.Fatalf("batch visibility before recovery: %v %v", all, err)
+			}
+			reopened, err := OpenContext(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := snapshot.Open(filepath.Join(root, "raw"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			latest, err := reopened.Latest(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, ok, err := raw.Load(ctx, h1)
+			if err != nil || !ok || len(first.Outputs) != 1 {
+				t.Fatalf("first input: present=%t error=%v", ok, err)
+			}
+			second, gotSecond, err := raw.Load(ctx, h2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if committed {
+				if latest != child.Batch || first.Outputs[0].Raw != "changed" || !gotSecond || second.Outputs[0].Raw != "created" {
+					t.Fatal("committed inputs lost")
+				}
+			} else {
+				restored, err := os.ReadFile(sidecar)
+				if err != nil || !bytes.Equal(original, restored) || latest != parent.Batch || first.Outputs[0].Raw != "previous" || gotSecond {
+					t.Fatal("previous generation not restored verbatim")
+				}
+			}
+			if _, err := os.Stat(s.inputDir()); !os.IsNotExist(err) {
+				t.Errorf("transaction remains: %v", err)
+			}
+		})
+	}
+}

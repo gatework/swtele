@@ -50,7 +50,7 @@ func (g *Graph) Discover(l *ledger.Ledger) []Candidate {
 	var order []string
 	for _, link := range g.Links {
 		n := link.Neighbor
-		if link.State != Unmanaged || !networkDevice(n) {
+		if link.State != Unmanaged || unmanagedRole(n) != RoleInfra {
 			continue
 		}
 		if n.MgmtAddr.IsValid() && l.Device(n.MgmtAddr.String()) != nil {

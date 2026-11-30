@@ -39,6 +39,10 @@ type System struct {
 	Sensors []Sensor       `json:"sensors,omitempty"`
 	Fans    []Component    `json:"fans,omitempty"`
 	PSUs    []Component    `json:"psus,omitempty"`
+	// InstalledMemory is the physical memory capacity of the chassis in bytes.
+	InstalledMemory Opt[uint64] `json:"installed_memory,omitzero"`
+	Modules         []Module    `json:"modules,omitempty"`
+	Alarms          []Alarm     `json:"alarms,omitempty"`
 }
 
 // CPULoad is the utilization of one CPU, in percent.
@@ -90,4 +94,22 @@ type Component struct {
 	Status string `json:"status,omitempty"`
 	// OK is the vendor-independent verdict on Status.
 	OK Opt[bool] `json:"ok,omitzero"`
+}
+
+// Module is one board in a chassis inventory.
+type Module struct {
+	Slot   int    `json:"slot"`
+	Model  string `json:"model"`
+	Status string `json:"status"`
+	Serial string `json:"serial,omitempty"`
+}
+
+// Alarm is an alarm reported by the device. Some tables identify its
+// location, others a sequence number and the time of the event.
+type Alarm struct {
+	Unit     Unit           `json:"unit,omitzero"`
+	Sequence Opt[int]       `json:"sequence,omitzero"`
+	Level    string         `json:"level"`
+	At       Opt[time.Time] `json:"at,omitzero"`
+	Text     string         `json:"text"`
 }

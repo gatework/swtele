@@ -8,35 +8,33 @@ import (
 	"math"
 	"time"
 
+	"github.com/gatework/netops/evidence"
+
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/query"
 )
 
 // Schema versions the snapshot file.
-const Schema = 1
+const Schema = 2
 
 // Port is one port's numbers.
 type Port struct {
-	Up          bool                `json:"up,omitempty"`
-	Speed       swtele.Opt[uint64]  `json:"speed,omitzero"`
 	CRC         swtele.Opt[uint64]  `json:"crc,omitzero"`
 	InErrors    swtele.Opt[uint64]  `json:"in_errors,omitzero"`
-	InPackets   swtele.Opt[uint64]  `json:"in_packets,omitzero"`
 	OutDiscards swtele.Opt[uint64]  `json:"out_discards,omitzero"`
-	InBps       swtele.Opt[float64] `json:"in_bps,omitzero"`
-	OutBps      swtele.Opt[float64] `json:"out_bps,omitzero"`
+	Util        swtele.Opt[float64] `json:"util_percent,omitzero"`
 	// Rx is the weakest lane's receive power in dBm, on up ports with DOM.
 	Rx swtele.Opt[float64] `json:"rx_dbm,omitzero"`
 }
 
 // Device is one device's numbers.
 type Device struct {
-	Name     string              `json:"name"`
-	Observed time.Time           `json:"observed"`
-	CPU      swtele.Opt[float64] `json:"cpu,omitzero"`
-	Memory   swtele.Opt[float64] `json:"memory,omitzero"`
-	Temp     swtele.Opt[float64] `json:"temperature,omitzero"`
-	Ports    map[string]Port     `json:"ports,omitempty"`
+	Name      string                           `json:"name"`
+	Collected map[evidence.Dimension]time.Time `json:"collected"`
+	CPU       swtele.Opt[float64]              `json:"cpu,omitzero"`
+	Memory    swtele.Opt[float64]              `json:"memory,omitzero"`
+	Temp      swtele.Opt[float64]              `json:"temperature,omitzero"`
+	Ports     map[string]Port                  `json:"ports,omitempty"`
 }
 
 // Snapshot is the metrics of one batch, keyed by management address.
@@ -51,7 +49,12 @@ type Snapshot struct {
 func From(batch string, at time.Time, devs []*swtele.Device) Snapshot {
 	s := Snapshot{Schema: Schema, Batch: batch, At: at.UTC(), Devices: make(map[string]Device, len(devs))}
 	for _, d := range devs {
-		m := Device{Name: d.Name(), Observed: d.Observed.UTC(), Ports: map[string]Port{}}
+		m := Device{Name: d.Name(), Collected: map[evidence.Dimension]time.Time{}, Ports: map[string]Port{}}
+		for _, dim := range []evidence.Dimension{swtele.DimCounters, swtele.DimRates, swtele.DimOptics, swtele.DimCPU, swtele.DimMemory, swtele.DimEnvironment} {
+			if sample := d.CollectedAt(dim); !sample.IsZero() {
+				m.Collected[dim] = sample.UTC()
+			}
+		}
 		m.CPU = opt(query.CPU(d))
 		m.Memory = opt(query.Memory(d))
 		m.Temp = opt(query.Temperature(d))
@@ -60,8 +63,7 @@ func From(batch string, at time.Time, devs []*swtele.Device) Snapshot {
 				continue
 			}
 			c := i.Counters
-			p := Port{Up: i.Up(), Speed: i.Speed, CRC: c.CRC, InErrors: c.In.Errors, InPackets: c.In.Packets, OutDiscards: c.Out.Discards,
-				InBps: i.Rates.InBps, OutBps: i.Rates.OutBps}
+			p := Port{CRC: c.CRC, InErrors: c.In.Errors, OutDiscards: c.Out.Discards, Util: i.Utilization(d.Config.Port(i.Name)).Peak()}
 			if x := i.Optics; x != nil && i.Up() && x.DOM == swtele.DOMSupported {
 				p.Rx = weakest(x)
 			}

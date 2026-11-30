@@ -1,0 +1,314 @@
+package bootstrap
+
+import (
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/credential"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/secret"
+	nsnap "github.com/gatework/netops/store/snapshot"
+
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/adapter/sightings"
+	"github.com/gatework/swtele/adapter/store"
+	"github.com/gatework/swtele/internal/workflow"
+)
+
+type onlineFixture struct {
+	app    *workflow.App
+	c      *collector
+	dial   *fakeDialer
+	source workflow.Source
+	parent *workflow.View
+}
+
+// Two selected hosts and one outside the site form the parent fleet.
+func newOnlineFixture(t *testing.T) onlineFixture {
+	t.Helper()
+	inv := inventoryIndex{}
+	var devices []device.Device
+	var hosts []netip.Addr
+	for i, site := range []string{"hq", "hq", "branch"} {
+		h := netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)})
+		d := device.Device{ID: h.String(), Mgmt: h, Site: site, Platform: "h3c"}
+		devices, hosts = append(devices, d), append(hosts, h)
+		inv[h] = d
+	}
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := nsnap.Open(filepath.Join(dir, "raw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := &fakeDialer{offline: map[netip.Addr]bool{}}
+	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: devices,
+		raw: raw, liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 1, timeout: time.Minute}
+	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Collector: c, Refresher: c, Inventory: inv, OpenSource: Source}
+	source, err := Source(seedDir(t, time.Now().Add(-48*time.Hour), hosts...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Import(t.Context(), source, nil); err != nil {
+		t.Fatal(err)
+	}
+	v, err := app.Open(t.Context(), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return onlineFixture{app: app, c: c, dial: fd, source: source, parent: v}
+}
+
+func TestCollectUpdatesOnlySuccessfulTargets(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	ds := f.parent.Ledger.Devices()
+	h := ds[0].Identity.Mgmt
+	cached, err := f.source.Load(t.Context(), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached.Host = netip.MustParseAddr("192.0.2.99")
+	if err := f.c.raw.Save(t.Context(), cached); err != nil {
+		t.Fatal(err)
+	}
+	f.dial.offline[ds[1].Identity.Mgmt] = true
+	cr, ir, err := f.app.Collect(t.Context(), []string{"site=hq"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cr.Devices != 2 || ir.Decoded != 1 || ir.Manifest.Parent != f.parent.Manifest.Batch ||
+		!slices.Equal(ir.Manifest.Refreshed.Hosts, []string{h.String()}) || !slices.Equal(ir.Manifest.Failed, []string{ds[1].Identity.Mgmt.String()}) {
+		t.Fatalf("round = %d/%d, manifest %+v", cr.Collected, cr.Devices, ir.Manifest)
+	}
+	v, err := f.app.Open(t.Context(), "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Ledger.Devices()) != 3 || v.Ledger.Device(cached.Host.String()) != nil {
+		t.Fatal("cached host entered the fleet")
+	}
+	for _, d := range ds[1:] {
+		got := v.Ledger.Device(d.Identity.Mgmt.String())
+		if got == nil || !got.Observed.Equal(d.Observed) {
+			t.Fatal("uncollected evidence changed")
+		}
+	}
+	f.dial.offline[h] = true
+	_, _, err = f.app.Collect(t.Context(), []string{"site=hq"}, nil)
+	latest, lerr := f.app.Ledgers.Latest(t.Context())
+	if !errors.Is(err, workflow.ErrNoCaptures) || lerr != nil || latest != v.Manifest.Batch {
+		t.Fatalf("failed round published: %s %v %v", latest, err, lerr)
+	}
+}
+
+func TestRefreshRejectsUnverifiedInputs(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	ctx := t.Context()
+	ds := f.parent.Ledger.Devices()
+	f.app.OpenSource = func(string) (workflow.Source, error) { return nil, workflow.ErrNoSource }
+	for i, d := range ds[:2] {
+		c, err := f.source.Load(ctx, d.Identity.Mgmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			c.Outputs[0].Raw += "\n" // same time and facts, different raw input
+		}
+		if err := f.c.raw.Save(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := workflow.RefreshRequest{Devices: ds, Dims: []evidence.Dimension{swtele.DimCPU}}
+	res, next, err := f.app.Refresh(ctx, f.parent, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Refreshed) != 1 || len(f.dial.asked) != 1 || !slices.Equal(res.Failed, []string{"192.0.2.2", "192.0.2.3"}) ||
+		!slices.Equal(res.Failed, next.Manifest.Failed) {
+		t.Fatalf("refresh %+v failed %v", res, next.Manifest.Failed)
+	}
+	req.Devices = next.Ledger.Devices()[1:]
+	// Even when the interface model could be built from the new CPU answer,
+	// both unverified hosts retain their actual parent rows.
+	res, same, err := f.app.Refresh(ctx, next, req)
+	if !errors.Is(err, workflow.ErrNoSource) || same != next || res.Batch != "" || len(f.dial.asked) != 1 {
+		t.Fatalf("missing parent %+v %v", res, err)
+	}
+	for _, d := range req.Devices {
+		if d.Interfaces.Get("GE1/0/1") == nil || !d.Observed.Equal(ds[1].Observed) {
+			t.Fatal("lost parent evidence")
+		}
+	}
+	// A subsequent refresh of the successful device can use the committed cache.
+	req.Devices = next.Ledger.Devices()[:1]
+	if _, _, err := f.app.Refresh(ctx, next, req); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCPURefreshKeepsAttachmentObservationTime(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	ctx := t.Context()
+	h := f.parent.Ledger.Devices()[0].Identity.Mgmt
+	c, err := f.source.Load(ctx, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := c.Outputs[0].RecordedAt
+	const mac = "0200-0000-000a"
+	for cmd, body := range map[string]string{
+		"display arp all":     "IP address      MAC address    VLAN/VSI name Interface                Aging Type\n192.0.2.10       " + mac + " 10 GE1/0/1  959 D\n",
+		"display mac-address": "MAC Address      VLAN ID    State            Port/Nickname            Aging\n" + mac + " 10 Learned GE1/0/1 Y\n",
+	} {
+		c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: body, Prompt: c.Prompt, RecordedAt: at})
+	}
+	if err := nsnap.WriteDir(ctx, filepath.Join(f.source.Name(), h.String()), c); err != nil {
+		t.Fatal(err)
+	}
+	f.app.History, err = sightings.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.app.Import(ctx, f.source, nil); err != nil {
+		t.Fatal(err)
+	}
+	v, err := f.app.Open(ctx, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, _, err := f.app.Refresh(ctx, v, workflow.RefreshRequest{Devices: v.Ledger.Devices()[:1], Dims: []evidence.Dimension{swtele.DimCPU}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := f.app.History.Find(ctx, "192.0.2.10", "")
+	if err != nil || len(records) != 1 || !records[0].Last.Equal(at) || records[0].Batch != v.Manifest.Batch || res.Batch == "" {
+		t.Fatalf("attachment observation %+v, %v", records, err)
+	}
+}
+
+func TestRefreshFreshnessRequiresCoveredAndTimedDimensions(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	d := f.parent.Ledger.Devices()[0]
+	ctx := t.Context()
+	req := workflow.RefreshRequest{Devices: []*swtele.Device{d}, Dims: []evidence.Dimension{swtele.DimCPU}, MaxAge: 7 * 24 * time.Hour}
+	if res, _, err := f.app.Refresh(ctx, f.parent, req); err != nil || len(res.Fresh) != 1 {
+		t.Fatalf("fresh %+v %v", res, err)
+	}
+	f.dial.offline[d.Identity.Mgmt] = true
+	for _, status := range []evidence.Status{evidence.StatusFailed, evidence.StatusPartial, evidence.StatusNotRequested} {
+		d.Coverage = d.Coverage.With(swtele.DimCPU, status)
+		if _, _, err := f.app.Refresh(ctx, f.parent, req); !errors.Is(err, workflow.ErrNoCaptures) {
+			t.Fatalf("treated %s as fresh: %v", status, err)
+		}
+	}
+	d.Coverage = d.Coverage.With(swtele.DimCPU, evidence.StatusComplete)
+	delete(d.Collected, swtele.DimCPU)
+	if _, _, err := f.app.Refresh(ctx, f.parent, req); !errors.Is(err, workflow.ErrNoCaptures) {
+		t.Fatalf("missing timestamp: %v", err)
+	}
+	d.Collect(swtele.DimCPU, d.Observed)
+	req.Dims = nil
+	if _, _, err := f.app.Refresh(ctx, f.parent, req); !errors.Is(err, workflow.ErrNoCaptures) {
+		t.Fatalf("incomplete profile: %v", err)
+	}
+}
+
+func TestLegacyRefreshVerifiesRuntimeFacts(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	d := f.parent.Ledger.Devices()[0]
+	f.parent.Manifest.Inputs = nil // pre-fingerprint manifest
+	c, err := f.source.Load(t.Context(), d.Identity.Mgmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Outputs = c.Outputs[1:] // same collection time, missing interface model
+	if err := f.c.raw.Save(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	openSource := f.app.OpenSource
+	f.app.OpenSource = nil
+	req := workflow.RefreshRequest{Devices: []*swtele.Device{d}, Dims: []evidence.Dimension{swtele.DimCPU}}
+	if _, _, err := f.app.Refresh(t.Context(), f.parent, req); !errors.Is(err, workflow.ErrNoSource) {
+		t.Fatalf("unverified legacy input: %v", err)
+	}
+	f.app.OpenSource = openSource
+	_, next, err := f.app.Refresh(t.Context(), f.parent, req)
+	if err != nil || next.Ledger.Device(d.Identity.Mgmt.String()).Interfaces.Get("GE1/0/1") == nil {
+		t.Fatalf("verified legacy input: %v", err)
+	}
+}
+
+func TestRefreshNamedParentAndConcurrentLatest(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	ctx := t.Context()
+	if _, err := f.app.Import(ctx, f.source, nil); err != nil {
+		t.Fatal(err)
+	}
+	v, err := f.app.Open(ctx, f.parent.Manifest.Batch, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := workflow.RefreshRequest{Devices: v.Ledger.Devices()[:1], Dims: []evidence.Dimension{swtele.DimCPU}}
+	_, next, err := f.app.Refresh(ctx, v, req)
+	if err != nil || next.Prev == nil || next.Prev.Batch != v.Manifest.Batch {
+		t.Fatalf("named parent comparison: %v", err)
+	}
+	if _, _, err := f.app.Refresh(ctx, v, req); !errors.Is(err, store.ErrBatchChanged) {
+		t.Fatalf("overtaken view published: %v", err)
+	}
+}
+
+func TestRefreshVerifiesRecordedPrompts(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	ctx := t.Context()
+	h := f.parent.Ledger.Devices()[0].Identity.Mgmt
+	f.dial.recorded = &capture.Prompts{Before: "\x00<before>", After: " <after> "}
+	if _, _, err := f.app.Collect(ctx, []string{h.String()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	f.app.OpenSource = nil
+	// netops keeps the last complete capture in .old during a save.
+	dir := filepath.Join(f.c.raw.Root(), h.String())
+	if err := os.Rename(dir, dir+".old"); err != nil {
+		t.Fatal(err)
+	}
+	v, err := f.app.Open(ctx, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := workflow.RefreshRequest{Devices: v.Ledger.Devices()[:1], Dims: []evidence.Dimension{swtele.DimCPU}}
+	_, v, err = f.app.Refresh(ctx, v, req)
+	if err != nil {
+		t.Fatalf("stored live input did not round trip: %v", err)
+	}
+	c, ok, err := f.c.raw.Load(ctx, h)
+	if err != nil || !ok {
+		t.Fatalf("load: %v", err)
+	}
+	c.Outputs[0].RecordedPrompts.Before = "<changed>"
+	if err := f.c.raw.Save(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	req.Devices = v.Ledger.Devices()[:1]
+	if _, _, err := f.app.Refresh(ctx, v, req); !errors.Is(err, workflow.ErrNoSource) {
+		t.Fatalf("changed recorded prompt: %v", err)
+	}
+}

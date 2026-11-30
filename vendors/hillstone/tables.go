@@ -326,7 +326,7 @@ func decodeLog(doc *clidoc.Doc, st *state) {
 }
 
 var (
-	lldpTotal = regexp.MustCompile(`^Total lldp neighbor number: \d+`)
+	lldpLocal = regexp.MustCompile(`^[[:alpha:]][[:alnum:]-]*[0-9]+(?:[./-][0-9]+)*$`)
 	lldpHdr   = regexp.MustCompile(`^System Name\s+Local Interface\s+Chassis ID\s+Port ID`)
 )
 
@@ -334,18 +334,20 @@ var (
 // and port IDs may carry raw bytes.
 func decodeLLDP(doc *clidoc.Doc, st *state) {
 	var cols parse.Columns
+	count := 0
 	for _, l := range doc.Lines {
 		switch {
-		case blank(l.Text), clidoc.Rule(l.Text), lldpTotal.MatchString(l.Text):
+		case blank(l.Text), clidoc.Rule(l.Text):
 		case lldpHdr.MatchString(l.Text):
 			cols, _ = parse.HeaderColumns(l.Text, "System Name", "Local Interface", "Chassis ID", "Port ID")
 		case cols.Len() == 4:
 			m := cols.Cells(l.Text)
-			if m[1] == "" {
+			if !lldpLocal.MatchString(m[1]) || m[2] == "" {
 				continue
 			}
 			n := swtele.Neighbor{System: m[0], LocalPort: m[1], ChassisID: m[2], Port: printable(m[3]), Protocol: "lldp"}
-			n.ChassisMAC, _ = swtele.ParseMAC(m[3])
+			n.ChassisMAC, _ = swtele.ParseMAC(n.ChassisID)
+			count++
 			port(st, n.LocalPort)
 			st.dev.Neighbors = append(st.dev.Neighbors, n)
 		default:
@@ -353,6 +355,7 @@ func decodeLLDP(doc *clidoc.Doc, st *state) {
 		}
 		doc.Mark(l)
 	}
+	doc.CheckCount("Total lldp neighbor number", count)
 }
 
 // printable drops the bytes some neighbors put in their port ID.
@@ -363,4 +366,67 @@ func printable(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// DRAM describes installed memory, distinct from show memory's usable pool.
+var chassisDRAM = regexp.MustCompile(`^(\d+)\s*(MB|GB)$`)
+
+func decodeChassis(doc *clidoc.Doc, st *state) {
+	for _, line := range doc.Lines {
+		label, value, ok := clidoc.Label(line.Text)
+		if !ok {
+			continue
+		}
+		switch label {
+		case "Platform":
+			if value == "" {
+				continue
+			}
+			if st.dev.System.Model == "" {
+				st.dev.System.Model = value
+			}
+		case "DRAM":
+			m := chassisDRAM.FindStringSubmatch(value)
+			if m == nil {
+				continue
+			}
+			size := clidoc.Uint(m[1])
+			scale := uint64(1 << 20)
+			if m[2] == "GB" {
+				scale = 1 << 30
+			}
+			if !size.OK || size.V > ^uint64(0)/scale {
+				continue
+			}
+			st.dev.System.InstalledMemory = swtele.Some(size.V * scale)
+		default:
+			continue
+		}
+		doc.Mark(line)
+	}
+}
+
+var moduleHeader = regexp.MustCompile(`^\s*Slot\s+State\s+Module Type\s+Serial Number\s*$`)
+var moduleRow = regexp.MustCompile(`^\s*(\d+)\s+(\S+)\s+(.+?)\s{2,}(\S+)\s*$`)
+
+func decodeModules(doc *clidoc.Doc, st *state) {
+	header := false
+	for _, line := range doc.Lines {
+		switch {
+		case moduleHeader.MatchString(line.Text):
+			header = true
+		case header && clidoc.Rule(line.Text):
+		case header:
+			m := moduleRow.FindStringSubmatch(line.Text)
+			if m == nil {
+				continue
+			}
+			st.dev.System.Modules = append(st.dev.System.Modules, swtele.Module{
+				Slot: clidoc.Int(m[1]).V, Status: m[2], Model: m[3], Serial: m[4],
+			})
+		default:
+			continue
+		}
+		doc.Mark(line)
+	}
 }

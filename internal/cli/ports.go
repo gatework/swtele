@@ -48,7 +48,7 @@ func (f *portFilters) add(cmd *cobra.Command) {
 }
 
 // predicate builds the conjunction of the given filters.
-func (f *portFilters) predicate() (query.Port, error) {
+func (f *portFilters) predicate(cmd *cobra.Command) (query.Port, error) {
 	var ps []query.Port
 	if f.port != "" {
 		k := swtele.InterfaceKey(f.port)
@@ -91,8 +91,8 @@ func (f *portFilters) predicate() (query.Port, error) {
 	add(f.desc != "", query.Desc(f.desc))
 	add(f.vlan > 0, query.VLAN(f.vlan))
 	add(f.macsAbove > 0, query.MACsAbove(f.macsAbove))
-	add(f.utilAbove > 0, query.UtilAbove(f.utilAbove))
-	add(f.rateAbove > 0, query.RateAbove(f.rateAbove))
+	add(cmd.Flags().Changed("util-above"), query.UtilAbove(f.utilAbove))
+	add(cmd.Flags().Changed("rate-above"), query.RateAbove(f.rateAbove))
 	add(f.errors, query.Errors())
 	add(f.growing, query.Growing())
 	add(f.halfDuplex, query.HalfDuplex())
@@ -114,11 +114,11 @@ func (a *app) portCmd() *cobra.Command {
 			"  swtele port --role edge --macs-above 5 # 疑似私接交换机的接入口\n" +
 			"  swtele port --no-desc                  # up 但缺描述的端口",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := a.session(cmd, args, f.growing)
+			s, err := a.session(cmd, args, f.growing || f.port != "")
 			if err != nil {
 				return err
 			}
-			pred, err := f.predicate()
+			pred, err := f.predicate(cmd)
 			if err != nil {
 				return err
 			}
@@ -134,7 +134,7 @@ func (a *app) portCmd() *cobra.Command {
 				if i.Switching != nil {
 					mode = dash(modeText[i.Switching.Mode])
 				}
-				t.Add(r.Device.Name(), i.Name, stateText(i), speed(i.Speed), mode, vlanText(i), dash(i.Desc), dash(i.Aggregate),
+				t.Add(r.Device.Name(), i.Name, stateText(i, r.Config), speed(i.Speed), mode, vlanText(i), dash(i.Desc), dash(i.Aggregate),
 					dash(roleText[r.Role]), peerText(r.Peer, r.HasPeer), strconv.Itoa(r.MACs), count(i.Counters.CRC))
 			}
 			return a.emit(&o, "端口台账", t, rows, matched(len(rows), len(all), "个端口"), s.dataNote())
@@ -148,7 +148,7 @@ func (a *app) portCmd() *cobra.Command {
 // printPort is the detail view of one port.
 func (a *app) printPort(cmd *cobra.Command, s *session, r query.PortRow) error {
 	w, d, i := a.out(), r.Device, r.Port
-	fmt.Fprintf(w, "%s %s：%s，速率 %s %s，MTU %s\n", d.Name(), i.Name, stateText(i), speed(i.Speed), dash(duplexText[i.Duplex]), dash(optInt(i.MTU)))
+	fmt.Fprintf(w, "%s %s：%s，速率 %s %s，MTU %s\n", d.Name(), i.Name, stateText(i, r.Config), speed(i.Speed), dash(duplexText[i.Duplex]), dash(optInt(i.MTU)))
 	fmt.Fprintf(w, "描述：%s\n", dash(i.Desc))
 	fmt.Fprintf(w, "类型：%s，介质 %s，MAC %s，拓扑角色 %s", dash(kindText[i.Kind]), dash(i.Media), dash(i.MAC.String()), dash(roleText[r.Role]))
 	if i.Aggregate != "" {
@@ -199,15 +199,21 @@ func (a *app) printPort(cmd *cobra.Command, s *session, r query.PortRow) error {
 func printCounters(a *app, r query.PortRow) {
 	w, c := a.out(), r.Port.Counters
 	fmt.Fprintf(w, "流量：入 %s 包 / 出 %s 包", count(c.In.Packets), count(c.Out.Packets))
-	if rt := r.Port.Rates; rt.InBps.OK {
-		fmt.Fprintf(w, "，%s平均 入 %.1f Mb/s 出 %.1f Mb/s", window(rt.Window), rt.InBps.V/1e6, rt.OutBps.Or(0)/1e6)
+	if rt := r.Port.Rates; rt.InBps.OK || rt.OutBps.OK {
+		fmt.Fprintf(w, "，%s平均", window(rt.Window))
+		if rt.InBps.OK {
+			fmt.Fprintf(w, " 入 %.1f Mb/s", rt.InBps.V/1e6)
+		}
+		if rt.OutBps.OK {
+			fmt.Fprintf(w, " 出 %.1f Mb/s", rt.OutBps.V/1e6)
+		}
 	}
-	if u, ok := query.Utilization(r.Port); ok {
-		fmt.Fprintf(w, "（利用率 %s）", percent(u))
+	if load := r.Port.Utilization(r.Config).Peak(); load.OK {
+		fmt.Fprintf(w, "（利用率 %s）", percent(load.V))
 	}
 	fmt.Fprintln(w)
 	line := fmt.Sprintf("错包：CRC %s，输入错误 %s，giants %s，runts %s，出向丢弃 %s", count(c.CRC), count(c.In.Errors), count(c.Giants), count(c.Runts), count(c.Out.Discards))
-	if rate := query.ErrorRate(r.Port); rate > 0 {
+	if rate := c.InboundErrorRate(); rate.OK {
 		line += "，错误率 " + rateText(rate)
 	}
 	if g, ok := query.Growth(r); ok {
@@ -270,7 +276,7 @@ func (a *app) errorsCmd() *cobra.Command {
 				return err
 			}
 			f.errors = f.kind == "" && !f.growing
-			pred, err := f.predicate()
+			pred, err := f.predicate(cmd)
 			if err != nil {
 				return err
 			}
@@ -282,7 +288,7 @@ func (a *app) errorsCmd() *cobra.Command {
 				gx, _ := query.Growth(x)
 				gy, _ := query.Growth(y)
 				return cmp.Or(cmp.Compare(boolRank(y.Port.Up()), boolRank(x.Port.Up())), cmp.Compare(gy, gx),
-					cmp.Compare(query.ErrorRate(y.Port), query.ErrorRate(x.Port)))
+					cmp.Compare(y.Port.Counters.InboundErrorRate().Or(-1), x.Port.Counters.InboundErrorRate().Or(-1)))
 			})
 			t := &report.Table{Columns: []string{"设备", "端口", "状态", "CRC", "输入错误", "入包", "错误率", "较上批增长", "描述", "邻居"}}
 			for _, r := range rows {
@@ -290,8 +296,8 @@ func (a *app) errorsCmd() *cobra.Command {
 				if g, ok := query.Growth(r); ok {
 					grow = strconv.FormatUint(g, 10)
 				}
-				t.Add(r.Device.Name(), i.Name, stateText(i), count(i.Counters.CRC), count(i.Counters.In.Errors), count(i.Counters.In.Packets),
-					rateText(query.ErrorRate(i)), grow, dash(i.Desc), peerText(r.Peer, r.HasPeer))
+				t.Add(r.Device.Name(), i.Name, stateText(i, r.Config), count(i.Counters.CRC), count(i.Counters.In.Errors), count(i.Counters.In.Packets),
+					rateText(i.Counters.InboundErrorRate()), grow, dash(i.Desc), peerText(r.Peer, r.HasPeer))
 			}
 			notes := []string{matched(len(rows), len(all), "个端口"), s.dataNote()}
 			if s.v.Prev == nil {

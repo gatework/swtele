@@ -8,7 +8,6 @@ import (
 	"github.com/gatework/netops/assess"
 
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/topology"
 )
 
 func opticsRules() []rule {
@@ -33,7 +32,7 @@ func opticsRules() []rule {
 		}, laneImbalance),
 		assess.Check(assess.Meta{
 			ID: "optics.link_loss", Title: "光链路衰耗过大", Severity: assess.SeverityMedium, Category: assess.CategoryRuntime,
-			Requires: dims(swtele.DimOptics, swtele.DimNeighbors),
+			Requires: dims(swtele.DimOptics, swtele.DimInterfaces, swtele.DimNeighbors),
 			Params:   []assess.Param{assess.Number("multimode_db", 3), assess.Number("singlemode_db", 10)},
 		}, linkLoss),
 		assess.Check(assess.Meta{
@@ -164,7 +163,7 @@ func linkLoss(in assess.Input[*Target]) []assess.Finding {
 	mm, sm := in.Params.Number("multimode_db"), in.Params.Number("singlemode_db")
 	var out []assess.Finding
 	for _, link := range t.Graph.LinksOf(t.Device) {
-		if link.State != topology.Confirmed || link.B.Device == nil {
+		if !link.ConfirmedWith(swtele.DimOptics, swtele.DimInterfaces) {
 			continue
 		}
 		local, remote := t.Device.Interfaces.Get(link.A.Port), link.B.Device.Interfaces.Get(link.B.Port)

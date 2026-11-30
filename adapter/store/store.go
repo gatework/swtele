@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,15 +26,17 @@ import (
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
-	"github.com/gatework/swtele/metrics"
 )
 
 // ErrNoBatch reports a store without batches, or an unknown batch.
-var ErrNoBatch = errors.New("store: no ledger batch")
+var ErrNoBatch = ledger.ErrNoBatch
 
 // deviceLimit bounds one device file; MAC tables of core switches are the
 // largest part.
 const deviceLimit = 256 << 20
+
+// manifestLimit includes one short input fingerprint per device.
+const manifestLimit = 16 << 20
 
 // Store is the ledger area of the data directory.
 type Store struct {
@@ -44,11 +45,20 @@ type Store struct {
 
 // Open opens (creating) the store at root.
 func Open(root string) (*Store, error) {
+	return OpenContext(context.Background(), root)
+}
+
+// OpenContext opens root and recovers interrupted cache promotion under the writer lock.
+func OpenContext(ctx context.Context, root string) (*Store, error) {
 	s, err := nstore.Open(root)
 	if err != nil {
 		return nil, fmt.Errorf("store: %w", err)
 	}
-	return &Store{root: s}, nil
+	st := &Store{root: s}
+	if err := st.recoverInputs(ctx, true); err != nil {
+		return nil, fmt.Errorf("store: recover cached inputs: %w", err)
+	}
+	return st, nil
 }
 
 // Root returns the store directory.
@@ -56,55 +66,45 @@ func (s *Store) Root() string { return s.root.Root() }
 
 // Save writes a new batch of devices and makes it the latest.
 func (s *Store) Save(ctx context.Context, at time.Time, source string, devs []*swtele.Device, failed []string) (ledger.Manifest, error) {
-	lroot, err := s.root.Path("ledger")
+	expected, err := s.latestOrEmpty(ctx)
 	if err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
+		return ledger.Manifest{}, err
 	}
-	b, err := nstore.NewBatch(lroot, at)
-	if err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-	}
-	name := filepath.Base(b.Root())
-	m := ledger.Manifest{Schema: swtele.Schema, Batch: name, At: at.UTC(), Source: source, Failed: failed}
-	for _, d := range devs {
-		file := d.Identity.Mgmt.String()
-		if _, err := b.WriteJSON(ctx, "devices/"+file+".json", d); err != nil {
-			return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-		}
-		m.Devices = append(m.Devices, file)
-	}
-	if _, err := b.WriteJSON(ctx, "metrics.json", metrics.From(name, at, devs)); err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-	}
-	if _, err := b.WriteJSON(ctx, "manifest.json", m); err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-	}
-	if _, err := s.root.Write(ctx, "ledger/LATEST", []byte(name+"\n")); err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-	}
-	return m, nil
+	return s.Publish(ctx, expected, ledger.Manifest{At: at.UTC(), Source: source, Failed: failed}, devs, nil)
 }
 
 // Batches lists the batch names, oldest first.
 func (s *Store) Batches() ([]string, error) {
-	names, err := s.root.List("ledger")
+	all, err := s.batches()
 	if err != nil {
-		return nil, fmt.Errorf("store: %w", err)
+		return nil, err
 	}
-	out := slices.DeleteFunc(names, func(n string) bool { return n == "LATEST" || strings.HasPrefix(n, ".") })
-	return out, nil
+	// A completed manifest can exist briefly before the writer switches
+	// LATEST. A crashed writer's prepared batch remains private as well.
+	pending, err := os.ReadFile(filepath.Join(s.inputDir(), "batch"))
+	if errors.Is(err, os.ErrNotExist) {
+		return all, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: read publishing batch: %w", err)
+	}
+	latest, err := os.ReadFile(filepath.Join(s.Root(), "ledger", "LATEST"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("store: read latest batch: %w", err)
+	}
+	batch := strings.TrimSpace(string(pending))
+	if batch != strings.TrimSpace(string(latest)) {
+		all = slices.DeleteFunc(all, func(name string) bool { return name == batch })
+	}
+	return all, nil
 }
 
 // Latest returns the latest batch name.
 func (s *Store) Latest(ctx context.Context) (string, error) {
-	body, err := s.root.Read(ctx, "ledger/LATEST", 1<<10)
-	if errors.Is(err, nstore.ErrNotFound) {
-		return "", ErrNoBatch
+	if err := s.recoverInputs(ctx, false); err != nil {
+		return "", fmt.Errorf("store: recover cached inputs: %w", err)
 	}
-	if err != nil {
-		return "", fmt.Errorf("store: %w", err)
-	}
-	return strings.TrimSpace(string(body)), nil
+	return s.readLatest(ctx)
 }
 
 // Previous returns the batch before batch, or "" for the first.
@@ -122,14 +122,17 @@ func (s *Store) Previous(batch string) (string, error) {
 
 // Load reads a batch ("" for the latest) into a ledger.
 func (s *Store) Load(ctx context.Context, batch string) (*ledger.Ledger, ledger.Manifest, error) {
+	if err := s.recoverInputs(ctx, false); err != nil {
+		return nil, ledger.Manifest{}, fmt.Errorf("store: recover cached inputs: %w", err)
+	}
 	if batch == "" {
 		var err error
-		if batch, err = s.Latest(ctx); err != nil {
+		if batch, err = s.readLatest(ctx); err != nil {
 			return nil, ledger.Manifest{}, err
 		}
 	}
 	var m ledger.Manifest
-	if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/manifest.json", 1<<20, &m); err != nil {
+	if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/manifest.json", manifestLimit, &m); err != nil {
 		if errors.Is(err, nstore.ErrNotFound) {
 			return nil, ledger.Manifest{}, fmt.Errorf("%w: %s", ErrNoBatch, batch)
 		}
@@ -152,16 +155,27 @@ func (s *Store) Prune(ctx context.Context, keep int) (int, error) {
 	if keep <= 0 {
 		return 0, nil
 	}
-	all, err := s.Batches()
+	lock, err := s.root.Lock(ctx, "ledger", 30*time.Second)
+	if err != nil {
+		return 0, fmt.Errorf("store: %w", err)
+	}
+	defer func() { _ = lock.Close() }()
+	if err := s.recoverInputsLocked(ctx); err != nil {
+		return 0, fmt.Errorf("store: recover cached inputs: %w", err)
+	}
+	all, err := s.batches()
 	if err != nil {
 		return 0, err
 	}
-	latest, err := s.Latest(ctx)
+	latest, err := s.readLatest(ctx)
 	if err != nil && !errors.Is(err, ErrNoBatch) {
 		return 0, err
 	}
 	n := 0
-	for _, b := range all[:max(len(all)-keep, 0)] {
+	for _, b := range all {
+		if len(all)-n <= keep {
+			break
+		}
 		if b == latest {
 			continue
 		}
@@ -176,7 +190,10 @@ func (s *Store) Prune(ctx context.Context, keep int) (int, error) {
 // Manifest reads the manifest of batch.
 func (s *Store) Manifest(ctx context.Context, batch string) (ledger.Manifest, error) {
 	var m ledger.Manifest
-	if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/manifest.json", 1<<20, &m); err != nil {
+	if err := s.recoverInputs(ctx, false); err != nil {
+		return m, fmt.Errorf("store: recover cached inputs: %w", err)
+	}
+	if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/manifest.json", manifestLimit, &m); err != nil {
 		if errors.Is(err, nstore.ErrNotFound) {
 			return m, fmt.Errorf("%w: %s", ErrNoBatch, batch)
 		}
@@ -185,108 +202,48 @@ func (s *Store) Manifest(ctx context.Context, batch string) (ledger.Manifest, er
 	return m, nil
 }
 
-// ErrNoMetrics reports a batch written before metrics snapshots existed.
-var ErrNoMetrics = errors.New("store: batch has no metrics snapshot")
-
-// metricsLimit bounds one metrics snapshot.
-const metricsLimit = 64 << 20
-
-// Metrics reads the metrics snapshot of batch.
-func (s *Store) Metrics(ctx context.Context, batch string) (metrics.Snapshot, error) {
-	var m metrics.Snapshot
-	if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/metrics.json", metricsLimit, &m); err != nil {
-		if errors.Is(err, nstore.ErrNotFound) {
-			return m, fmt.Errorf("%w: %s", ErrNoMetrics, batch)
-		}
-		return m, fmt.Errorf("store: %w", err)
-	}
-	return m, nil
-}
-
-// SaveMetrics writes the metrics snapshot of an existing batch.
-func (s *Store) SaveMetrics(ctx context.Context, m metrics.Snapshot) error {
-	if _, err := s.root.WriteJSON(ctx, "ledger/"+m.Batch+"/metrics.json", m); err != nil {
-		return fmt.Errorf("store: %w", err)
-	}
-	return nil
-}
-
 // SaveDerived writes a batch that is parent with fresh devices replaced
 // or added, and makes it the latest. Devices left as they were are hard
 // links to the parent's files (copies where links fail), so a refresh of
 // a few devices costs their files only and pruning either batch leaves
 // the other intact.
 func (s *Store) SaveDerived(ctx context.Context, parent ledger.Manifest, at time.Time, fresh []*swtele.Device, dims []evidence.Dimension) (ledger.Manifest, error) {
-	lroot, err := s.root.Path("ledger")
-	if err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-	}
-	b, err := nstore.NewBatch(lroot, at)
-	if err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-	}
-	name := filepath.Base(b.Root())
-	m := ledger.Manifest{Schema: swtele.Schema, Batch: name, At: at.UTC(), Source: parent.Source, Failed: parent.Failed,
-		Parent: parent.Batch, Refreshed: &ledger.Refreshed{Dims: dims}}
-	renewed := map[string]bool{}
-	for _, d := range fresh {
-		file := d.Identity.Mgmt.String()
-		if _, err := b.WriteJSON(ctx, "devices/"+file+".json", d); err != nil {
-			return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-		}
-		renewed[file] = true
-		m.Refreshed.Hosts = append(m.Refreshed.Hosts, file)
-		m.Failed = slices.DeleteFunc(slices.Clone(m.Failed), func(h string) bool { return h == file })
-	}
-	m.Devices = append(m.Devices, m.Refreshed.Hosts...)
-	from := filepath.Join(lroot, parent.Batch, "devices")
-	to := filepath.Join(b.Root(), "devices")
-	for _, file := range parent.Devices {
-		if renewed[file] {
-			continue
-		}
-		if err := linkOrCopy(filepath.Join(from, file+".json"), filepath.Join(to, file+".json")); err != nil {
-			return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-		}
-		m.Devices = append(m.Devices, file)
-	}
-	slices.Sort(m.Refreshed.Hosts)
-	if err := ctx.Err(); err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-	}
-	snap, err := s.derivedMetrics(ctx, parent.Batch, name, at, fresh)
-	if err != nil {
-		return ledger.Manifest{}, err
-	}
-	if _, err := b.WriteJSON(ctx, "metrics.json", snap); err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-	}
-	if _, err := b.WriteJSON(ctx, "manifest.json", m); err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-	}
-	if _, err := s.root.Write(ctx, "ledger/LATEST", []byte(name+"\n")); err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
-	}
-	return m, nil
+	m := ledger.Manifest{At: at.UTC(), Parent: parent.Batch, Source: parent.Source, Refreshed: &ledger.Refreshed{Dims: dims}}
+	return s.Publish(ctx, parent.Batch, m, fresh, nil)
 }
 
-// derivedMetrics is the parent's snapshot with the fresh devices'
-// entries replaced; a parent without one is loaded whole.
-func (s *Store) derivedMetrics(ctx context.Context, parent, name string, at time.Time, fresh []*swtele.Device) (metrics.Snapshot, error) {
-	base, err := s.Metrics(ctx, parent)
-	if errors.Is(err, ErrNoMetrics) {
-		l, _, lerr := s.Load(ctx, parent)
-		if lerr != nil {
-			return metrics.Snapshot{}, lerr
-		}
-		base, err = metrics.From(parent, l.At, l.Devices()), nil
+func (s *Store) readLatest(ctx context.Context) (string, error) {
+	body, err := s.root.Read(ctx, "ledger/LATEST", 1<<10)
+	if errors.Is(err, nstore.ErrNotFound) {
+		return "", ErrNoBatch
 	}
 	if err != nil {
-		return metrics.Snapshot{}, err
+		return "", fmt.Errorf("store: %w", err)
 	}
-	maps.Copy(base.Devices, metrics.From(name, at, fresh).Devices)
-	base.Batch, base.At = name, at.UTC()
-	return base, nil
+	return strings.TrimSpace(string(body)), nil
+}
+
+func (s *Store) batches() ([]string, error) {
+	names, err := s.root.List("ledger")
+	if err != nil {
+		return nil, fmt.Errorf("store: %w", err)
+	}
+	var out []string
+	for _, n := range names {
+		if n == "LATEST" || strings.HasPrefix(n, ".") {
+			continue
+		}
+		path, err := s.root.Path("ledger/" + n + "/manifest.json")
+		if err != nil {
+			return nil, fmt.Errorf("store: %w", err)
+		}
+		if _, err := os.Stat(path); err == nil {
+			out = append(out, n)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("store: %w", err)
+		}
+	}
+	return out, nil
 }
 
 func linkOrCopy(from, to string) error {

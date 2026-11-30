@@ -64,52 +64,22 @@ func Device(d *swtele.Device, o Options) Summary {
 			continue
 		}
 		s.Physical++
-		shut := false
-		if c := d.Config.Port(i.Name); c != nil {
-			shut = c.Shutdown.Or(false)
-		}
+		cfg := d.Config.Port(i.Name)
 		switch {
-		case i.Admin == swtele.StateDown, shut:
+		case i.Disabled(cfg):
 			s.Disabled++ // shut down on purpose: not a port to reclaim
 		case i.Up():
 			s.Up++
-			if h, ok := hot(i, o.HotPercent); ok {
-				s.Hot = append(s.Hot, h)
+			if load := i.Utilization(cfg).Peak(); load.OK && load.V >= o.HotPercent {
+				s.Hot = append(s.Hot, Hot{Port: i.Name, Desc: i.Desc, Percent: load.V, Speed: i.Speed.V})
 			}
 		default:
 			s.Down++
-			if idle, ok := idleFor(d, i, window); ok {
-				s.Idle = append(s.Idle, idle)
+			if since, never, ok := i.DownFor(cfg, d.CollectedAt(swtele.DimFlap)); ok && (never || since >= window) {
+				s.Idle = append(s.Idle, Idle{Port: i.Name, Desc: i.Desc, Since: since, Never: never})
 			}
 		}
 	}
 	slices.SortFunc(s.Hot, func(a, b Hot) int { return cmp.Compare(b.Percent, a.Percent) })
 	return s
-}
-
-// idleFor reports a down port idle for at least window: it never flapped
-// (never came up), or its last change is older than window.
-func idleFor(d *swtele.Device, i *swtele.Interface, window time.Duration) (Idle, bool) {
-	idle := Idle{Port: i.Name, Desc: i.Desc}
-	switch {
-	case i.Flap.Never:
-		idle.Never = true
-		return idle, true
-	case i.Flap.Since.OK:
-		idle.Since = i.Flap.Since.V
-	case i.Flap.LastDown.OK:
-		idle.Since = d.Observed.Sub(i.Flap.LastDown.V)
-	default:
-		return idle, false // no evidence of how long it has been down
-	}
-	return idle, idle.Since >= window
-}
-
-func hot(i *swtele.Interface, limit float64) (Hot, bool) {
-	speed, ok := i.Speed.Get()
-	if !ok || speed == 0 {
-		return Hot{}, false
-	}
-	pct := max(i.Rates.InBps.Or(0), i.Rates.OutBps.Or(0)) * 100 / float64(speed)
-	return Hot{Port: i.Name, Desc: i.Desc, Percent: pct, Speed: speed}, pct >= limit
 }

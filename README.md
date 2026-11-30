@@ -14,7 +14,7 @@ swtele 是网络设备运行态台账。它解析 H3C Comware、Cisco NX-OS、Ci
 使用 Go 1.26 或更高版本安装。
 
 ```sh
-go install github.com/gatework/swtele/cmd/swtele@v0.1.0
+go install github.com/gatework/swtele/cmd/swtele@v0.3.0
 ```
 
 ## 使用

@@ -309,7 +309,7 @@ func printPortSummary(w io.Writer, s *session, d *swtele.Device) {
 			continue
 		}
 		switch {
-		case i.Admin == swtele.StateDown:
+		case i.Disabled(d.Config.Port(i.Name)):
 			shut++
 		case i.Up():
 			up++
@@ -340,13 +340,15 @@ func printPortSummary(w io.Writer, s *session, d *swtele.Device) {
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "  光模块 %d 个（up 口异常 %d），聚合组 %d，ARP %d，MAC %d\n", optics, alarms, len(d.Aggregates), len(d.L3.ARP), len(d.L2.MACs))
 	rows := query.Filter(s.q.Ports([]*swtele.Device{d}), query.Errors())
-	slices.SortFunc(rows, func(x, y query.PortRow) int { return cmp.Compare(query.ErrorRate(y.Port), query.ErrorRate(x.Port)) })
+	slices.SortFunc(rows, func(x, y query.PortRow) int {
+		return cmp.Compare(y.Port.Counters.InboundErrorRate().Or(-1), x.Port.Counters.InboundErrorRate().Or(-1))
+	})
 	for n, r := range rows {
 		if n == 3 {
 			fmt.Fprintf(w, "    ……共 %d 个端口有错包，见 swtele errors %s\n", len(rows), d.Identity.Mgmt)
 			break
 		}
-		fmt.Fprintf(w, "    错包：%s CRC %s 输入错误 %s，错误率 %s\n", r.Port.Name, count(r.Port.Counters.CRC), count(r.Port.Counters.In.Errors), rateText(query.ErrorRate(r.Port)))
+		fmt.Fprintf(w, "    错包：%s CRC %s 输入错误 %s，错误率 %s\n", r.Port.Name, count(r.Port.Counters.CRC), count(r.Port.Counters.In.Errors), rateText(r.Port.Counters.InboundErrorRate()))
 	}
 }
 

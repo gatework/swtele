@@ -47,7 +47,7 @@ func (d *Dir) Hosts(context.Context) ([]netip.Addr, error) {
 
 // Load reads the capture of host.
 func (d *Dir) Load(ctx context.Context, host netip.Addr) (capture.Capture, error) {
-	c, err := nsnap.ReadDir(ctx, filepath.Join(d.root, host.String()))
+	c, err := readNumbered(ctx, filepath.Join(d.root, host.String()))
 	if err != nil {
 		return capture.Capture{}, fmt.Errorf("snapshot: %w", err)
 	}

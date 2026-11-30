@@ -407,16 +407,19 @@ func decodeLog(doc *clidoc.Doc, st *state) {
 func itoaYear(y int) string { return time.Date(y, 1, 1, 0, 0, 0, 0, time.UTC).Format("2006") }
 
 var (
-	lldpRule = regexp.MustCompile(`^-{10,}$`)
-	lldpKV   = regexp.MustCompile(`^([A-Za-z][A-Za-z ]*?)\s*:\s?(.*)$`)
+	lldpRule   = regexp.MustCompile(`^-{10,}$`)
+	lldpDetail = regexp.MustCompile(`(?i)^(?:(?:Physical media capabilities|Media attachment unit type|Port Description)\s*-?\s*not advertised|Auto Negotiation(?: -)? (?:not supported|supported,? disabled|supported,? enabled)|\.?[0-9]+(?:\.[0-9]+){5,}\.?|other/unknown)$`)
+	lldpKV     = regexp.MustCompile(`^([A-Za-z][A-Za-z ]*?)\s*:\s?(.*)$`)
 )
 
 // decodeLLDP reads "------" separated neighbor blocks; the system
 // description and management addresses continue on following lines.
 func decodeLLDP(doc *clidoc.Doc, st *state) {
 	var cur *swtele.Neighbor
+	count := 0
 	flush := func() {
 		if cur != nil && cur.LocalPort != "" {
+			count++
 			port(st, cur.LocalPort)
 			st.dev.Neighbors = append(st.dev.Neighbors, *cur)
 		}
@@ -429,7 +432,9 @@ func decodeLLDP(doc *clidoc.Doc, st *state) {
 		case lldpRule.MatchString(text):
 			flush()
 			cur, inDesc = &swtele.Neighbor{Protocol: "lldp"}, false
-		case cur == nil, text == "":
+		case text == "":
+		case cur == nil:
+			continue
 		case strings.HasPrefix(text, "Time remaining:"):
 			inDesc = false
 		case strings.HasPrefix(text, "System Description:"):
@@ -442,32 +447,45 @@ func decodeLLDP(doc *clidoc.Doc, st *state) {
 			}
 		case lldpKV.MatchString(text):
 			m := lldpKV.FindStringSubmatch(text)
-			switch v := strings.TrimSpace(m[2]); strings.ToLower(m[1]) {
-			case "local intf":
-				cur.LocalPort = longName(v)
-			case "chassis id":
-				cur.ChassisID = v
-				cur.ChassisMAC, _ = swtele.ParseMAC(v)
-			case "port id":
-				cur.Port = v
-			case "port description":
-				cur.PortDesc = v
-			case "system name":
-				cur.System = v
-			case "vlan id":
-				cur.PVID = clidoc.Int(v)
-			case "enabled capabilities":
-				cur.Capabilities = strings.Split(v, ",")
+			if !lldpField(cur, strings.ToLower(m[1]), strings.TrimSpace(m[2])) {
+				continue
 			}
-		case strings.HasPrefix(l.Text, "    "):
-			// indented detail of a multi-line TLV (capabilities, OIDs)
-		case strings.HasPrefix(text, "OID") || strings.HasPrefix(text, "IPV6") || strings.Count(text, ".") > 5 || strings.Contains(text, " - "):
+		case lldpDetail.MatchString(text):
+		case strings.HasPrefix(text, "IPV6: "):
+			if a, err := netip.ParseAddr(strings.TrimSpace(strings.TrimPrefix(text, "IPV6: "))); err != nil || !a.Is6() {
+				continue
+			}
 		default:
 			continue
 		}
 		doc.Mark(l)
 	}
 	flush()
+	doc.CheckCount("Total entries displayed", count)
+}
+
+func lldpField(cur *swtele.Neighbor, key, v string) bool {
+	switch key {
+	case "local intf":
+		cur.LocalPort = longName(v)
+	case "chassis id":
+		cur.ChassisID = v
+		cur.ChassisMAC, _ = swtele.ParseMAC(v)
+	case "port id":
+		cur.Port = v
+	case "port description":
+		cur.PortDesc = v
+	case "system name":
+		cur.System = v
+	case "vlan id":
+		cur.PVID = clidoc.Int(v)
+	case "enabled capabilities":
+		cur.Capabilities = strings.Split(v, ",")
+	case "management addresses", "system capabilities", "oid", "physical media capabilities", "media attachment unit type":
+	default:
+		return false
+	}
+	return true
 }
 
 var (
@@ -480,28 +498,24 @@ var (
 // decodeCDP adds neighbors seen only through CDP and the platform of the
 // LLDP ones.
 func decodeCDP(doc *clidoc.Doc, st *state) {
-	_, blocks := doc.Blocks(cdpStart.MatchString)
-	doc.Mark(doc.Lines...)
-	for _, block := range blocks {
-		n := swtele.Neighbor{Protocol: "cdp", System: strings.TrimSpace(cdpStart.FindStringSubmatch(block[0].Text)[1])}
-		for _, l := range block[1:] {
-			switch text := l.Text; {
-			case cdpIntf.MatchString(text):
-				m := cdpIntf.FindStringSubmatch(text)
-				n.LocalPort, n.Port = longName(m[1]), m[2]
-			case cdpPlat.MatchString(text):
-				n.Platform = strings.TrimSpace(cdpPlat.FindStringSubmatch(text)[1])
-			case cdpAddr.MatchString(text) && !n.MgmtAddr.IsValid():
-				n.MgmtAddr, _ = netip.ParseAddr(cdpAddr.FindStringSubmatch(text)[1])
-			}
+	pre, blocks := doc.Blocks(cdpStart.MatchString)
+	count := 0
+	for _, l := range pre {
+		if clidoc.Rule(l.Text) {
+			doc.Mark(l)
 		}
+	}
+	for _, block := range blocks {
+		n := cdpNeighbor(doc, block)
 		if n.LocalPort == "" {
+			doc.Issue(clidoc.IssueValue, &block[0])
 			continue
 		}
+		count++
 		merged := false
 		for i := range st.dev.Neighbors {
 			x := &st.dev.Neighbors[i]
-			if swtele.InterfaceKey(x.LocalPort) == swtele.InterfaceKey(n.LocalPort) && x.Protocol == "lldp" {
+			if swtele.InterfaceKey(x.LocalPort) == swtele.InterfaceKey(n.LocalPort) && swtele.InterfaceKey(x.Port) == swtele.InterfaceKey(n.Port) && x.Protocol == "lldp" {
 				x.Platform, merged = n.Platform, true
 			}
 		}
@@ -510,4 +524,44 @@ func decodeCDP(doc *clidoc.Doc, st *state) {
 			st.dev.Neighbors = append(st.dev.Neighbors, n)
 		}
 	}
+	doc.CheckCount("Total cdp entries displayed", count)
+}
+
+func cdpNeighbor(doc *clidoc.Doc, block []parse.Line) swtele.Neighbor {
+	n := swtele.Neighbor{Protocol: "cdp", System: strings.TrimSpace(cdpStart.FindStringSubmatch(block[0].Text)[1])}
+	doc.Mark(block[0])
+	version := false
+	for _, l := range block[1:] {
+		switch text := l.Text; {
+		case blank(text), clidoc.Rule(text):
+		case cdpIntf.MatchString(text):
+			m := cdpIntf.FindStringSubmatch(text)
+			n.LocalPort, n.Port = longName(m[1]), m[2]
+		case cdpPlat.MatchString(text):
+			n.Platform = strings.TrimSpace(cdpPlat.FindStringSubmatch(text)[1])
+		case cdpAddr.MatchString(text):
+			a, err := netip.ParseAddr(cdpAddr.FindStringSubmatch(text)[1])
+			if err != nil {
+				continue
+			}
+			if !n.MgmtAddr.IsValid() {
+				n.MgmtAddr = a
+			}
+		default:
+			label, _, _ := clidoc.Label(text)
+			switch strings.ToLower(label) {
+			case "version":
+				version = true
+			case "advertisement version":
+				version = false
+			case "entry address(es)", "management address(es)", "holdtime", "duplex", "native vlan", "vtp management domain":
+			default:
+				if !version {
+					continue
+				}
+			}
+		}
+		doc.Mark(l)
+	}
+	return n
 }
