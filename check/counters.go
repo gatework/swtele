@@ -2,24 +2,27 @@ package check
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/swtele"
 )
 
-// errorCounters are the inbound error counters a growth check watches.
+// errorCounters pairs each error counter with its direction.
 var errorCounters = []struct {
-	name string
-	get  func(*swtele.Interface) swtele.Opt[uint64]
+	name     string
+	get      func(*swtele.Interface) swtele.Opt[uint64]
+	outbound bool
 }{
-	{"CRC", func(i *swtele.Interface) swtele.Opt[uint64] { return i.Counters.CRC }},
-	{"input_errors", func(i *swtele.Interface) swtele.Opt[uint64] { return i.Counters.In.Errors }},
-	{"giants", func(i *swtele.Interface) swtele.Opt[uint64] { return i.Counters.Giants }},
-	{"runts", func(i *swtele.Interface) swtele.Opt[uint64] { return i.Counters.Runts }},
-	{"output_errors", func(i *swtele.Interface) swtele.Opt[uint64] { return i.Counters.Out.Errors }},
+	{"CRC", func(i *swtele.Interface) swtele.Opt[uint64] { return i.Counters.CRC }, false},
+	{"input_errors", func(i *swtele.Interface) swtele.Opt[uint64] { return i.Counters.In.Errors }, false},
+	{"giants", func(i *swtele.Interface) swtele.Opt[uint64] { return i.Counters.Giants }, false},
+	{"runts", func(i *swtele.Interface) swtele.Opt[uint64] { return i.Counters.Runts }, false},
+	{"output_errors", func(i *swtele.Interface) swtele.Opt[uint64] { return i.Counters.Out.Errors }, true},
 }
 
 func counterRules() []rule {
@@ -47,39 +50,35 @@ func counterRules() []rule {
 	}
 }
 
-// delta returns now-was, and false when the counter went backwards (the
-// counters were cleared or the device restarted) or either is missing.
-func delta(now, was swtele.Opt[uint64]) (uint64, bool) {
-	if !now.OK || !was.OK || now.V < was.V {
-		return 0, false
-	}
-	return now.V - was.V, true
-}
-
 func errorGrowth(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
-	if t.Prev == nil {
+	elapsed := t.Elapsed()
+	if elapsed == 0 {
 		return nil
 	}
 	minDelta, minRatio := uint64(max(in.Params.Integer("min_delta"), 1)), in.Params.Number("min_ratio")
-	elapsed := t.Elapsed()
 	var out []assess.Finding
 	for _, i := range t.Device.Interfaces.All() {
 		p := prevInterface(t, i.Name)
 		if p == nil || i.Kind != swtele.KindPhysical {
 			continue
 		}
-		pkts, okPkts := delta(i.Counters.In.Packets, p.Counters.In.Packets)
+		inPkts := swtele.CounterDelta(p.Counters.In.Packets, i.Counters.In.Packets, elapsed).Delta
+		outPkts := swtele.CounterDelta(p.Counters.Out.Packets, i.Counters.Out.Packets, elapsed).Delta
 		var grew []string
 		for _, c := range errorCounters {
-			d, ok := delta(c.get(i), c.get(p))
-			if !ok || d < minDelta {
+			d := swtele.CounterDelta(c.get(p), c.get(i), elapsed).Delta
+			if !d.OK || d.V < minDelta {
 				continue
 			}
-			if okPkts && pkts > 0 && float64(d)/float64(pkts) < minRatio {
+			pkts := inPkts
+			if c.outbound {
+				pkts = outPkts
+			}
+			if pkts.Or(0) > 0 && float64(d.V)/float64(pkts.V) < minRatio {
 				continue
 			}
-			grew = append(grew, fmt.Sprintf("%s +%d", c.name, d))
+			grew = append(grew, fmt.Sprintf("%s +%d", c.name, d.V))
 		}
 		if len(grew) == 0 {
 			continue
@@ -94,40 +93,49 @@ func errorGrowth(in assess.Input[*Target]) []assess.Finding {
 
 func errorHistory(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
-	minErrors, minRatio := uint64(in.Params.Integer("min_errors")), in.Params.Number("min_ratio")
+	minErrors, minRatio := uint64(max(1, in.Params.Integer("min_errors"))), in.Params.Number("min_ratio")
 	var out []assess.Finding
 	for _, i := range t.Device.Interfaces.All() {
 		if i.Kind != swtele.KindPhysical {
 			continue
 		}
-		crc, errs := i.Counters.CRC.Or(0), i.Counters.In.Errors.Or(0)
-		total := max(crc, errs)
-		pkts := i.Counters.In.Packets.Or(0)
-		if total < minErrors || pkts > 0 && float64(total)/float64(pkts) < minRatio {
+		c := i.Counters
+		total := c.InboundErrors()
+		if !total.OK || total.V < minErrors || c.In.Packets.Or(0) > 0 && float64(total.V)/float64(c.In.Packets.V) < minRatio {
 			continue
 		}
-		out = append(out, finding(t, portSubject(t.Device, i.Name), "历史错包累计",
-			fmt.Sprintf("自上次清零累计 CRC %d、输入错误 %d（输入包 %d）", crc, errs, pkts),
-			field("crc", crc), field("input_errors", errs)))
+		var detail []string
+		var fields []evidence.Field
+		for _, counter := range []struct {
+			key, label string
+			value      swtele.Opt[uint64]
+		}{{"crc", "CRC", c.CRC}, {"input_errors", "输入错误", c.In.Errors}, {"input_packets", "输入包", c.In.Packets}} {
+			if counter.value.OK {
+				detail = append(detail, counter.label+" "+strconv.FormatUint(counter.value.V, 10))
+				fields = append(fields, field(counter.key, counter.value.V))
+			}
+		}
+		out = append(out, finding(t, portSubject(t.Device, i.Name), "历史错包累计", "自上次清零累计 "+strings.Join(detail, "、"), fields...))
 	}
 	return out
 }
 
 func discardGrowth(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
-	if t.Prev == nil {
+	elapsed := t.Elapsed()
+	if elapsed == 0 {
 		return nil
 	}
-	minDelta := uint64(in.Params.Integer("min_delta"))
+	minDelta := uint64(max(1, in.Params.Integer("min_delta")))
 	var out []assess.Finding
 	for _, i := range t.Device.Interfaces.All() {
 		p := prevInterface(t, i.Name)
 		if p == nil {
 			continue
 		}
-		if d, ok := delta(i.Counters.Out.Discards, p.Counters.Out.Discards); ok && d >= minDelta {
+		if d := swtele.CounterDelta(p.Counters.Out.Discards, i.Counters.Out.Discards, elapsed).Delta; d.OK && d.V >= minDelta {
 			out = append(out, finding(t, portSubject(t.Device, i.Name), "出方向丢包增长",
-				fmt.Sprintf("%s 内丢弃 %d 个报文", t.Elapsed().Round(time.Minute), d), field("discards", d)))
+				fmt.Sprintf("%s 内丢弃 %d 个报文", elapsed.Round(time.Minute), d.V), field("discards", d.V)))
 		}
 	}
 	return out
@@ -138,17 +146,14 @@ func utilization(in assess.Input[*Target]) []assess.Finding {
 	limit := in.Params.Number("percent")
 	var out []assess.Finding
 	for _, i := range t.Device.Interfaces.All() {
-		speed, ok := i.Speed.Get()
-		if !ok || speed == 0 || !i.Up() {
-			continue
-		}
-		for dir, r := range map[string]swtele.Opt[float64]{"入": i.Rates.InBps, "出": i.Rates.OutBps} {
-			if !r.OK {
-				continue
-			}
-			if pct := r.V * 100 / float64(speed); pct >= limit {
+		load := i.Utilization(t.Device.Config.Port(i.Name))
+		for _, dir := range []struct {
+			name string
+			pct  swtele.Opt[float64]
+		}{{"入", load.In}, {"出", load.Out}} {
+			if dir.pct.OK && dir.pct.V >= limit {
 				out = append(out, finding(t, portSubject(t.Device, i.Name), "利用率过高",
-					fmt.Sprintf("%s方向 %.1f%%（%s 平均）", dir, pct, i.Rates.Window), field("percent", round(pct)), field("direction", dir)))
+					fmt.Sprintf("%s方向 %.1f%%（%s 平均）", dir.name, dir.pct.V, i.Rates.Window), field("percent", round(dir.pct.V)), field("direction", dir.name)))
 			}
 		}
 	}

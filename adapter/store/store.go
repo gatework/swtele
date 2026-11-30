@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -185,32 +184,6 @@ func (s *Store) Manifest(ctx context.Context, batch string) (ledger.Manifest, er
 	return m, nil
 }
 
-// ErrNoMetrics reports a batch written before metrics snapshots existed.
-var ErrNoMetrics = errors.New("store: batch has no metrics snapshot")
-
-// metricsLimit bounds one metrics snapshot.
-const metricsLimit = 64 << 20
-
-// Metrics reads the metrics snapshot of batch.
-func (s *Store) Metrics(ctx context.Context, batch string) (metrics.Snapshot, error) {
-	var m metrics.Snapshot
-	if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/metrics.json", metricsLimit, &m); err != nil {
-		if errors.Is(err, nstore.ErrNotFound) {
-			return m, fmt.Errorf("%w: %s", ErrNoMetrics, batch)
-		}
-		return m, fmt.Errorf("store: %w", err)
-	}
-	return m, nil
-}
-
-// SaveMetrics writes the metrics snapshot of an existing batch.
-func (s *Store) SaveMetrics(ctx context.Context, m metrics.Snapshot) error {
-	if _, err := s.root.WriteJSON(ctx, "ledger/"+m.Batch+"/metrics.json", m); err != nil {
-		return fmt.Errorf("store: %w", err)
-	}
-	return nil
-}
-
 // SaveDerived writes a batch that is parent with fresh devices replaced
 // or added, and makes it the latest. Devices left as they were are hard
 // links to the parent's files (copies where links fail), so a refresh of
@@ -254,7 +227,7 @@ func (s *Store) SaveDerived(ctx context.Context, parent ledger.Manifest, at time
 	if err := ctx.Err(); err != nil {
 		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
 	}
-	snap, err := s.derivedMetrics(ctx, parent.Batch, name, at, fresh)
+	snap, err := s.derivedMetrics(ctx, parent.Batch, name, at, fresh, m.Refreshed)
 	if err != nil {
 		return ledger.Manifest{}, err
 	}
@@ -268,25 +241,6 @@ func (s *Store) SaveDerived(ctx context.Context, parent ledger.Manifest, at time
 		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
 	}
 	return m, nil
-}
-
-// derivedMetrics is the parent's snapshot with the fresh devices'
-// entries replaced; a parent without one is loaded whole.
-func (s *Store) derivedMetrics(ctx context.Context, parent, name string, at time.Time, fresh []*swtele.Device) (metrics.Snapshot, error) {
-	base, err := s.Metrics(ctx, parent)
-	if errors.Is(err, ErrNoMetrics) {
-		l, _, lerr := s.Load(ctx, parent)
-		if lerr != nil {
-			return metrics.Snapshot{}, lerr
-		}
-		base, err = metrics.From(parent, l.At, l.Devices()), nil
-	}
-	if err != nil {
-		return metrics.Snapshot{}, err
-	}
-	maps.Copy(base.Devices, metrics.From(name, at, fresh).Devices)
-	base.Batch, base.At = name, at.UTC()
-	return base, nil
 }
 
 func linkOrCopy(from, to string) error {

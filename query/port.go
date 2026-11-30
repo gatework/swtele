@@ -30,18 +30,17 @@ func (c Context) Ports(devs []*swtele.Device) []PortRow {
 	var out []PortRow
 	for _, d := range devs {
 		prev := c.prev(d)
+		elapsed := d.SampleInterval(prev, swtele.DimCounters)
 		for _, i := range d.Interfaces.All() {
 			if i.Kind != swtele.KindPhysical && i.Kind != swtele.KindAggregate && i.Kind != swtele.KindMgmt {
 				continue
 			}
-			r := PortRow{Device: d, Port: i, Role: c.Graph.Role(d, i.Name), MACs: c.Ledger.PortMACs(d, i.Name), Elapsed: c.elapsed(d)}
+			r := PortRow{Device: d, Port: i, Role: c.Graph.Role(d, i.Name), MACs: c.Ledger.PortMACs(d, i.Name), Elapsed: elapsed}
 			r.Peer, r.HasPeer = c.Graph.Peer(d, i.Name)
 			if prev != nil {
 				r.Prev = prev.Interfaces.Get(i.Name)
 			}
-			if d.Config != nil {
-				r.Config = d.Config.Port(i.Name)
-			}
+			r.Config = d.Config.Port(i.Name)
 			out = append(out, r)
 		}
 	}
@@ -57,11 +56,11 @@ func Status(s string) Port {
 		i := r.Port
 		switch s {
 		case "up":
-			return i.Up()
+			return i.Up() && !i.Disabled(r.Config)
 		case "down":
-			return !i.Up() && i.Admin != swtele.StateDown
+			return i.Oper == swtele.StateDown && !i.Disabled(r.Config)
 		case "admin-down":
-			return i.Admin == swtele.StateDown
+			return i.Disabled(r.Config)
 		case "err-disabled":
 			return i.DownCause == swtele.CauseErrDisabled
 		case "stp-down":
@@ -74,18 +73,7 @@ func Status(s string) Port {
 // DownFor returns how long a down port has been down, and whether that is
 // known: never up, or the time since its last flap or down event.
 func DownFor(r PortRow) (d time.Duration, never, ok bool) {
-	i := r.Port
-	switch {
-	case i.Up() || i.Admin == swtele.StateDown:
-		return 0, false, false
-	case i.Flap.Never:
-		return 0, true, true
-	case i.Flap.Since.OK:
-		return i.Flap.Since.V, false, true
-	case i.Flap.LastDown.OK:
-		return r.Device.Observed.Sub(i.Flap.LastDown.V), false, true
-	}
-	return 0, false, false
+	return r.Port.DownFor(r.Config, r.Device.CollectedAt(swtele.DimFlap))
 }
 
 // Idle matches a down, enabled physical port down for at least window
@@ -102,24 +90,12 @@ func Idle(window time.Duration) Port {
 
 // ErrorCount returns the inbound error total (CRC or input errors).
 func ErrorCount(i *swtele.Interface) uint64 {
-	return max(i.Counters.CRC.Or(0), i.Counters.In.Errors.Or(0))
+	return i.Counters.InboundErrors().Or(0)
 }
 
-// ErrorRate returns the share of received packets that were errored, from
-// 0 to 1: CRC errors over received packets, or input errors when the
-// device counts no CRC. Input errors also count events such as aborts, so
-// the share is capped at 1.
-func ErrorRate(i *swtele.Interface) float64 {
-	pkts := i.Counters.In.Packets.Or(0)
-	if pkts == 0 {
-		return 0
-	}
-	errs := i.Counters.CRC.Or(0)
-	if !i.Counters.CRC.OK {
-		errs = i.Counters.In.Errors.Or(0)
-	}
-	return min(1, float64(errs)/float64(pkts))
-}
+// ErrorRate returns the inbound error share, or zero when it is unknown.
+// Counters.InboundErrorRate preserves absence for filters and reports.
+func ErrorRate(i *swtele.Interface) float64 { return i.Counters.InboundErrorRate().Or(0) }
 
 // Growth returns how much the inbound errors grew since the previous
 // batch, and whether it is known (both present and not cleared).
@@ -127,11 +103,7 @@ func Growth(r PortRow) (uint64, bool) {
 	if r.Prev == nil {
 		return 0, false
 	}
-	now, was := ErrorCount(r.Port), ErrorCount(r.Prev)
-	if now < was {
-		return 0, false // counters cleared or device restarted
-	}
-	return now - was, true
+	return r.Port.Counters.InboundGrowth(r.Prev.Counters, r.Elapsed).Get()
 }
 
 // Errors matches ports with inbound errors.
@@ -146,7 +118,12 @@ func Growing() Port {
 }
 
 // RateAbove matches ports whose error rate exceeds limit.
-func RateAbove(limit float64) Port { return func(r PortRow) bool { return ErrorRate(r.Port) > limit } }
+func RateAbove(limit float64) Port {
+	return func(r PortRow) bool {
+		rate := r.Port.Counters.InboundErrorRate()
+		return rate.OK && rate.V > limit
+	}
+}
 
 // Kind matches ports with a nonzero counter of one kind: crc, giants,
 // runts, discards, pause.
@@ -161,9 +138,9 @@ func Kind(kind string) Port {
 		case "runts":
 			return c.Runts.Or(0) > 0
 		case "discards":
-			return c.In.Discards.Or(0)+c.Out.Discards.Or(0) > 0
+			return c.In.Discards.Or(0) > 0 || c.Out.Discards.Or(0) > 0
 		case "pause":
-			return c.In.Pause.Or(0)+c.Out.Pause.Or(0) > 0
+			return c.In.Pause.Or(0) > 0 || c.Out.Pause.Or(0) > 0
 		}
 		return false
 	}
@@ -189,16 +166,12 @@ func SpeedBelow(bps uint64) Port {
 
 // Utilization returns the busier direction's load in percent of speed.
 func Utilization(i *swtele.Interface) (float64, bool) {
-	s, ok := i.Speed.Get()
-	if !ok || s == 0 || !i.Up() {
-		return 0, false
-	}
-	return max(i.Rates.InBps.Or(0), i.Rates.OutBps.Or(0)) * 100 / float64(s), true
+	return i.Utilization(nil).Peak().Get()
 }
 
 // UtilAbove matches ports loaded above pct.
 func UtilAbove(pct float64) Port {
-	return func(r PortRow) bool { u, ok := Utilization(r.Port); return ok && u >= pct }
+	return func(r PortRow) bool { u := r.Port.Utilization(r.Config).Peak(); return u.OK && u.V >= pct }
 }
 
 // Mode matches the switching mode (access, trunk, hybrid, routed).

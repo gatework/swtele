@@ -89,8 +89,8 @@ func portState(d *swtele.Device, port string) string {
 	if i.Aggregate != "" {
 		out += "（" + i.Aggregate + "）"
 	}
-	if !i.Up() {
-		out += " " + stateText(i)
+	if cfg := d.Config.Port(i.Name); !i.Up() || i.Disabled(cfg) {
+		out += " " + stateText(i, cfg)
 	}
 	return out
 }

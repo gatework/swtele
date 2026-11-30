@@ -166,3 +166,25 @@ func TestLinkConsistency(t *testing.T) {
 		t.Errorf("mtu %+v", fs)
 	}
 }
+
+func TestDirectionalCounterEvidence(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	prev, now := dev(at), dev(at.Add(time.Hour))
+	for _, d := range []*swtele.Device{prev, now} {
+		i := d.Interfaces.Ensure("GE1/0/1")
+		i.Kind = swtele.KindPhysical
+		i.Counters.Out.Errors = swtele.Some[uint64](0)
+		i.Counters.In.Packets = swtele.Some[uint64](0)
+		i.Counters.Out.Packets = swtele.Some[uint64](0)
+	}
+	c := &now.Interfaces.Get("GE1/0/1").Counters
+	c.Out.Errors, c.Out.Packets, c.In.Packets = swtele.Some[uint64](11), swtele.Some[uint64](100), swtele.Some[uint64](1e9)
+	if got := run(t, now, prev)["counters.error_growth"]; got != 1 {
+		t.Errorf("outbound growth with a busy inbound direction = %d findings", got)
+	}
+	now.Collect(swtele.DimCounters, at)
+	if got := run(t, now, prev)["counters.error_growth"]; got != 0 {
+		t.Errorf("new batch with old counter sample = %d findings", got)
+	}
+}

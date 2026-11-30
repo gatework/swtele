@@ -1,7 +1,11 @@
 package store_test
 
 import (
+	"errors"
+	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -10,6 +14,8 @@ import (
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
+	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/metrics"
 )
 
 func TestRoundTripAndPrune(t *testing.T) {
@@ -45,5 +51,87 @@ func TestRoundTripAndPrune(t *testing.T) {
 	}
 	if all, _ := s.Batches(); len(all) != 1 || all[0] != m.Batch {
 		t.Errorf("batches after prune %v", all)
+	}
+}
+
+func TestMetricsRebuildFromOwningBatch(t *testing.T) {
+	t.Parallel()
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+	i := d.Interfaces.Ensure("GE1/0/1")
+	i.Kind, i.Counters.CRC = swtele.KindPhysical, swtele.Some[uint64](1<<55+1)
+	parent, err := s.Save(t.Context(), at, "", []*swtele.Device{d}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := func(batch string) string {
+		t.Helper()
+		path := filepath.Join(s.Root(), "ledger", batch, "metrics.json")
+		old := fmt.Sprintf(`{"schema":1,"batch":%q,"at":%q,"devices":{"192.0.2.1":{"observed":%q,"ports":{"GE1/0/1":{"crc":2}}}}}`, batch, at.Format(time.RFC3339), at.Format(time.RFC3339))
+		if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	legacy(parent.Batch)
+	d.Observed = at.Add(time.Hour)
+	d.Collect(swtele.DimCPU, d.Observed)
+	d.Collect(swtele.DimCounters, at)
+	child, err := s.SaveDerived(t.Context(), parent, d.Observed, []*swtele.Device{d}, []evidence.Dimension{swtele.DimCPU})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Prune(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Metrics(t.Context(), parent.Batch); !errors.Is(err, store.ErrNoBatch) {
+		t.Fatalf("pruned cache was recreated: %v", err)
+	}
+	path := legacy(child.Batch)
+	app := &workflow.App{Ledgers: s}
+	read := func() {
+		t.Helper()
+		snaps, err := app.Snapshots(t.Context(), child.Batch, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := snaps[0].Devices["192.0.2.1"]
+		if snaps[0].Schema != metrics.Schema || m.Ports["GE1/0/1"].CRC.V != 1<<55+1 || !m.Collected[swtele.DimCounters].Equal(at) {
+			t.Fatalf("child snapshot rebuilt from wrong evidence: %+v", snaps[0])
+		}
+	}
+	read()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	read()
+	for _, invalid := range []string{"{", `{"schema":2}`, fmt.Sprintf(`{"schema":999,"batch":%q}`, child.Batch)} {
+		if err := os.WriteFile(path, []byte(invalid), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := app.Snapshots(t.Context(), child.Batch, 1); err == nil {
+			t.Fatal("corrupt or unsupported metrics accepted")
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != invalid {
+			t.Fatalf("corrupt evidence was overwritten: %v", err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	devicePath := filepath.Join(filepath.Dir(path), "devices", "192.0.2.1.json")
+	if err := os.WriteFile(devicePath, []byte(`{"interfaces":[null]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Metrics(t.Context(), child.Batch); err == nil {
+		t.Error("rebuilt cache from corrupt device file")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("unexpected cache after failed rebuild: %v", err)
 	}
 }

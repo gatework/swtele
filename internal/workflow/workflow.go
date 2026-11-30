@@ -58,10 +58,9 @@ type Ledgers interface {
 	Latest(ctx context.Context) (string, error)
 	Manifest(ctx context.Context, batch string) (ledger.Manifest, error)
 	Prune(ctx context.Context, keep int) (int, error)
-	// Metrics reads a batch's snapshot, failing for batches written
-	// before snapshots existed; SaveMetrics fills those in.
+	// Metrics returns the current schema, rebuilding a missing or old cache
+	// from the owning batch.
 	Metrics(ctx context.Context, batch string) (metrics.Snapshot, error)
-	SaveMetrics(ctx context.Context, m metrics.Snapshot) error
 	// SaveDerived writes a batch that is parent with fresh devices
 	// replaced (or added), refreshed for dims, and makes it the latest.
 	SaveDerived(ctx context.Context, parent ledger.Manifest, at time.Time, fresh []*swtele.Device, dims []evidence.Dimension) (ledger.Manifest, error)
@@ -221,6 +220,9 @@ func (a *App) Changes(ctx context.Context, from, to string) ([]delta.Change, str
 // and including batch ("" for the latest), oldest first. A batch without
 // a snapshot is loaded once and its snapshot written back.
 func (a *App) Snapshots(ctx context.Context, batch string, n int) ([]metrics.Snapshot, error) {
+	if n <= 0 {
+		return nil, errors.New("workflow: batch count must be positive")
+	}
 	list, err := a.Ledgers.Batches()
 	if err != nil {
 		return nil, fmt.Errorf("workflow: %w", err)
@@ -239,14 +241,7 @@ func (a *App) Snapshots(ctx context.Context, batch string, n int) ([]metrics.Sna
 	for _, b := range list {
 		m, err := a.Ledgers.Metrics(ctx, b)
 		if err != nil {
-			l, mf, lerr := a.Ledgers.Load(ctx, b)
-			if lerr != nil {
-				return nil, fmt.Errorf("workflow: %w", lerr)
-			}
-			m = metrics.From(b, mf.At, l.Devices())
-			if err := a.Ledgers.SaveMetrics(ctx, m); err != nil {
-				return nil, fmt.Errorf("workflow: %w", err)
-			}
+			return nil, fmt.Errorf("workflow: %w", err)
 		}
 		out = append(out, m)
 	}
