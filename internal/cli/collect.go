@@ -22,12 +22,12 @@ import (
 
 // configs opens the backup directory of the flag, else of the
 // configuration; ok is false when neither names one.
-func (a *app) configs(r *bootstrap.Resources, flag string) (cfg workflow.Configs, ok bool, err error) {
+func (a *app) configs(ctx context.Context, r *bootstrap.Resources, flag string) (cfg workflow.Configs, ok bool, err error) {
 	dir := cmp.Or(flag, r.ConfigsDir)
 	if dir == "" {
 		return nil, false, nil
 	}
-	c, err := bootstrap.Configs(dir)
+	c, err := bootstrap.Configs(ctx, dir)
 	if err != nil {
 		return nil, false, err
 	}
@@ -36,7 +36,7 @@ func (a *app) configs(r *bootstrap.Resources, flag string) (cfg workflow.Configs
 
 // collectOnce collects, imports and summarizes one run.
 func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, selectors []string, configs string) (workflow.CollectResult, workflow.ImportResult, error) {
-	cfg, _, err := a.configs(r, configs)
+	cfg, _, err := a.configs(ctx, r, configs)
 	if err != nil {
 		return workflow.CollectResult{}, workflow.ImportResult{}, err
 	}

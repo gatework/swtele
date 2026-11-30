@@ -114,15 +114,21 @@ type Resources struct {
 
 // Load reads the configuration and wires the workflow.
 func Load(ctx context.Context, env nboot.Env, explicit string) (*Resources, error) {
+	return LoadSettings(ctx, env, explicit, false)
+}
+
+// LoadSettings wires resources with optional settings discovery.
+func LoadSettings(ctx context.Context, env nboot.Env, explicit string, disabled bool) (*Resources, error) {
 	env.App = App
-	path := explicit
-	if path == "" {
-		path = env.Discover()
+	document, err := env.ReadSettings(ctx, explicit, disabled)
+	if err != nil {
+		return nil, err
 	}
+	path := document.Path
 	var cfg Config
 	if path != "" {
-		if _, err := nboot.ReadYAML(ctx, path, explicit == "", &cfg); err != nil {
-			return nil, fmt.Errorf("bootstrap: %w", err)
+		if err := nboot.DecodeYAML(document.Body, &cfg); err != nil {
+			return nil, fmt.Errorf("bootstrap: %s: %w", path, err)
 		}
 	}
 	base := filepath.Dir(path)
@@ -332,8 +338,8 @@ func (d decoder) Overlay(ctx context.Context, dev *swtele.Device, text string, a
 }
 
 // Configs opens a directory of configuration backups.
-func Configs(dir string) (workflow.Configs, error) {
-	b, err := backup.Open(dir)
+func Configs(ctx context.Context, dir string) (workflow.Configs, error) {
+	b, err := backup.OpenContext(ctx, dir)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: %w", err)
 	}

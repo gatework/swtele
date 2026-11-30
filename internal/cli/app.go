@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/cli/settings"
+
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
@@ -26,7 +28,7 @@ const (
 )
 
 // Version is the release of the command.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 var errFindings = errors.New("cli: findings at or above the threshold")
 
@@ -39,11 +41,12 @@ type Env struct {
 }
 
 type app struct {
-	env    Env
-	config string
-	batch  string
-	json   bool
-	res    *bootstrap.Resources
+	noSettings bool
+	env        Env
+	config     string
+	batch      string
+	json       bool
+	res        *bootstrap.Resources
 	// refresh holds the --refresh settings of the analysis commands.
 	refresh map[*cobra.Command]*refreshSpec
 }
@@ -75,11 +78,18 @@ func (a *app) root() *cobra.Command {
 		Use: "swtele", Short: shortRoot, Long: longRoot, Version: Version,
 		SilenceErrors: true, SilenceUsage: true,
 	}
+	root.PersistentFlags().StringVar(&a.config, "settings", "", "工具运行设置 YAML 文件")
+	root.PersistentFlags().BoolVar(&a.noSettings, "no-settings", false, "跳过自动发现的设置与凭据文件")
 	root.PersistentFlags().StringVar(&a.config, "config", "", flagConfig)
 	root.PersistentFlags().StringVar(&a.batch, "batch", "", flagBatch)
 	root.PersistentFlags().BoolVar(&a.json, "json", false, flagJSON)
 	rf := a.refreshable
-	root.AddCommand(a.importCmd(), a.batchesCmd(),
+	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
+	root.MarkFlagsMutuallyExclusive("config", "no-settings")
+	ledger := &cobra.Command{Use: "ledger", Short: "管理设备台账批次"}
+	ledger.AddCommand(a.importCmd())
+	root.AddCommand(settings.Command(nboot.Env{App: "swtele", Environ: a.env.Environ, Home: a.env.Home}, settings.Schema[bootstrap.Config]))
+	root.AddCommand(ledger, a.importCmd(), a.batchesCmd(),
 		rf(a.devicesCmd(), dimsAll, nil), rf(a.deviceCmd(), dimsAll, nil),
 		rf(a.portCmd(), dimsPorts, nil), rf(a.errorsCmd(), dimsErrors, nil), rf(a.opticsCmd(), dimsOptics, nil),
 		rf(a.locateCmd(), dimsLocate, endpointDevices), rf(a.endpointsCmd(), dimsLocate, nil), rf(a.pathCmd(), dimsLocate, endpointDevices),
@@ -97,7 +107,7 @@ func (a *app) load(ctx context.Context) (*bootstrap.Resources, error) {
 	if a.res != nil {
 		return a.res, nil
 	}
-	r, err := bootstrap.Load(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, a.config)
+	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, a.config, a.noSettings)
 	if errors.Is(err, bootstrap.ErrNoDataDir) {
 		return nil, errors.New("无法确定数据目录：请设置 HOME，或在配置文件中设置 data_dir")
 	}

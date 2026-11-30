@@ -114,7 +114,7 @@ func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error 
 	case len(targets) > maxRefresh:
 		return fmt.Errorf("将刷新 %d 台设备，超过 %d 台上限；请缩小选择范围，或用 swtele collect 全量采集", len(targets), maxRefresh)
 	}
-	cfg, _, err := a.configs(s.r, "")
+	cfg, _, err := a.configs(cmd.Context(), s.r, "")
 	if err != nil {
 		return err
 	}

@@ -31,7 +31,7 @@ func (a *app) importCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfg, _, err := a.configs(r, configs)
+			cfg, _, err := a.configs(cmd.Context(), r, configs)
 			if err != nil {
 				return err
 			}
@@ -78,7 +78,7 @@ func (a *app) rebuildCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfg, _, err := a.configs(r, configs)
+			cfg, _, err := a.configs(cmd.Context(), r, configs)
 			if err != nil {
 				return err
 			}

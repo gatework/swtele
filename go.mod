@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/gatework/net-connector v0.10.3
-	github.com/gatework/netops v0.5.2
+	github.com/gatework/netops v0.9.0
 	github.com/spf13/cobra v1.10.2
 )
 
@@ -24,6 +24,7 @@ require (
 	github.com/joho/godotenv v1.5.1 // indirect
 	github.com/lucasb-eyer/go-colorful v1.4.1 // indirect
 	github.com/mattn/go-runewidth v0.0.27 // indirect
+	github.com/muesli/cancelreader v0.2.2 // indirect
 	github.com/saintfish/chardet v0.0.0-20230101081208-5e3ef4b5456d // indirect
 	github.com/sirikothe/gotextfsm v1.2.0 // indirect
 	github.com/skeema/knownhosts v1.3.3 // indirect
