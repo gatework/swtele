@@ -58,7 +58,8 @@ func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options)
 		loc = time.UTC
 	}
 	dev := swtele.New(id, c.RecordedAt())
-	if err := clidoc.Run(ctx, dev, c, steps, &state{dev: dev, loc: loc}, o.OnOutput); err != nil {
+	newState := func(d *swtele.Device) *state { return &state{dev: d, loc: loc} }
+	if err := clidoc.Run(ctx, dev, c, steps, newState, o.OnOutput); err != nil {
 		return nil, fmt.Errorf("panos: %w", err)
 	}
 	if m := haRole.FindStringSubmatch(c.Prompt); m != nil {

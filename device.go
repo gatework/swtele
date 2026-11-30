@@ -19,6 +19,7 @@ const (
 	DimSystem      evidence.Dimension = "system"
 	DimCPU         evidence.Dimension = "cpu"
 	DimMemory      evidence.Dimension = "memory"
+	DimAlarms      evidence.Dimension = "alarms"
 	DimEnvironment evidence.Dimension = "environment"
 	DimInterfaces  evidence.Dimension = "interfaces"
 	DimCounters    evidence.Dimension = "counters"

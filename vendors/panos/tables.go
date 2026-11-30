@@ -241,6 +241,7 @@ func decodeLog(doc *clidoc.Doc, st *state) {
 	}
 }
 
+var lldpIndex = regexp.MustCompile(`^Index \d+:?$`)
 var lldpKV = regexp.MustCompile(`^\s*([A-Za-z][A-Za-z ]*?)\s*:\s*(.*)$`)
 
 // decodeLLDP reads "Local information:" blocks and the neighbor fields
@@ -269,7 +270,9 @@ func decodeLLDP(doc *clidoc.Doc, st *state) {
 			case key == "local interface":
 				local = value
 				port(st, value)
+			case key == "local port id":
 			case cur == nil:
+				continue
 			case key == "chassis id":
 				cur.ChassisID = value
 				cur.ChassisMAC, _ = swtele.ParseMAC(value)
@@ -279,10 +282,15 @@ func decodeLLDP(doc *clidoc.Doc, st *state) {
 				cur.System = value
 			case key == "port description":
 				cur.PortDesc = value
-			case strings.HasPrefix(key, "management address"):
+			case key == "management address", key == "management address ipv4", key == "management address ipv6":
 				cur.MgmtAddr, _ = netip.ParseAddr(value)
+			case key == "system description":
+				cur.SysDesc = value
+			case key == "ttl", key == "chassis id subtype", key == "port id subtype", key == "system capabilities":
+			default:
+				continue
 			}
-		case strings.HasPrefix(text, "Index "):
+		case lldpIndex.MatchString(text):
 		default:
 			continue
 		}

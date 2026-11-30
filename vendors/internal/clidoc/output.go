@@ -8,15 +8,17 @@ import (
 
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/parse"
 )
 
 // Issue codes.
 const (
-	IssueRejected = "command_rejected"
-	IssueFailed   = "command_failed"
-	IssueMismatch = "count_mismatch"
-	IssueValue    = "bad_value"
+	IssueUnknownCommand = "unknown_command"
+	IssueRejected       = "command_rejected"
+	IssueFailed         = "command_failed"
+	IssueMismatch       = "count_mismatch"
+	IssueValue          = "bad_value"
 )
 
 // rejections are the bodies CLIs print for a command they refuse.
@@ -39,14 +41,15 @@ type Doc struct {
 	// Lines are the body lines, without echo and prompt, in order.
 	Lines []parse.Line
 
-	cursor *parse.Cursor
-	scan   *parse.Scanner
-	failed string
+	cursor  *parse.Cursor
+	scan    *parse.Scanner
+	failed  string
+	failure failure.Code
 }
 
-// Open prepares output o of device. A transport failure, or a body the CLI
+// open prepares output o of device. A transport failure, or a body the CLI
 // rejected, makes Failed return its code; the decoder then stops.
-func Open(ctx context.Context, device string, o capture.Output) (*Doc, error) {
+func open(ctx context.Context, device string, o capture.Output, acceptRejected func(*Doc) bool) (*Doc, error) {
 	content, err := parse.New(ctx, o.Normalized(), parse.Limits{})
 	if err != nil {
 		return nil, fmt.Errorf("clidoc: index %q: %w", o.Command, err)
@@ -73,26 +76,17 @@ func Open(ctx context.Context, device string, o capture.Output) (*Doc, error) {
 	}
 	d.Lines = body
 	switch {
-	case !o.OK() && !looksValid(body):
+	case !o.OK() && (o.Failure != failure.CodeRejected || acceptRejected == nil || !acceptRejected(d) || rejected(body)):
+		d.failure = o.Failure
+		if !d.failure.Valid() {
+			d.failure = failure.CodeInternal
+		}
 		d.fail(IssueFailed)
 	case rejected(body):
+		d.failure = failure.CodeRejected
 		d.fail(IssueRejected)
 	}
 	return d, nil
-}
-
-// looksValid reports a body that carries data although the collector
-// flagged the command, as Alteon does for some statistics menus.
-func looksValid(body []parse.Line) bool {
-	if len(body) < 3 {
-		return false
-	}
-	for _, l := range body {
-		if rejections.MatchString(l.Text) {
-			return false
-		}
-	}
-	return true
 }
 
 // rejected reports a CLI refusal in the first lines of a body; a caret
@@ -150,6 +144,24 @@ func (d *Doc) Issue(code string, l *parse.Line, fields ...evidence.Field) {
 		n = l.Number
 	}
 	d.scan.Issue(code, n, fields...)
+}
+
+// CheckCount consumes a labelled total and compares it with decoded records.
+// A present zero is evidence, even when the body contained some records.
+func (d *Doc) CheckCount(label string, actual int) {
+	for _, line := range d.Lines {
+		key, value, ok := Label(line.Text)
+		if !ok || !strings.EqualFold(key, label) {
+			continue
+		}
+		d.Mark(line)
+		n := Int(strings.TrimSuffix(value, "."))
+		if !n.OK || n.V < 0 {
+			d.Issue(IssueValue, &line)
+		} else if n.V != actual {
+			d.Issue(IssueMismatch, &line)
+		}
+	}
 }
 
 // Finish records unconsumed lines and returns the status and issues.

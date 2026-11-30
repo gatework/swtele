@@ -2,9 +2,13 @@ package vendors_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors"
@@ -30,5 +34,122 @@ func TestCommandsFor(t *testing.T) {
 	}
 	if vendors.CommandsFor("fortinet", nil, false) != nil {
 		t.Error("unsupported platform")
+	}
+}
+
+func TestAccountEveryOutput(t *testing.T) {
+	t.Parallel()
+	const prefix = "show lacp aggregate"
+	c := capture.Capture{Outputs: []capture.Output{
+		{Command: prefix + "1", Raw: "new layout"},
+		{Command: "show version", Raw: "StoneOS software, Version 5.0"},
+		{Command: "show version", Raw: "StoneOS software, Version 6.0"},
+		{Command: "unexpected input", Raw: "% Invalid input"},
+		{Command: "another unexpected command", Raw: "apparently valid data"},
+	}}
+	var reports []vendors.OutputReport
+	d, err := vendors.Decode(t.Context(), device.Device{Platform: vendors.Hillstone}, c, vendors.Options{
+		OnOutput: func(r vendors.OutputReport) { reports = append(reports, r) },
+	})
+	if err != nil || len(reports) != len(c.Outputs) {
+		t.Fatalf("outputs=%d err=%v", len(reports), err)
+	}
+	seen := map[string]int{}
+	var unknown, rejected int
+	for _, r := range reports {
+		seen[r.Family]++
+		if r.Family == prefix && r.Unparsed != 1 {
+			t.Errorf("unparsed prefix result %+v", r)
+		}
+		if r.Family == "" {
+			unknown += r.Issues["unknown_command"]
+			if r.Status == evidence.StatusFailed && r.Failure == failure.CodeRejected {
+				rejected += r.Issues["command_rejected"]
+			}
+		}
+	}
+	if d.System.Version != "6.0" || unknown != 1 || rejected != 1 || seen[""] != 2 || seen[prefix] != 1 || seen["show version"] != 2 || len(d.Issues) != 1 {
+		t.Errorf("families=%v model issues=%d", seen, len(d.Issues))
+	}
+}
+
+func TestLLDPAndCDPExposeDrift(t *testing.T) {
+	t.Parallel()
+	const bad = "Unknown TLV: value"
+	for _, tc := range []struct{ platform, command, body string }{
+		{vendors.Comware, "display lldp neighbor-information list", "Local Interface  Chassis ID       Port ID  System Name\nGE1/0/1          chassis          eth0     switch"},
+		{vendors.Comware, "display lldp neighbor-information verbose", "LLDP neighbor-information of port 1[GigabitEthernet1/0/1]:\nLLDP agent nearest-bridge:\n Chassis ID: n1"},
+		{vendors.NXOS, "show lldp neighbors detail", "Chassis id: n1\nLocal Port id: Eth1/1"},
+		{vendors.IOS, "show lldp neighbors detail", "----------\nLocal Intf: Gi1/1\nChassis id: n1"},
+		{vendors.PANOS, "show lldp neighbors all", "Local information:\nLocal Interface: ethernet1/1\nNeighbor information:\nChassis id: n1"},
+		{vendors.NXOS, "show cdp neighbors detail", "Device ID: peer\nInterface: Eth1/1, Port ID (outgoing port): Eth1/2"},
+		{vendors.IOS, "show cdp neighbors detail", "Device ID: peer\nInterface: Gi1/1, Port ID (outgoing port): Gi1/2"},
+	} {
+		t.Run(tc.platform+" "+tc.command, func(t *testing.T) {
+			t.Parallel()
+			for _, drift := range []bool{false, true} {
+				body := tc.body
+				if drift {
+					body += "\n " + bad
+				}
+				o := capture.Output{Command: tc.command, Raw: body}
+				c := capture.Capture{Outputs: []capture.Output{o}}
+				d, err := vendors.Decode(t.Context(), device.Device{Platform: tc.platform}, c, vendors.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := evidence.StatusComplete
+				if drift {
+					want = evidence.StatusPartial
+				}
+				if got := d.Coverage.Status(swtele.DimNeighbors); got != want {
+					t.Fatalf("drift=%t got=%s want=%s", drift, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestNeighborTotals(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ platform, command, text string }{
+		{vendors.NXOS, "show cdp neighbors detail", "Total cdp entries displayed: 1"},
+		{vendors.IOS, "show lldp neighbors detail", "Total entries displayed: 1"},
+		{vendors.Hillstone, "show lldp neighbor-information", "Total lldp neighbor number: 1."},
+	} {
+		c := capture.Capture{Outputs: []capture.Output{{Command: tc.command, Raw: tc.text}}}
+		d, err := vendors.Decode(t.Context(), device.Device{Platform: tc.platform}, c, vendors.Options{})
+		if err != nil || len(d.Issues) != 1 || d.Issues[0].Code != "count_mismatch" {
+			t.Errorf("%s count check", tc.platform)
+		}
+	}
+	c := capture.Capture{Outputs: []capture.Output{
+		{Command: "display lldp neighbor-information list", Raw: "Local Interface  Chassis ID       Port ID  System Name"},
+		{Command: "display lldp neighbor-information verbose", Raw: "LLDP neighbor-information of port 1[GigabitEthernet1/0/1]:\nLLDP agent nearest-bridge:\n Chassis ID: peer"},
+	}}
+	d, err := vendors.Decode(t.Context(), device.Device{Platform: vendors.Comware}, c, vendors.Options{})
+	if err != nil || len(d.Issues) != 1 || d.Issues[0].Code != "count_mismatch" {
+		t.Errorf("Comware zero count check")
+	}
+}
+
+func TestAlteonRejectionRequiresCompletePortStats(t *testing.T) {
+	t.Parallel()
+	const body = "Interface statistics for port 1:\nOctets: 10 20\nPer second Interface statistics:\nOctets: 1 2"
+	for _, tc := range []struct {
+		code failure.Code
+		raw  string
+		want evidence.Status
+	}{
+		{failure.CodeRejected, body, evidence.StatusComplete},
+		{failure.CodeTimeout, body, evidence.StatusFailed},
+		{failure.CodeRejected, strings.TrimSuffix(body, "\nOctets: 1 2"), evidence.StatusFailed},
+	} {
+		c := capture.Capture{Outputs: []capture.Output{{Command: "/stats/port 1/if", Raw: tc.raw, Failure: tc.code}}}
+		var r vendors.OutputReport
+		_, err := vendors.Decode(t.Context(), device.Device{Platform: vendors.Alteon}, c, vendors.Options{OnOutput: func(v vendors.OutputReport) { r = v }})
+		if err != nil || r.Status != tc.want || (r.Status == evidence.StatusFailed && r.Failure != tc.code) {
+			t.Errorf("status=%s failure=%s want=%s", r.Status, r.Failure, tc.want)
+		}
 	}
 }

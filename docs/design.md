@@ -52,9 +52,13 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 
 ## 厂商解码
 
-- 每条命令对应一个 `clidoc.Step{Command, Dims, Decode}`。
-- `clidoc.Run` 依次执行各步骤并登记覆盖度。
-- 解码函数标记它理解的每一行；未标记的行变成 netops `parse` 的 `unparsed_line` Issue，所在维度随之降为 partial。在 830 台语料上，H3C（716 台）和 NX-OS（83 台）的每条命令都达到 0 未识别行。
+每条命令在 `clidoc.Step` 中声明解码函数和所供维度。分派先匹配完整命令，再匹配最长前缀。各步骤按声明顺序写入模型，同条命令重复出现时由最后一次回显提供事实。Alteon 的 ARP、FDB、OSPF、BGP 导航菜单可以识别，只有相应的数据命令提供业务维度。
+
+解码函数逐行标记已识别的内容。未消费的正文产生 `unparsed_line`，邻居总数与记录不符产生 `count_mismatch`，两者都会将对应维度降为 `partial`。设备拒绝或采集失败记为 `failed`。未知命令收到可用正文时记为 `unknown_command`。
+
+`vendors.Options.OnOutput` 对每条原始回显调用一次，包括重复命令和未注册命令。调用方将原先接收三个参数的回调改为 `func(r vendors.OutputReport)`。其中 `Family` 是声明的命令或前缀，空串表示未注册。`Status`、`Failure`、`Unparsed` 和 `Issues` 分别给出解析状态、标准失败原因、未消费行数和各问题代码的计数。
+
+`make corpus SWTELE_CORPUS=<目录>` 逐台核对原始回显与回调数，默认要求六个厂商都有样本。通过 `SWTELE_VENDOR=ios` 等选项可单独验收一个厂商。空语料、读取失败、未知平台、未识别命令或行、计数不符都会使验收失败。输出仅含聚合计数、已声明的命令族和原因代码。
 
 ## 定位算法
 
@@ -144,4 +148,4 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 - **补采命令**：`display stp brief`、`show vpc brief`、路由表摘要，需实机验证并补解码器。
 - **netops 缺口**：
   - `iface` 缺 Vlan-interface、LoopBack、M-GE、SGE、REG、NULL 等族，当前在 `swtele.InterfaceKey` 中补齐。
-  - `neighbor` 的 Comware LLDP list 模板不识别 System Name 在前的版式，当前改用本地行计数。
+  - `neighbor` 的 Comware LLDP list 模板支持两种列顺序。遇到长单元格换行时，解码器按列宽识别续行，再与 verbose 的邻居数核对。
