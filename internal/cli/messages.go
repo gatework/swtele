@@ -2,9 +2,6 @@ package cli
 
 // Chinese texts of the command line.
 const (
-	shortHelp    = "查看帮助"
-	flagHelp     = "查看帮助"
-	flagVersion  = "显示版本"
 	errPrefix    = "错误："
 	errUsageHint = "（运行 swtele --help 查看用法）"
 

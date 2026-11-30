@@ -65,7 +65,7 @@ func (f *opticFilters) predicate() (query.Optic, error) {
 	case "warn", "warning":
 		ps = append(ps, query.Level(swtele.LevelWarn))
 	default:
-		return nil, fmt.Errorf("无效的级别 %q（可选 warn、alarm）", f.level)
+		return nil, invalid("无效的级别 %q（可选 warn、alarm）", f.level)
 	}
 	if f.speed != "" {
 		bps, err := parseSpeed(f.speed)

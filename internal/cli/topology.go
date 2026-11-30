@@ -37,7 +37,7 @@ func (a *app) topologyCmd() *cobra.Command {
 			var ps []query.Link
 			if state != "" {
 				if !slices.Contains([]string{"one-way", "shared", "unmanaged", "confirmed"}, state) {
-					return fmt.Errorf("无效的链路状态 %q（可选 confirmed、one-way、shared、unmanaged）", state)
+					return invalid("无效的链路状态 %q（可选 confirmed、one-way、shared、unmanaged）", state)
 				}
 				ps = append(ps, query.LinkState(state))
 			}

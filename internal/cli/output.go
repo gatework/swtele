@@ -60,13 +60,13 @@ func (a *app) emit(o *outFlags, title string, t *report.Table, data any, notes .
 	}
 	switch format {
 	case "json":
-		return term.WriteJSON(a.out(), data)
+		return a.invocation.WriteResult(data, nil)
 	case "csv":
 		return report.CSV(a.out(), shown)
 	case "markdown", "md":
 		doc := report.Document{Title: title, Sections: []report.Section{{Title: title, Table: shown, Text: notes}}}
 		return report.Markdown(a.out(), doc)
-	case "table", "":
+	case "table", "text", "":
 		if len(t.Rows) == 0 {
 			fmt.Fprintln(a.out(), "没有符合条件的"+title)
 			for _, n := range notes {
@@ -97,7 +97,7 @@ func (a *app) emit(o *outFlags, title string, t *report.Table, data any, notes .
 func sortTable(t *report.Table, column string, desc bool) error {
 	col := slices.Index(t.Columns, column)
 	if col < 0 {
-		return fmt.Errorf("没有名为 %q 的列（可选：%s）", column, strings.Join(t.Columns, "、"))
+		return invalid("没有名为 %q 的列（可选：%s）", column, strings.Join(t.Columns, "、"))
 	}
 	num := func(s string) (float64, bool) {
 		end := 0
@@ -151,7 +151,7 @@ func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*sessio
 	}
 	sel, err := device.ParseSelector(args...)
 	if err != nil {
-		return nil, fmt.Errorf("无效的设备选择器：%w", err)
+		return nil, invalid("无效的设备选择器：%w", err)
 	}
 	s := &session{v: v, r: r, clk: clock{loc: r.Location}, devs: v.Ledger.Select(sel), selected: len(args) > 0,
 		q: query.Context{Ledger: v.Ledger, Graph: v.Graph, Prev: v.Prev}}
@@ -195,13 +195,13 @@ func parseAge(s string) (time.Duration, error) {
 	if d, ok := strings.CutSuffix(s, "d"); ok {
 		n, err := strconv.Atoi(d)
 		if err != nil {
-			return 0, fmt.Errorf("无效的时长 %q（例如 30d、12h）", s)
+			return 0, invalid("无效的时长 %q（例如 30d、12h）", s)
 		}
 		return time.Duration(n) * 24 * time.Hour, nil
 	}
 	v, err := time.ParseDuration(s)
 	if err != nil {
-		return 0, fmt.Errorf("无效的时长 %q（例如 30d、12h）", s)
+		return 0, invalid("无效的时长 %q（例如 30d、12h）", s)
 	}
 	return v, nil
 }
@@ -215,11 +215,11 @@ func parseSpeed(s string) (uint64, error) {
 	u := strings.ToUpper(strings.TrimSuffix(strings.ToUpper(s), "B"))
 	m, ok := mult[u[len(u)-1]]
 	if !ok {
-		return 0, fmt.Errorf("无效的速率 %q（例如 1G、100M）", s)
+		return 0, invalid("无效的速率 %q（例如 1G、100M）", s)
 	}
 	v, err := strconv.ParseFloat(u[:len(u)-1], 64)
 	if err != nil {
-		return 0, fmt.Errorf("无效的速率 %q（例如 1G、100M）", s)
+		return 0, invalid("无效的速率 %q（例如 1G、100M）", s)
 	}
 	return uint64(v * m), nil
 }

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"fmt"
 	"net/netip"
 	"strconv"
 	"time"
@@ -43,7 +42,7 @@ func (f *endpointFilters) predicate(now time.Time) (query.Endpoint, error) {
 	if f.subnet != "" {
 		p, err := netip.ParsePrefix(f.subnet)
 		if err != nil {
-			return nil, fmt.Errorf("无效的网段 %q（形如 192.0.2.0/24）", f.subnet)
+			return nil, invalid("无效的网段 %q（形如 192.0.2.0/24）", f.subnet)
 		}
 		ps = append(ps, query.InSubnet(p.Masked()))
 	}

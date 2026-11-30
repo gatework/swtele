@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
+
+	ncli "github.com/gatework/netops/cli"
 )
 
 // usageErrors translates cobra's and pflag's usage errors, which are
@@ -31,4 +34,8 @@ func errText(err error) string {
 		}
 	}
 	return errPrefix + msg
+}
+
+func invalid(format string, args ...any) error {
+	return fmt.Errorf("%w: %w", ncli.ErrUsage, fmt.Errorf(format, args...))
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/settings"
 
 	"github.com/spf13/cobra"
@@ -24,12 +25,10 @@ import (
 // Exit codes.
 const (
 	ExitOK       = 0
-	ExitFindings = 1 // findings at or above --fail-on
-	ExitError    = 2
+	ExitFindings = 3 // findings at or above --fail-on
+	ExitUsage    = 2
+	ExitError    = 1
 )
-
-// Version is the release of the command.
-const Version = "0.3.0"
 
 var errFindings = errors.New("cli: findings at or above the threshold")
 
@@ -42,7 +41,9 @@ type Env struct {
 }
 
 type app struct {
+	invocation *ncli.Invocation
 	noSettings bool
+	envFile    string
 	env        Env
 	config     string
 	batch      string
@@ -59,6 +60,8 @@ func Run(ctx context.Context, args []string, env Env) int {
 	}
 	a := &app{env: env}
 	root := a.root() //nolint:contextcheck // cobra hands ctx to every command through cmd.Context()
+	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return fmt.Errorf("%w: %w", ncli.ErrUsage, err) })
+	a.invocation = ncli.Configure(root)
 	root.SetArgs(args)
 	root.SetOut(env.Stdout)
 	root.SetErr(env.Stderr)
@@ -70,6 +73,9 @@ func Run(ctx context.Context, args []string, env Env) int {
 		return 130
 	case errors.Is(err, errFindings):
 		return ExitFindings
+	case errors.Is(err, ncli.ErrUsage), errors.Is(err, nboot.ErrConfig), errors.Is(err, errFormat):
+		fmt.Fprintln(env.Stderr, errText(err))
+		return ExitUsage
 	default:
 		fmt.Fprintln(env.Stderr, errText(err))
 		return ExitError
@@ -78,9 +84,10 @@ func Run(ctx context.Context, args []string, env Env) int {
 
 func (a *app) root() *cobra.Command {
 	root := &cobra.Command{
-		Use: "swtele", Short: shortRoot, Long: longRoot, Version: Version,
+		Use: "swtele", Short: shortRoot, Long: longRoot, Version: ncli.Version(),
 		SilenceErrors: true, SilenceUsage: true,
 	}
+	root.PersistentFlags().StringVar(&a.envFile, "env-file", "", "凭据文件")
 	root.PersistentFlags().StringVar(&a.config, "settings", "", "工具运行设置 YAML 文件")
 	root.PersistentFlags().BoolVar(&a.noSettings, "no-settings", false, "跳过自动发现的设置与凭据文件")
 	root.PersistentFlags().StringVar(&a.config, "config", "", flagConfig)
@@ -90,7 +97,9 @@ func (a *app) root() *cobra.Command {
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	root.MarkFlagsMutuallyExclusive("config", "no-settings")
 	ledger := &cobra.Command{Use: "ledger", Short: "管理设备台账批次"}
-	ledger.AddCommand(a.importCmd())
+	list := a.batchesCmd()
+	list.Use = "list"
+	ledger.AddCommand(a.importCmd(), list, a.rebuildCmd(), a.diffCmd())
 	root.AddCommand(settings.Command(nboot.Env{App: "swtele", Environ: a.env.Environ, Home: a.env.Home}, settings.Schema[bootstrap.Config]))
 	root.AddCommand(ledger, a.importCmd(), a.batchesCmd(),
 		rf(a.devicesCmd(), dimsAll, nil), rf(a.deviceCmd(), dimsAll, nil),
@@ -101,7 +110,6 @@ func (a *app) root() *cobra.Command {
 		rf(a.capacityCmd(), dimsErrors, nil), a.assetsCmd(), a.rebuildCmd(),
 		rf(a.findingsCmd("flap [选择器...]", "抖动", shortFlap, []string{"flap."}, "  swtele flap role=core"), dimsFlap, nil),
 		rf(a.findingsCmd("health [选择器...]", "运行", shortHealth, []string{"health.", "stack.", "lag.", "routing.", "stp."}, "  swtele health --severity high"), dimsHealth, nil))
-	localize(root)
 	return root
 }
 
@@ -110,12 +118,12 @@ func (a *app) load(ctx context.Context) (*bootstrap.Resources, error) {
 	if a.res != nil {
 		return a.res, nil
 	}
-	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, a.config, a.noSettings)
+	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, a.config, a.envFile, a.noSettings)
 	if errors.Is(err, bootstrap.ErrNoDataDir) {
-		return nil, errors.New("无法确定数据目录：请设置 HOME，或在配置文件中设置 data_dir")
+		return nil, invalid("无法确定数据目录，请设置 HOME 或 data_dir")
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 	}
 	r.App.Now = a.env.Now
 	a.res = r
@@ -151,7 +159,7 @@ func parseSeverity(s string) (assess.Severity, error) {
 	}
 	sev, err := assess.ParseSeverity(s)
 	if err != nil {
-		return 0, fmt.Errorf("无效的级别 %q", s)
+		return 0, invalid("无效的级别 %q", s)
 	}
 	return sev, nil
 }

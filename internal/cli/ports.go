@@ -56,7 +56,7 @@ func (f *portFilters) predicate(cmd *cobra.Command) (query.Port, error) {
 	}
 	if f.status != "" {
 		if !slices.Contains([]string{"up", "down", "admin-down", "err-disabled", "stp-down"}, f.status) {
-			return nil, fmt.Errorf("无效的状态 %q（可选 up、down、admin-down、err-disabled、stp-down）", f.status)
+			return nil, invalid("无效的状态 %q（可选 up、down、admin-down、err-disabled、stp-down）", f.status)
 		}
 		ps = append(ps, query.Status(f.status))
 	}

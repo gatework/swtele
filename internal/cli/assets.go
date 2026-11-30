@@ -116,7 +116,7 @@ func (a *app) assetSoftwareCmd() *cobra.Command {
 					}
 				}
 			} else if nonCompliant {
-				return fmt.Errorf("未配置 lifecycle 策略文件，无法判定版本合规")
+				return invalid("未配置 lifecycle 策略文件，无法判定版本合规")
 			}
 			tl := newTally[*swtele.Device]()
 			for _, d := range s.devs {

@@ -114,13 +114,17 @@ type Resources struct {
 
 // Load reads the configuration and wires the workflow.
 func Load(ctx context.Context, env nboot.Env, explicit string) (*Resources, error) {
-	return LoadSettings(ctx, env, explicit, false)
+	return LoadSettings(ctx, env, explicit, "", false)
 }
 
 // LoadSettings wires resources with optional settings discovery.
-func LoadSettings(ctx context.Context, env nboot.Env, explicit string, disabled bool) (*Resources, error) {
+func LoadSettings(ctx context.Context, env nboot.Env, explicit, envFile string, disabled bool) (*Resources, error) {
 	env.App = App
 	document, err := env.ReadSettings(ctx, explicit, disabled)
+	if err != nil {
+		return nil, err
+	}
+	effective, err := env.LoadCredentials(ctx, document.Path, envFile, disabled)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +163,7 @@ func LoadSettings(ctx context.Context, env nboot.Env, explicit string, disabled 
 	}
 	r.App = app
 	if cfg.Inventory != "" {
-		if err := wireInventory(ctx, r, resolve(cfg.Inventory), path, env.Environ); err != nil {
+		if err := wireInventory(ctx, r, resolve(cfg.Inventory), effective); err != nil {
 			return nil, err
 		}
 	}
@@ -173,7 +177,7 @@ func LoadSettings(ctx context.Context, env nboot.Env, explicit string, disabled 
 			return nil, err
 		}
 	}
-	if r.Routes, err = routes(ctx, cfg, r.EventsFile, path, env.Environ); err != nil {
+	if r.Routes, err = routes(cfg, r.EventsFile, effective); err != nil {
 		return nil, err
 	}
 	if cfg.OUIFile != "" {
@@ -214,7 +218,7 @@ func newApp(ctx context.Context, cfg Config, data string) (*workflow.App, error)
 }
 
 // wireInventory names imported devices and enables online collection.
-func wireInventory(ctx context.Context, r *Resources, inventoryPath, configPath string, environ map[string]string) error {
+func wireInventory(ctx context.Context, r *Resources, inventoryPath string, env map[string]string) error {
 	devs, err := loadInventory(ctx, inventoryPath)
 	if err != nil {
 		return err
@@ -226,10 +230,6 @@ func wireInventory(ctx context.Context, r *Resources, inventoryPath, configPath 
 	r.App.Inventory = idx
 	if len(devs) == 0 {
 		return nil
-	}
-	env, err := nboot.LoadEnv(ctx, "", configPath, environ)
-	if err != nil {
-		return fmt.Errorf("bootstrap: %w", err)
 	}
 	c, err := newCollector(r.Config, env, devs, r.Data)
 	if err != nil {
@@ -255,7 +255,7 @@ func loadPolicy(ctx context.Context, path string) (assess.Policy, error) {
 var ErrWebhookSecret = errors.New("bootstrap: webhook secret variable is not set")
 
 // routes wires the event sinks; nothing is sent until watch publishes.
-func routes(ctx context.Context, cfg Config, eventsFile, configPath string, environ map[string]string) ([]event.Route, error) {
+func routes(cfg Config, eventsFile string, env map[string]string) ([]event.Route, error) {
 	var out []event.Route
 	if eventsFile != "" {
 		f, err := notify.NewFile(eventsFile)
@@ -276,10 +276,6 @@ func routes(ctx context.Context, cfg Config, eventsFile, configPath string, envi
 	}
 	o := notify.WebhookOptions{URL: w.URL}
 	if w.SecretEnv != "" {
-		env, err := nboot.LoadEnv(ctx, "", configPath, environ)
-		if err != nil {
-			return nil, fmt.Errorf("bootstrap: %w", err)
-		}
 		if env[w.SecretEnv] == "" {
 			return nil, fmt.Errorf("%w: %s", ErrWebhookSecret, w.SecretEnv)
 		}

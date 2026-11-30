@@ -35,7 +35,7 @@ func (a *app) historyCmd() *cobra.Command {
 			} else if m, err := swtele.ParseMAC(args[0]); err == nil {
 				mac = m.String()
 			} else {
-				return fmt.Errorf("无法识别的 IP 或 MAC 地址：%s", args[0])
+				return invalid("无法识别的 IP 或 MAC 地址：%s", args[0])
 			}
 			recs, err := r.App.History.Find(cmd.Context(), ip, mac)
 			if err != nil {

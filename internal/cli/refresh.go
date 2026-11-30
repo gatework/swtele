@@ -112,9 +112,9 @@ func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error 
 	}
 	switch {
 	case len(targets) == 0:
-		return errors.New("刷新需要用选择器指定设备；全网采集请用 swtele collect")
+		return invalid("刷新需要用选择器指定设备；全网采集请用 swtele collect")
 	case len(targets) > maxRefresh:
-		return fmt.Errorf("将刷新 %d 台设备，超过 %d 台上限；请缩小选择范围，或用 swtele collect 全量采集", len(targets), maxRefresh)
+		return invalid("将刷新 %d 台设备，超过 %d 台上限；请缩小选择范围，或用 swtele collect 全量采集", len(targets), maxRefresh)
 	}
 	cfg, _, err := a.configs(cmd.Context(), s.r, "")
 	if err != nil {
@@ -125,9 +125,9 @@ func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error 
 	case errors.Is(err, workflow.ErrNoSource):
 		return fmt.Errorf("无法核验父批次回显，%d 台设备沿用原批次：%w", len(res.Failed), err)
 	case errors.Is(err, workflow.ErrNoRefresher):
-		return errors.New("刷新需要在线采集：请在配置中设置 inventory，并在 ~/.gatework/.env 提供设备凭据")
+		return invalid("刷新需要在线采集：请在配置中设置 inventory，并在 ~/.gatework/.env 提供设备凭据")
 	case errors.Is(err, bootstrap.ErrNoCredentials):
-		return fmt.Errorf("缺少设备凭据，未连接任何设备：%w", err)
+		return invalid("缺少设备凭据，未连接任何设备：%w", err)
 	case err != nil:
 		return fmt.Errorf("刷新失败：%w", err)
 	}

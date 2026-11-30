@@ -34,7 +34,7 @@ func (a *app) trendCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			m, err := metrics.ParseMetric(metric)
 			if err != nil {
-				return fmt.Errorf("无效的指标 %q（可选 crc、errors、discards、util、rx、cpu、mem、temp）", metric)
+				return invalid("无效的指标 %q（可选 crc、errors、discards、util、rx、cpu、mem、temp）", metric)
 			}
 			s, err := a.session(cmd, args, false)
 			if err != nil {

@@ -3,9 +3,9 @@ module github.com/gatework/swtele
 go 1.26.0
 
 require (
-	github.com/gatework/expect v0.4.2
-	github.com/gatework/net-connector v0.13.1
-	github.com/gatework/netops v0.10.0
+	github.com/gatework/expect v0.5.0
+	github.com/gatework/net-connector v0.14.0
+	github.com/gatework/netops v0.11.0
 	github.com/spf13/cobra v1.10.2
 )
 

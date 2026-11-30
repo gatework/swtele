@@ -181,7 +181,7 @@ func (a *app) deviceCmd() *cobra.Command {
 				return a.emit(&outFlags{}, "", nil, s.devs)
 			}
 			if len(s.devs) > 5 {
-				return fmt.Errorf("选择器匹配 %d 台设备；设备 360 一次最多显示 5 台，列表请用 swtele devices", len(s.devs))
+				return invalid("选择器匹配 %d 台设备；设备 360 一次最多显示 5 台，列表请用 swtele devices", len(s.devs))
 			}
 			for n, d := range s.devs {
 				if n > 0 {

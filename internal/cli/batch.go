@@ -10,7 +10,6 @@ import (
 
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/report"
-	"github.com/gatework/netops/term"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/bootstrap"
@@ -41,7 +40,7 @@ func (a *app) importCmd() *cobra.Command {
 				return err
 			}
 			if a.json {
-				return term.WriteJSON(a.out(), res)
+				return a.invocation.WriteResult(res, nil)
 			}
 			fmt.Fprintf(a.out(), "批次 %s：解析 %d 台设备（其中 %d 台叠加了配置），暂不支持的平台 %d 台，失败 %d 台\n",
 				res.Manifest.Batch, res.Decoded, res.Configured, len(res.Unsupported), len(res.Failed))
@@ -88,7 +87,7 @@ func (a *app) rebuildCmd() *cobra.Command {
 				return err
 			}
 			if a.json {
-				return term.WriteJSON(a.out(), res)
+				return a.invocation.WriteResult(res, nil)
 			}
 			fmt.Fprintf(a.out(), "由 %s 的来源重建为批次 %s：解析 %d 台设备\n", v.Manifest.Batch, res.Manifest.Batch, res.Decoded)
 			return nil
@@ -120,7 +119,7 @@ func (a *app) reportCmd() *cobra.Command {
 			case "markdown", "md":
 				return report.Markdown(a.out(), doc)
 			case "json":
-				return report.JSON(a.out(), doc)
+				return a.invocation.WriteResult(doc, nil)
 			case "text", "table":
 				return report.Text(a.out(), doc)
 			default:

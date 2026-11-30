@@ -15,7 +15,6 @@ import (
 	"github.com/gatework/netops/event"
 	"github.com/gatework/netops/job"
 	"github.com/gatework/netops/store/runs"
-	"github.com/gatework/netops/term"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/bootstrap"
@@ -44,7 +43,7 @@ func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, selectors
 	}
 	cr, ir, err := r.App.Collect(ctx, selectors, cfg)
 	if errors.Is(err, bootstrap.ErrNoCredentials) {
-		return cr, ir, errors.New("缺少设备凭据：请在 ~/.gatework/.env 中设置 NC_DEVICE_USERNAME 与 NC_DEVICE_PASSWORD（或按平台的 NC_<平台>_USERNAME/PASSWORD），未连接任何设备")
+		return cr, ir, invalid("缺少设备凭据：请在 ~/.gatework/.env 中设置 NC_DEVICE_USERNAME 与 NC_DEVICE_PASSWORD（或按平台的 NC_<平台>_USERNAME/PASSWORD），未连接任何设备")
 	}
 	if errors.Is(err, workflow.ErrNoCollector) {
 		return cr, ir, errors.New("未配置在线采集：请在 ~/.gatework/swtele.yml 中设置 inventory（设备清单），并在 ~/.gatework/.env 中提供 NC_DEVICE_USERNAME/NC_DEVICE_PASSWORD")
@@ -64,7 +63,9 @@ func (a *app) collectCmd() *cobra.Command {
 			}
 			cr, ir, err := a.collectOnce(cmd.Context(), r, args, configs)
 			if a.json {
-				_ = term.WriteJSON(a.out(), map[string]any{"collect": cr, "import": ir})
+				if writeErr := a.invocation.WriteResult(map[string]any{"collect": cr, "import": ir}, nil); writeErr != nil {
+					return writeErr
+				}
 			} else if cr.Devices > 0 {
 				fmt.Fprintf(a.out(), "采集 %d 台，成功 %d 台，失败 %d 台\n", cr.Devices, cr.Collected, len(cr.Failed))
 				for _, h := range cr.Failed {
@@ -101,7 +102,7 @@ func (a *app) watchCmd() *cobra.Command {
 			}
 			spec, err := job.ParseSpec(expr, time.Local)
 			if err != nil {
-				return fmt.Errorf("无效的计划 %q：%w", expr, err)
+				return invalid("无效的计划 %q：%w", expr, err)
 			}
 			bus, err := a.bus(r)
 			if err != nil {
@@ -127,7 +128,7 @@ func (a *app) watchCmd() *cobra.Command {
 			fmt.Fprintf(out, "按计划 %s 定时采集与评估，Ctrl-C 结束\n", spec)
 			err = s.Run(cmd.Context())
 			if a.json && errors.Is(err, context.Canceled) {
-				if writeErr := term.WriteJSON(a.out(), map[string]any{"job": j.Name, "status": job.StatusCancelled}); writeErr != nil {
+				if writeErr := a.invocation.WriteResult(map[string]any{"job": j.Name, "status": job.StatusCancelled}, nil); writeErr != nil {
 					return writeErr
 				}
 			}
@@ -143,7 +144,7 @@ func (a *app) watchCmd() *cobra.Command {
 func (a *app) writeWatchResult(run job.Run) error {
 	var err error
 	if a.json {
-		err = term.WriteJSON(a.out(), run)
+		err = a.invocation.WriteResult(run, nil)
 	} else {
 		_, err = fmt.Fprintf(a.out(), "%s：%s %v\n", run.Status, run.Summary, run.Codes)
 	}

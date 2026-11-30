@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/net-connector/transport/ssh"
@@ -78,19 +77,11 @@ func newCollector(cfg Config, env map[string]string, devices []device.Device, da
 		return nil, fmt.Errorf("%w: ssh: %w", ErrCollect, err)
 	}
 	liveDialer := func() (ops.Dialer, error) {
-		cfgRecord, err := record.ParseConfig(env)
-		if err != nil {
-			return nil, err
-		}
-		recorder, err := record.New(cfgRecord)
-		if err != nil {
-			return nil, err
-		}
-		d, err := connector.NewDialer(connector.Options{
-			Recorder: recorder, Registry: ncvendors.Builtin(), Credentials: creds,
+		d, err := connector.NewDialerFromEnv(connector.Options{
+			Registry: ncvendors.Builtin(), Credentials: creds,
 			Transport: transport.Retrying{Dialer: sshDialer, Retries: cfg.SSH.ConnectRetries},
 			Port:      cfg.SSH.Port, Timeout: duration(cfg.SSH.CommandTimeout, 5*time.Minute),
-		})
+		}, env)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrCollect, err)
 		}
