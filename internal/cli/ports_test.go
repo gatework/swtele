@@ -94,20 +94,34 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 		len(rows) != 3 || rows[1][1] != "GE1/0/1" || rows[2][1] != "GE1/0/3" {
 		t.Fatalf("measured utilization at or above zero = %v, %v", rows, err)
 	}
+	readResult := func(target any, args ...string) error {
+		t.Helper()
+		var doc struct {
+			Schema string
+			Result json.RawMessage
+		}
+		if err := json.Unmarshal([]byte(run(args...)), &doc); err != nil {
+			return err
+		}
+		if want := "swtele." + args[0] + ".v1"; doc.Schema != want {
+			t.Fatalf("schema = %q, want %q", doc.Schema, want)
+		}
+		return json.Unmarshal(doc.Result, target)
+	}
 	var capRows []capacity.Summary
-	if err := json.Unmarshal([]byte(run("capacity", "--json")), &capRows); err != nil || len(capRows) != 1 ||
+	if err := readResult(&capRows, "capacity", "--json"); err != nil || len(capRows) != 1 ||
 		capRows[0].Disabled != 1 || len(capRows[0].Idle) != 0 || len(capRows[0].Hot) != 1 || capRows[0].Hot[0].Percent != 90 {
 		t.Fatalf("capacity = %+v, %v", capRows, err)
 	}
 	var risk []struct{ Detail string }
-	if err := json.Unmarshal([]byte(run("risk", "--rule", "counters.error_growth", "--json")), &risk); err != nil ||
+	if err := readResult(&risk, "risk", "--rule", "counters.error_growth", "--json"); err != nil ||
 		len(risk) != 1 || !strings.Contains(risk[0].Detail, "CRC +17") {
 		t.Fatalf("risk = %+v, %v", risk, err)
 	}
 	trend := func(port, metric string) []metrics.Point {
 		t.Helper()
 		var series []metrics.Series
-		if err := json.Unmarshal([]byte(run("trend", "--port", port, "--metric", metric, "--json")), &series); err != nil {
+		if err := readResult(&series, "trend", "--port", port, "--metric", metric, "--json"); err != nil {
 			t.Fatal(err)
 		}
 		if len(series) == 0 {
