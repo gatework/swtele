@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -16,6 +17,7 @@ import (
 	"github.com/gatework/netops/store/runs"
 	"github.com/gatework/netops/term"
 
+	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
 )
@@ -145,7 +147,10 @@ func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.B
 	if err != nil {
 		return "", err
 	}
-	res, err := v.Assess(ctx, r.Policy, nil)
+	res, err := v.Assess(ctx, r.Policy, func(d *swtele.Device) bool {
+		_, renewed := slices.BinarySearch(ir.Manifest.Refreshed.Hosts, d.Identity.Mgmt.String())
+		return renewed
+	})
 	if err != nil {
 		return "", err
 	}

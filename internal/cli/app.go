@@ -16,6 +16,7 @@ import (
 
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 )
 
 // Exit codes.
@@ -124,7 +125,7 @@ func (a *app) view(ctx context.Context, withPrev bool) (*workflow.View, *bootstr
 // friendly translates the errors an operator can act on.
 func friendly(err error) error {
 	switch {
-	case strings.Contains(err.Error(), "no ledger batch"):
+	case errors.Is(err, ledger.ErrNoBatch):
 		return errors.New("还没有台账批次，请先运行 swtele import <快照目录>")
 	case errors.Is(err, workflow.ErrNoDevice):
 		return fmt.Errorf("台账中找不到设备：%s", strings.TrimPrefix(err.Error(), "workflow: no such device: "))

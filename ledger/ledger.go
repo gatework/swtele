@@ -5,6 +5,7 @@
 package ledger
 
 import (
+	"errors"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -19,9 +20,13 @@ import (
 
 // Refreshed records the devices and dimensions a refresh renewed.
 type Refreshed struct {
-	Hosts []string             `json:"hosts"`
-	Dims  []evidence.Dimension `json:"dims,omitempty"`
+	Hosts  []string             `json:"hosts"`
+	Failed []string             `json:"failed,omitempty"`
+	Dims   []evidence.Dimension `json:"dims,omitempty"`
 }
+
+// ErrNoBatch reports a ledger without the requested batch.
+var ErrNoBatch = errors.New("ledger: no batch")
 
 // Manifest describes one stored batch.
 type Manifest struct {
@@ -34,7 +39,11 @@ type Manifest struct {
 	Parent    string     `json:"parent,omitempty"`
 	Refreshed *Refreshed `json:"refreshed,omitempty"`
 	Devices   []string   `json:"devices"`
-	// Failed lists the hosts whose capture could not be decoded.
+	// ReplayedFrom is the online fleet whose exact inputs were decoded again.
+	ReplayedFrom string `json:"replayed_from,omitempty"`
+	// Inputs identifies each device's decoder input without retaining device text.
+	Inputs map[string]evidence.Digest `json:"inputs,omitempty"`
+	// Failed lists unresolved collection or decode failures.
 	Failed []string `json:"failed,omitempty"`
 }
 

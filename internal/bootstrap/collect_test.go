@@ -30,8 +30,9 @@ import (
 // fakeDialer answers every command with a canned Comware output, or its
 // own answer when it has one.
 type fakeDialer struct {
-	asked []string
-	own   map[string]string
+	asked   []string
+	own     map[string]string
+	offline map[netip.Addr]bool
 }
 
 type fakeSession struct{ d *fakeDialer }
@@ -41,7 +42,10 @@ var answers = map[string]string{
 	"display cpu-usage":       "Slot 1 CPU 0 CPU usage:\n      5% in last 5 seconds\n      4% in last 1 minute\n      3% in last 5 minutes\n",
 }
 
-func (f *fakeDialer) Open(ctx context.Context, _ device.Device, fn func(context.Context, ops.Session) error) (error, error) {
+func (f *fakeDialer) Open(ctx context.Context, d device.Device, fn func(context.Context, ops.Session) error) (error, error) {
+	if f.offline[d.Mgmt] {
+		return errors.New("device unavailable"), nil
+	}
 	return fn(ctx, fakeSession{f}), nil
 }
 

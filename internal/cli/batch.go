@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"fmt"
+	"path/filepath"
 	"strconv"
 
 	"github.com/spf13/cobra"
@@ -74,7 +75,7 @@ func (a *app) rebuildCmd() *cobra.Command {
 			if v.Manifest.Source == "" {
 				return fmt.Errorf("批次 %s 没有记录来源目录，无法重建", v.Manifest.Batch)
 			}
-			src, err := bootstrap.Source(v.Manifest.Source)
+			cache, err := bootstrap.Source(filepath.Join(r.Data, "raw"))
 			if err != nil {
 				return err
 			}
@@ -82,7 +83,7 @@ func (a *app) rebuildCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := r.App.Import(cmd.Context(), src, cfg)
+			res, err := r.App.Rebuild(cmd.Context(), v, cache, cfg)
 			if err != nil {
 				return err
 			}

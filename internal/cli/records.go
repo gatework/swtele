@@ -140,8 +140,11 @@ func (a *app) batchesCmd() *cobra.Command {
 					continue
 				}
 				src := dash(m.Source)
-				if m.Parent != "" {
-					src = "刷新自 " + m.Parent
+				switch {
+				case m.ReplayedFrom != "":
+					src = "重放自 " + m.ReplayedFrom
+				case m.Parent != "":
+					src = "派生自 " + m.Parent
 				}
 				mark := ""
 				if b == latest {

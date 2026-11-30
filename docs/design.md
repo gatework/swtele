@@ -127,14 +127,17 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 
 - `delta.Compare` 把每台设备展开为带键的事实，用 netops `diff.Maps` 比对。覆盖的变化：设备增减、端口状态/速率/描述、光模块序列号、邻居、路由邻居、堆叠角色、聚合成员、VLAN、软件版本。
 - 任一批次中该维度未完整采集时，不参与比对。
-- 每次导入后，对全部已解析的 ARP 做定位，按 MAC+IP 记入 `sightings/endpoints.json`：首次出现、最近出现、当前接入口，以及最近 10 次迁移。超过 `history_days`（默认 90 天）未见的终端会被清理。
+- 以全网台账定位终端，按 MAC+IP 记录确定的接入口和最近 10 次迁移。最近出现时间取自接入设备本次观测到的 MAC 表，单独刷新 CPU 会沿用原时间。超过 `history_days`（默认 90 天）未见的终端会被清理。
 
 ## 在线采集与定时巡检
 
-- `swtele collect [选择器]`：从 `inventory` 中选出 H3C 与 NX-OS 设备，用 net-connector 建立 SSH 会话，经 netops `ops.Collect` 执行采集清单（`vendors.Profile`）。结果合并进 `raw/`（netops snapshot 布局），再按导入流程生成批次。
+- `swtele collect [选择器]` 经 net-connector 和 netops `ops.Collect` 执行所选设备的采集清单。首次以成功设备建批，以后从最新台账派生。成功设备的本轮回显写入 `raw/`，未选设备和失败设备保留父批事实和采集时间。清单的 `refreshed.hosts` 和 `refreshed.failed` 记录本轮结果。
+- 局部刷新从原快照目录或原始缓存读取父批回显，核对设备输入摘要后替换本次执行的命令。旧批次通过重新解码核对运行态。无法核验的设备沿用父批记录。使用 `--max-age` 时，所需维度都完整且有时限内的观测时间才会跳过采集。
+- 所有写入先核对采集开始时的最新批次，写完设备、指标与清单后切换 `LATEST`。两个任务同时从同一父批出发时，后发布的任务会收到冲突，可基于最新批次重试。
+- 对在线批次运行 `rebuild` 时，按清单逐台核验并重放回显。任一设备输入无法复原时会报告失败并保留当前批次。
 - 凭据来自 `~/.gatework/.env` 中的 `NC_DEVICE_USERNAME` / `NC_DEVICE_PASSWORD`。
 - 采集清单只含语料采集时已被全网设备接受的命令。已能解码、但未经实机验证的 `display version` / `show version` 需要 `extra_commands: true` 才会采集。
-- `swtele watch`：用 netops `job` 按计划（`schedule` 或 `--every`）运行"采集、导入、评估"。高危发现与终端迁移作为 netops 事件写入 `events_file`，运行记录保存在 `runs/`。
+- `swtele watch`：用 netops `job` 按计划（`schedule` 或 `--every`）采集，用全网拓扑评估本轮成功设备。高危发现与终端迁移作为 netops 事件写入 `events_file`，运行记录保存在 `runs/`。
 - 批次保留 `retention_batches` 个（默认 30）。
 
 ## 二期厂商

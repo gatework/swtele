@@ -51,7 +51,9 @@ type Configs interface {
 
 // Ledgers stores batches.
 type Ledgers interface {
-	Save(ctx context.Context, at time.Time, source string, devs []*swtele.Device, failed []string) (ledger.Manifest, error)
+	// Publish checks expectedLatest, replaces or inherits devices as specified by
+	// the manifest, and retains the verified online inputs in the raw cache.
+	Publish(ctx context.Context, expectedLatest string, m ledger.Manifest, devs []*swtele.Device, inputs []capture.Capture) (ledger.Manifest, error)
 	Load(ctx context.Context, batch string) (*ledger.Ledger, ledger.Manifest, error)
 	Previous(batch string) (string, error)
 	Batches() ([]string, error)
@@ -61,9 +63,6 @@ type Ledgers interface {
 	// Metrics returns the current schema, rebuilding a missing or old cache
 	// from the owning batch.
 	Metrics(ctx context.Context, batch string) (metrics.Snapshot, error)
-	// SaveDerived writes a batch that is parent with fresh devices
-	// replaced (or added), refreshed for dims, and makes it the latest.
-	SaveDerived(ctx context.Context, parent ledger.Manifest, at time.Time, fresh []*swtele.Device, dims []evidence.Dimension) (ledger.Manifest, error)
 }
 
 // Inventory names the devices of a source: identity, platform, site.
@@ -79,8 +78,7 @@ type History interface {
 	All(ctx context.Context) ([]locate.Record, error)
 }
 
-// Collector fetches fresh captures from devices into a raw snapshot
-// store, which then serves as an import Source.
+// Collector returns captures from the selected devices in this invocation.
 type Collector interface {
 	Collect(ctx context.Context, selectors []string) (CollectResult, error)
 	Source() Source
@@ -88,30 +86,14 @@ type Collector interface {
 
 // CollectResult summarizes a collection.
 type CollectResult struct {
-	Devices   int      `json:"devices"`
-	Collected int      `json:"collected"`
-	Failed    []string `json:"failed,omitempty"`
+	Captures  []capture.Capture `json:"-"`
+	Devices   int               `json:"devices"`
+	Collected int               `json:"collected"`
+	Failed    []string          `json:"failed,omitempty"`
 }
 
 // ErrNoCollector reports online collection without its configuration.
 var ErrNoCollector = errors.New("workflow: online collection is not configured")
-
-// Collect fetches the selected devices and imports the raw store as a new
-// batch, overlaying configurations when cfg is set.
-func (a *App) Collect(ctx context.Context, selectors []string, cfg Configs) (CollectResult, ImportResult, error) {
-	if a.Collector == nil {
-		return CollectResult{}, ImportResult{}, ErrNoCollector
-	}
-	cr, err := a.Collector.Collect(ctx, selectors)
-	if err != nil {
-		return cr, ImportResult{}, fmt.Errorf("workflow: %w", err)
-	}
-	if cr.Collected == 0 {
-		return cr, ImportResult{}, fmt.Errorf("%w: no device answered", ErrNoCaptures)
-	}
-	ir, err := a.Import(ctx, a.Collector.Source(), cfg)
-	return cr, ir, err
-}
 
 // App wires the ports.
 type App struct {
@@ -149,53 +131,17 @@ type ImportResult struct {
 // Import decodes every capture of src into a new batch. When cfg is not
 // nil, each device's configuration backup is overlaid as its intent.
 func (a *App) Import(ctx context.Context, src Source, cfg Configs) (ImportResult, error) {
+	expected, err := a.latest(ctx)
+	if err != nil {
+		return ImportResult{}, err
+	}
 	hosts, err := src.Hosts(ctx)
 	if err != nil {
 		return ImportResult{}, fmt.Errorf("workflow: %w", err)
 	}
 	results := a.decodeAll(ctx, src, cfg, hosts)
-	if err := ctx.Err(); err != nil {
-		return ImportResult{}, fmt.Errorf("workflow: %w", err)
-	}
-	var out ImportResult
-	devs := make([]*swtele.Device, 0, len(results))
-	for _, r := range results {
-		switch {
-		case errors.Is(r.err, ErrUnsupported):
-			out.Unsupported = append(out.Unsupported, r.host.String())
-			continue
-		case r.err != nil:
-			out.Failed = append(out.Failed, r.host.String())
-			continue
-		}
-		devs = append(devs, r.dev)
-	}
-	out.Decoded = len(devs)
-	for _, d := range devs {
-		if d.Config != nil {
-			out.Configured++
-		}
-	}
-	if len(devs) == 0 {
-		return out, fmt.Errorf("%w: %s", ErrNoCaptures, src.Name())
-	}
-	m, err := a.Ledgers.Save(ctx, a.now(), src.Name(), devs, out.Failed)
-	if err != nil {
-		return out, fmt.Errorf("workflow: %w", err)
-	}
-	out.Manifest = m
-	if _, err := a.Ledgers.Prune(ctx, a.Retain); err != nil {
-		return out, fmt.Errorf("workflow: %w", err)
-	}
-	if a.History != nil {
-		l := ledger.New(m.Batch, m.At, devs)
-		seen := locate.New(l, topology.Build(l), locate.Options{}).Sightings()
-		out.Endpoints = len(seen)
-		if out.Moves, err = a.History.Record(ctx, m.Batch, m.At, seen, a.Keep); err != nil {
-			return out, fmt.Errorf("workflow: %w", err)
-		}
-	}
-	return out, nil
+	out, err := a.publish(ctx, expected, ledger.Manifest{Source: src.Name()}, results, nil, nil)
+	return out.ImportResult, err
 }
 
 // Changes compares two batches ("" for the latest and the one before it).
@@ -258,6 +204,10 @@ type View struct {
 	Manifest ledger.Manifest
 	Graph    *topology.Graph
 	Prev     *ledger.Ledger
+	withPrev bool
+	// latestAtOpen distinguishes a deliberately selected historical batch
+	// from a view overtaken by another publisher during collection.
+	latestAtOpen string
 }
 
 // ErrUnsupported is what a Decoder returns for a platform it cannot
@@ -273,18 +223,31 @@ var ErrNoDevice = errors.New("workflow: no such device")
 // Open loads batch ("" for the latest) with its topology. withPrev also
 // loads the batch before it, for growth checks.
 func (a *App) Open(ctx context.Context, batch string, withPrev bool) (*View, error) {
+	latest := batch
+	if batch != "" {
+		var err error
+		if latest, err = a.latest(ctx); err != nil {
+			return nil, err
+		}
+	}
 	l, m, err := a.Ledgers.Load(ctx, batch)
 	if err != nil {
 		return nil, fmt.Errorf("workflow: %w", err)
 	}
-	v := &View{Ledger: l, Manifest: m, Graph: topology.Build(l)}
+	if batch == "" {
+		latest = m.Batch
+	}
+	v := &View{Ledger: l, Manifest: m, Graph: topology.Build(l), withPrev: withPrev, latestAtOpen: latest}
 	if withPrev {
-		prev, err := a.Ledgers.Previous(m.Batch)
-		if err != nil {
-			return nil, fmt.Errorf("workflow: %w", err)
+		prev := m.Parent
+		if prev == "" {
+			if prev, err = a.Ledgers.Previous(m.Batch); err != nil {
+				return nil, fmt.Errorf("workflow: %w", err)
+			}
 		}
 		if prev != "" {
-			if v.Prev, _, err = a.Ledgers.Load(ctx, prev); err != nil {
+			v.Prev, _, err = a.Ledgers.Load(ctx, prev)
+			if err != nil && !errors.Is(err, ledger.ErrNoBatch) {
 				return nil, fmt.Errorf("workflow: %w", err)
 			}
 		}
@@ -388,9 +351,11 @@ func (a *App) now() time.Time {
 }
 
 type decoded struct {
-	dev  *swtele.Device
-	host netip.Addr
-	err  error
+	dev   *swtele.Device
+	host  netip.Addr
+	err   error
+	input evidence.Digest
+	macAt time.Time
 }
 
 // decodeAll decodes the captures of hosts concurrently, overlaying their
@@ -417,21 +382,59 @@ func (a *App) decodeOne(ctx context.Context, src Source, cfg Configs, h netip.Ad
 		r.err = err
 		return r
 	}
+	if c.Host != h {
+		r.err = ErrNoCaptures
+		return r
+	}
+	return a.decodeCapture(ctx, c, cfg, nil)
+}
+
+func (a *App) decodeCapture(ctx context.Context, c capture.Capture, cfg Configs, parent *swtele.Device) decoded {
+	h := c.Host
+	r := decoded{host: h}
+	if c.Empty() {
+		r.err = ErrNoCaptures
+		return r
+	}
 	id := device.Device{ID: h.String(), Mgmt: h}
+	if parent != nil {
+		id = parent.Identity
+	}
 	if a.Inventory != nil {
 		if d, ok := a.Inventory.Lookup(h); ok {
 			id = d
 		}
 	}
-	if r.dev, r.err = a.Decoder.Decode(ctx, id, c); r.err != nil || cfg == nil {
+	if r.dev, r.err = a.Decoder.Decode(ctx, id, c); r.err != nil {
 		return r
 	}
-	text, at, ok, err := cfg.Config(ctx, h)
-	if err == nil && ok {
-		err = a.Decoder.Overlay(ctx, r.dev, text, at)
+	if r.input, r.err = captureDigest(c); r.err != nil {
+		return r
 	}
-	if err != nil && !errors.Is(err, ErrUnsupported) {
-		r.dev.Issues = append(r.dev.Issues, evidence.Issue{Code: "config_unreadable"})
+	if r.dev.Coverage.Complete(swtele.DimMAC) {
+		r.macAt = r.dev.Collected[swtele.DimMAC]
+	}
+	if cfg != nil {
+		text, at, ok, err := cfg.Config(ctx, h)
+		if err == nil && ok {
+			err = a.Decoder.Overlay(ctx, r.dev, text, at)
+			if err == nil && r.dev.Config != nil {
+				r.dev.Collect(swtele.DimConfig, at)
+			}
+		}
+		if err != nil && !errors.Is(err, ErrUnsupported) {
+			r.dev.Issues = append(r.dev.Issues, evidence.Issue{Code: "config_unreadable"})
+		}
+	}
+	if r.dev.Config == nil && parent != nil && parent.Config != nil {
+		inheritConfig(r.dev, parent)
 	}
 	return r
+}
+
+func inheritConfig(d, parent *swtele.Device) {
+	d.Config = parent.Config
+	d.System.Version = cmp.Or(d.System.Version, parent.Config.Version)
+	d.Observe(swtele.DimConfig, parent.Coverage.Status(swtele.DimConfig))
+	d.Collect(swtele.DimConfig, parent.Collected[swtele.DimConfig])
 }

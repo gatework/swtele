@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/metrics"
 )
 
@@ -133,5 +135,51 @@ func TestMetricsRebuildFromOwningBatch(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("unexpected cache after failed rebuild: %v", err)
+	}
+}
+
+func TestPublishConflictsAndIncompleteBatch(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	at := time.Unix(100, 0)
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+	parent, err := s.Save(ctx, at, "test", []*swtele.Device{d}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Go(func() { _, results[i] = s.SaveDerived(ctx, parent, at, []*swtele.Device{d}, nil) })
+	}
+	wg.Wait()
+	conflicts := 0
+	for _, err := range results {
+		if errors.Is(err, store.ErrBatchChanged) {
+			conflicts++
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if conflicts != 1 {
+		t.Fatalf("conflicting publishers: %v", results)
+	}
+	latest, err := s.Latest(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "ledger", latest, "devices", "192.0.2.1.json")); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.Publish(ctx, latest, ledger.Manifest{At: at, Parent: latest}, nil, nil)
+	list, lerr := s.Batches()
+	got, gerr := s.Latest(ctx)
+	if err == nil || lerr != nil || gerr != nil || got != latest || len(list) != 2 {
+		t.Fatalf("failed publication %s %v %v %v %v", got, list, err, lerr, gerr)
 	}
 }

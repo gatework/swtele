@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -179,6 +180,8 @@ func virtualMAC(m swtele.MAC) bool {
 
 // Sighting is where one endpoint was attached in one batch.
 type Sighting struct {
+	// ObservedAt is the time of the access port forwarding evidence.
+	ObservedAt time.Time  `json:"observed_at,omitzero"`
 	IP         netip.Addr `json:"ip"`
 	MAC        swtele.MAC `json:"mac"`
 	VLAN       int        `json:"vlan,omitempty"`
