@@ -8,6 +8,7 @@ import (
 
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 
 	"github.com/gatework/swtele"
 )
@@ -21,46 +22,88 @@ type Step[S any] struct {
 	// Prefix makes Command match every command that starts with it, for
 	// numbered commands such as "show lacp aggregate1".
 	Prefix bool
+	// AcceptRejected recognizes a complete answer mislabelled as rejected
+	// by a collector. Transport failures and actual CLI rejections always win.
+	AcceptRejected func(*Doc) bool
 }
 
-// Observer receives each decoded command's status and its first
-// unconsumed lines. It is for corpus diagnostics: the lines are device
-// text and must not be logged or reported.
-type Observer func(command string, status evidence.Status, unparsed []string)
+// OutputReport contains only declared syntax and diagnostic counts. Family
+// is the matched Step's command, or empty for an unregistered command.
+type OutputReport struct {
+	Family   string
+	Status   evidence.Status
+	Failure  failure.Code
+	Unparsed int
+	Issues   map[string]int
+}
 
-// Run decodes the outputs of c with steps, in order, recording each
-// step's status on the dimensions it feeds. A command absent from c
-// leaves its dimensions not requested; a rejected one marks them failed.
-func Run[S any](ctx context.Context, dev *swtele.Device, c capture.Capture, steps []Step[S], st S, on Observer) error {
-	name := dev.Identity.Mgmt.String()
-	for _, s := range steps {
-		for _, out := range outputs(c, s) {
-			if err := run(ctx, dev, name, out, s, st, on); err != nil {
+// Observer receives one report per raw output, including refusals and
+// commands without a decoder. Reports contain no device text or identifiers.
+type Observer func(OutputReport)
+
+// Run dispatches in declaration order so authoritative sources decode first.
+// A repeated command's last answer owns the model, as in capture.Output.
+// Earlier answers can still be audited without duplicating facts.
+func Run[S any](ctx context.Context, dev *swtele.Device, c capture.Capture, steps []Step[S], newState func(*swtele.Device) S, on Observer) error {
+	groups := make([][]int, len(steps))
+	last := make(map[string]int, len(c.Outputs))
+	for i, out := range c.Outputs {
+		step := match(steps, out.Command)
+		if step >= 0 {
+			groups[step] = append(groups[step], i)
+			last[out.Command] = i
+			continue
+		}
+		if on != nil {
+			doc, err := open(ctx, dev.Identity.Mgmt.String(), out, nil)
+			if err != nil {
+				return err
+			}
+			if doc.Failed() == "" {
+				doc.Issue(IssueUnknownCommand, nil)
+			}
+			status, issues := doc.Finish()
+			on(doc.report("", status, issues))
+		}
+	}
+	state := newState(dev)
+	for j, group := range groups {
+		for _, i := range group {
+			out := c.Outputs[i]
+			target, st := dev, state
+			if last[out.Command] != i {
+				if on == nil {
+					continue
+				}
+				target = swtele.New(dev.Identity, out.RecordedAt)
+				st = newState(target)
+			}
+			if err := run(ctx, target, out, steps[j], st, on); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
-func outputs[S any](c capture.Capture, s Step[S]) []capture.Output {
-	if !s.Prefix {
-		if out, ok := c.Output(s.Command); ok {
-			return []capture.Output{out}
+// match prefers an exact command, then the most specific prefix. Decoding
+// and profile dimension selection use the same decision.
+func match[S any](steps []Step[S], command string) int {
+	best := -1
+	for i, step := range steps {
+		if !step.Prefix && step.Command == command {
+			return i
 		}
-		return nil
-	}
-	var out []capture.Output
-	for _, o := range c.Outputs {
-		if strings.HasPrefix(o.Command, s.Command) {
-			out = append(out, o)
+		if step.Prefix && strings.HasPrefix(command, step.Command) &&
+			(best < 0 || len(step.Command) > len(steps[best].Command)) {
+			best = i
 		}
 	}
-	return out
+	return best
 }
 
-func run[S any](ctx context.Context, dev *swtele.Device, name string, out capture.Output, s Step[S], st S, on Observer) error {
-	doc, err := Open(ctx, name, out)
+func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, s Step[S], st S, on Observer) error {
+	doc, err := open(ctx, dev.Identity.Mgmt.String(), out, s.AcceptRejected)
 	if err != nil {
 		return err
 	}
@@ -74,12 +117,23 @@ func run[S any](ctx context.Context, dev *swtele.Device, name string, out captur
 	}
 	dev.Issues = append(dev.Issues, issues...)
 	if on != nil {
-		on(s.Command, status, doc.Unparsed(5))
+		on(doc.report(s.Command, status, issues))
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("clidoc: %w", err)
 	}
 	return nil
+}
+
+func (d *Doc) report(family string, status evidence.Status, issues []evidence.Issue) OutputReport {
+	r := OutputReport{Family: family, Status: status, Failure: d.failure, Unparsed: d.cursor.UnparsedCount()}
+	if len(issues) > 0 {
+		r.Issues = make(map[string]int, len(issues))
+		for _, issue := range issues {
+			r.Issues[issue.Code] += max(1, issue.Count)
+		}
+	}
+	return r
 }
 
 // NewPrefixStep returns a step decoding every command starting with
@@ -99,17 +153,10 @@ func Commands[S any](steps []Step[S]) []string {
 
 // Feeds returns the dimensions the steps decode command into.
 func Feeds[S any](steps []Step[S], command string) []evidence.Dimension {
-	var out []evidence.Dimension
-	for _, s := range steps {
-		if s.Command == command || s.Prefix && strings.HasPrefix(command, s.Command) {
-			for _, d := range s.Dims {
-				if !slices.Contains(out, d) {
-					out = append(out, d)
-				}
-			}
-		}
+	if i := match(steps, command); i >= 0 {
+		return slices.Clone(steps[i].Dims)
 	}
-	return out
+	return nil
 }
 
 // NewStep returns the step decoding command into dims.

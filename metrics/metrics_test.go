@@ -32,7 +32,7 @@ func TestTrend(t *testing.T) {
 		snap("b4", t0.Add(6*time.Hour), 20, -6, 25), // counters cleared
 	}
 	crc := metrics.Trend(snaps, metrics.CRC, nil, nil)
-	if len(crc) != 1 || crc[0].Growth() != 400 || crc[0].Growing() != 2 || !crc[0].Points[3].Reset || crc[0].Points[1].PerHour != 100 {
+	if len(crc) != 1 || crc[0].Growth() != 400 || crc[0].Growing() != 2 || !crc[0].Points[3].Reset || crc[0].Points[1].PerHour.V != 100 {
 		t.Fatalf("crc %+v", crc)
 	}
 	if crc[0].Sustained() {
@@ -42,7 +42,7 @@ func TestTrend(t *testing.T) {
 		t.Error("growth in every interval is sustained")
 	}
 	rx := metrics.Trend(snaps, metrics.Rx, nil, func(p string) bool { return p == "GE1/0/1" })
-	if len(rx) != 1 || rx[0].Points[0].Value != -3 || !rx[0].Sustained() || rx[0].Change() != -3 {
+	if len(rx) != 1 || rx[0].Points[0].Value.String() != "-3" || !rx[0].Sustained() || rx[0].Change() != -3 {
 		t.Errorf("rx (weakest lane, falling) %+v", rx)
 	}
 	cpu := metrics.Trend(snaps, metrics.CPU, map[string]bool{"192.0.2.1": true}, nil)
@@ -51,5 +51,37 @@ func TestTrend(t *testing.T) {
 	}
 	if none := metrics.Trend(snaps, metrics.CPU, map[string]bool{"198.51.100.1": true}, nil); len(none) != 0 {
 		t.Errorf("filtered %+v", none)
+	}
+}
+
+func TestTrendObservationTimesAndExactGrowth(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const start = uint64(1 << 55)
+	build := func(batch string, deviceHour, counterHour int, count uint64) metrics.Snapshot {
+		observed := at.Add(time.Duration(deviceHour) * time.Hour)
+		d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, observed)
+		d.Collect(swtele.DimCPU, observed)
+		d.Collect(swtele.DimCounters, at.Add(time.Duration(counterHour)*time.Hour))
+		name := "GE1/0/1"
+		if batch == "c" {
+			name = "GigabitEthernet1/0/1"
+		}
+		i := d.Interfaces.Ensure(name)
+		i.Kind, i.Oper = swtele.KindPhysical, swtele.StateUp
+		i.Counters.CRC, i.Speed = swtele.Some(count), swtele.Some[uint64](1_000)
+		d.System.CPU = []swtele.CPULoad{{Now: swtele.Some(0.)}}
+		return metrics.From(batch, observed, []*swtele.Device{d})
+	}
+	snaps := []metrics.Snapshot{build("a", 0, 0, start), build("b", 1, 0, start), build("c", 2, 2, start+1)}
+	crc := metrics.Trend(snaps, metrics.CRC, nil, nil)
+	if len(crc) != 1 || len(crc[0].Points) != 2 || crc[0].Growth() != 1 || crc[0].Change() != 1 || crc[0].Points[1].PerHour.V != 0.5 {
+		t.Errorf("counter samples or exact growth = %+v", crc)
+	}
+	if cpu := metrics.Trend(snaps, metrics.CPU, nil, nil); len(cpu) != 1 || len(cpu[0].Points) != 3 {
+		t.Errorf("independent CPU samples = %+v", cpu)
+	}
+	if u := metrics.Trend(snaps, metrics.Util, nil, nil); len(u) != 0 {
+		t.Errorf("utilization without rates = %+v", u)
 	}
 }

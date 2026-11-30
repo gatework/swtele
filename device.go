@@ -19,6 +19,7 @@ const (
 	DimSystem      evidence.Dimension = "system"
 	DimCPU         evidence.Dimension = "cpu"
 	DimMemory      evidence.Dimension = "memory"
+	DimAlarms      evidence.Dimension = "alarms"
 	DimEnvironment evidence.Dimension = "environment"
 	DimInterfaces  evidence.Dimension = "interfaces"
 	DimCounters    evidence.Dimension = "counters"
@@ -105,12 +106,28 @@ func (d *Device) Collect(dim evidence.Dimension, at time.Time) {
 
 // CollectedAt returns when dim was collected, falling back to the
 // device's observation time for batches decoded before per-dimension
-// times were kept.
+// times were kept. A missing dimension in a timestamped batch has zero time.
 func (d *Device) CollectedAt(dim evidence.Dimension) time.Time {
-	if t, ok := d.Collected[dim]; ok {
-		return t
+	if d == nil {
+		return time.Time{}
+	}
+	if len(d.Collected) > 0 {
+		return d.Collected[dim]
 	}
 	return d.Observed
+}
+
+// SampleInterval returns the elapsed time between distinct observations of
+// dim, or zero when either time is unknown or the newer batch reuses old data.
+func (d *Device) SampleInterval(previous *Device, dim evidence.Dimension) time.Duration {
+	if previous == nil {
+		return 0
+	}
+	before, after := previous.CollectedAt(dim), d.CollectedAt(dim)
+	if before.IsZero() || after.IsZero() || !after.After(before) {
+		return 0
+	}
+	return after.Sub(before)
 }
 
 // Usable reports whether every dimension was observed completely or
@@ -154,9 +171,13 @@ func (t *Interfaces) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &list); err != nil {
 		return fmt.Errorf("swtele: decode interfaces: %w", err)
 	}
-	*t = Interfaces{}
+	var next Interfaces
 	for _, i := range list {
-		t.Add(i)
+		if i == nil {
+			return fmt.Errorf("swtele: null interface in stored device")
+		}
+		next.Add(i)
 	}
+	*t = next
 	return nil
 }

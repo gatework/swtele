@@ -241,24 +241,16 @@ func linkRules() []rule {
 func speedMismatch(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	var out []assess.Finding
-	for _, l := range t.Graph.LinksOf(t.Device) {
-		if l.State != topology.Confirmed || l.B.Device == nil {
-			continue
-		}
-		a, b := t.Device.Interfaces.Get(l.A.Port), l.B.Device.Interfaces.Get(l.B.Port)
-		if a == nil || b == nil || !a.Up() || !b.Up() || !a.Speed.OK || !b.Speed.OK {
-			continue
-		}
-		// Report once per link, from the lower-addressed end.
-		if t.Device.Identity.Mgmt.Compare(l.B.Device.Identity.Mgmt) > 0 {
-			continue
+	peers(t, func(a, b *swtele.Interface, remote *swtele.Device) {
+		if !a.Speed.OK || !b.Speed.OK {
+			return
 		}
 		if a.Speed.V != b.Speed.V || a.Duplex != b.Duplex && a.Duplex != "" && b.Duplex != "" {
 			out = append(out, finding(t, portSubject(t.Device, a.Name), "互联两端协商不一致",
-				fmt.Sprintf("本端 %d Mb/s %s，对端 %s %s %d Mb/s %s", a.Speed.V/1e6, a.Duplex, l.B.Device.Name(), b.Name, b.Speed.V/1e6, b.Duplex),
-				field("peer", l.B.Device.Name()), field("peer_port", b.Name)))
+				fmt.Sprintf("本端 %d Mb/s %s，对端 %s %s %d Mb/s %s", a.Speed.V/1e6, a.Duplex, remote.Name(), b.Name, b.Speed.V/1e6, b.Duplex),
+				field("peer", remote.Name()), field("peer_port", b.Name)))
 		}
-	}
+	})
 	return out
 }
 
@@ -276,13 +268,14 @@ func halfDuplex(in assess.Input[*Target]) []assess.Finding {
 func pvidMismatch(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	var out []assess.Finding
-	for _, n := range t.Device.Neighbors {
-		i := t.Device.Interfaces.Get(n.LocalPort)
-		if !n.PVID.OK || i == nil || i.Switching == nil || !i.Switching.PVID.OK || i.Aggregate != "" {
+	for _, link := range t.Graph.LinksOf(t.Device) {
+		if !link.ConfirmedWith(swtele.DimInterfaces) {
 			continue
 		}
-		if t.Ledger.Remote(n) == nil {
-			continue // endpoints advertise their own VLAN conventions
+		n := link.Neighbor
+		i := t.Device.Interfaces.Get(link.A.Port)
+		if !n.PVID.OK || i == nil || i.Switching == nil || !i.Switching.PVID.OK || i.Aggregate != "" {
+			continue
 		}
 		if n.PVID.V != i.Switching.PVID.V {
 			out = append(out, finding(t, portSubject(t.Device, i.Name), "PVID 不一致",
@@ -296,7 +289,7 @@ func oneWay(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	var out []assess.Finding
 	for _, l := range t.Graph.LinksOf(t.Device) {
-		if l.State == topology.OneWay && l.A.Device == t.Device {
+		if l.State == topology.OneWay && l.Neighbor.LocalPort != "" && l.B.Device.Coverage.Status(swtele.DimNeighbors).Complete() {
 			out = append(out, finding(t, portSubject(t.Device, l.A.Port), "邻居单向可见",
 				fmt.Sprintf("本端看到 %s %s，对端未看到本端（对端 LLDP 关闭或链路异常）", l.B.Device.Name(), l.B.Port)))
 		}
@@ -308,7 +301,7 @@ func oneWay(in assess.Input[*Target]) []assess.Finding {
 // once per link (from the lower-addressed end).
 func peers(t *Target, yield func(a, b *swtele.Interface, remote *swtele.Device)) {
 	for _, l := range t.Graph.LinksOf(t.Device) {
-		if l.State != topology.Confirmed || l.B.Device == nil || l.B.Device == t.Device {
+		if !l.ConfirmedWith(swtele.DimInterfaces) {
 			continue
 		}
 		if t.Device.Identity.Mgmt.Compare(l.B.Device.Identity.Mgmt) > 0 {

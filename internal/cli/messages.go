@@ -72,7 +72,7 @@ const (
 	flagFlapping        = "该时长内发生过 up/down 的端口，如 24h"
 	flagSpeedBelow      = "速率低于该值的 up 口，如 1G"
 	flagMode            = "端口模式：access、trunk、hybrid、routed"
-	flagRole            = "拓扑角色：edge（接入）、infra（互联）、stack（堆叠）、unused"
+	flagRole            = "拓扑角色：edge（接入）、infra（互联）、stack（堆叠）、unused（未用）、unknown（待核实）"
 	flagDesc            = "描述包含该关键字"
 	flagVLAN            = "承载该 VLAN 的端口"
 	flagMACsAbove       = "学到超过 N 个 MAC 的接入口（疑似私接交换机）"

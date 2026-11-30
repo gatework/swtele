@@ -153,7 +153,7 @@ func LoadSettings(ctx context.Context, env nboot.Env, explicit string, disabled 
 	}
 	r := &Resources{Config: cfg, Path: path, Data: data, ConfigsDir: resolve(cfg.Configs), EventsFile: resolve(cfg.EventsFile),
 		Location: time.FixedZone(fmt.Sprintf("UTC%+d", hours), hours*3600)}
-	app, err := newApp(cfg, data)
+	app, err := newApp(ctx, cfg, data)
 	if err != nil {
 		return nil, err
 	}
@@ -185,8 +185,8 @@ func LoadSettings(ctx context.Context, env nboot.Env, explicit string, disabled 
 }
 
 // newApp wires the stores and the decoder.
-func newApp(cfg Config, data string) (*workflow.App, error) {
-	st, err := store.Open(data)
+func newApp(ctx context.Context, cfg Config, data string) (*workflow.App, error) {
+	st, err := store.OpenContext(ctx, data)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: %w", err)
 	}

@@ -25,7 +25,7 @@ func (a *app) locateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var all []locate.Location
+			all := make([]locate.Location, 0, len(args))
 			for _, q := range args {
 				l := s.v.Locate(q, locate.Options{TrunkLimit: s.r.Config.TrunkLimit})
 				if exactOnly && l.Confidence != locate.Exact {
@@ -37,18 +37,17 @@ func (a *app) locateCmd() *cobra.Command {
 				a.printLocation(s, all[0], why)
 				return nil
 			}
-			t := &report.Table{Columns: []string{"查询", "IP", "MAC", "结论", "接入设备", "接入端口", "VLAN", "端口描述", "网关"}}
+			t := &report.Table{Columns: []string{"查询", "IP", "MAC", "结论", "接入设备", "接入端口", "VLAN", "端口描述", "网关", "待核实端口"}}
 			for _, l := range all {
 				dev, port, vlan, desc := "-", "-", "-", "-"
-				if len(l.Access) > 0 {
-					p := l.Access[0]
+				if p, ok := l.Attachment(); ok {
 					dev, port, vlan, desc = p.Device, p.Interface, strconv.Itoa(p.VLAN), dash(p.Desc)
 				}
 				var gws []string
 				for _, g := range l.Gateways {
 					gws = append(gws, g.Device)
 				}
-				t.Add(l.Query, ipText(l), dash(l.MAC.String()), confidenceText[l.Confidence], dev, port, vlan, desc, dash(strings.Join(gws, "、")))
+				t.Add(l.Query, ipText(l), dash(l.MAC.String()), confidenceText[l.Confidence], dev, port, vlan, desc, dash(strings.Join(gws, "、")), dash(strings.Join(alternatives(l), "；")))
 			}
 			return a.emit(&o, "终端定位", t, all, s.dataNote())
 		},
@@ -66,6 +65,19 @@ func ipText(l locate.Location) string {
 	return "-"
 }
 
+func alternatives(l locate.Location) []string {
+	var rows []string
+	if l.Confidence == locate.Ambiguous {
+		for _, p := range l.Access {
+			rows = append(rows, fmt.Sprintf("%s %s（多个末端口学到同一 MAC）", p.Device, p.Interface))
+		}
+	}
+	for _, p := range l.Candidates {
+		rows = append(rows, fmt.Sprintf("%s %s（%s）", p.Device, p.Interface, p.Reason))
+	}
+	return rows
+}
+
 func (a *app) printLocation(s *session, l locate.Location, why bool) {
 	w := a.out()
 	fmt.Fprintf(w, "%s：IP %s，MAC %s", l.Query, ipText(l), dash(l.MAC.String()))
@@ -76,30 +88,21 @@ func (a *app) printLocation(s *session, l locate.Location, why bool) {
 	}
 	fmt.Fprintf(w, "，结论：%s\n", confidenceText[l.Confidence])
 	if l.Confidence == locate.Device {
-		fmt.Fprintf(w, "  该地址属于网络设备 %s 的 %s\n", l.Device, dash(l.Interface))
+		fmt.Fprintf(w, "  该地址属于网络设备 %s", l.Device)
+		if l.Interface != "" {
+			fmt.Fprintf(w, " 的 %s", l.Interface)
+		}
+		fmt.Fprintln(w)
 	}
-	for _, p := range l.Access {
+	if p, ok := l.Attachment(); ok {
 		if l.Confidence == locate.Device {
 			fmt.Fprintf(w, "  上联：%s（%s）%s\n", p.Device, p.Mgmt, p.Interface)
-			continue
+		} else {
+			printAccess(w, p)
 		}
-		line := fmt.Sprintf("  接入：%s（%s）%s", p.Device, p.Mgmt, p.Interface)
-		if p.VLAN > 0 {
-			line += fmt.Sprintf("，VLAN %d", p.VLAN)
-		}
-		if p.Speed > 0 {
-			line += "，速率 " + speed(swtele.Some(p.Speed))
-		}
-		if p.Desc != "" {
-			line += "，描述 " + p.Desc
-		}
-		if p.MACs > 1 {
-			line += fmt.Sprintf("，该口学到 %d 个 MAC", p.MACs)
-		}
-		if p.Neighbor != "" {
-			line += "，对端 " + p.Neighbor
-		}
-		fmt.Fprintln(w, line)
+	}
+	for _, candidate := range alternatives(l) {
+		fmt.Fprintf(w, "  候选：%s\n", candidate)
 	}
 	printGateways(w, l, why)
 	printPath(w, l, why)
@@ -107,6 +110,26 @@ func (a *app) printLocation(s *session, l locate.Location, why bool) {
 		fmt.Fprintf(w, "  提示：%s\n", n)
 	}
 	fmt.Fprintln(w, s.dataNote())
+}
+
+func printAccess(w io.Writer, p locate.Port) {
+	line := fmt.Sprintf("  接入：%s（%s）%s", p.Device, p.Mgmt, p.Interface)
+	if p.VLAN > 0 {
+		line += fmt.Sprintf("，VLAN %d", p.VLAN)
+	}
+	if p.Speed > 0 {
+		line += "，速率 " + speed(swtele.Some(p.Speed))
+	}
+	if p.Desc != "" {
+		line += "，描述 " + p.Desc
+	}
+	if p.MACs > 1 {
+		line += fmt.Sprintf("，该口学到 %d 个 MAC", p.MACs)
+	}
+	if p.Neighbor != "" {
+		line += "，对端 " + p.Neighbor
+	}
+	fmt.Fprintln(w, line)
 }
 
 func printGateways(w io.Writer, l locate.Location, why bool) {

@@ -70,8 +70,8 @@ func (a *app) pathCmd() *cobra.Command {
 }
 
 func endText(l locate.Location) string {
-	if len(l.Access) > 0 {
-		return fmt.Sprintf("%s（%s %s）", l.Query, l.Access[0].Device, l.Access[0].Interface)
+	if p, ok := l.Attachment(); ok {
+		return fmt.Sprintf("%s（%s %s）", l.Query, p.Device, p.Interface)
 	}
 	return l.Query
 }
@@ -89,8 +89,8 @@ func portState(d *swtele.Device, port string) string {
 	if i.Aggregate != "" {
 		out += "（" + i.Aggregate + "）"
 	}
-	if !i.Up() {
-		out += " " + stateText(i)
+	if cfg := d.Config.Port(i.Name); !i.Up() || i.Disabled(cfg) {
+		out += " " + stateText(i, cfg)
 	}
 	return out
 }

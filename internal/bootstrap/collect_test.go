@@ -31,8 +31,10 @@ import (
 // fakeDialer answers every command with a canned Comware output, or its
 // own answer when it has one.
 type fakeDialer struct {
-	asked []string
-	own   map[string]string
+	asked    []string
+	own      map[string]string
+	offline  map[netip.Addr]bool
+	recorded *capture.Prompts
 }
 
 type fakeSession struct{ d *fakeDialer }
@@ -42,7 +44,10 @@ var answers = map[string]string{
 	"display cpu-usage":       "Slot 1 CPU 0 CPU usage:\n      5% in last 5 seconds\n      4% in last 1 minute\n      3% in last 5 minutes\n",
 }
 
-func (f *fakeDialer) Open(ctx context.Context, _ device.Device, fn func(context.Context, ops.Session) error) (error, error) {
+func (f *fakeDialer) Open(ctx context.Context, d device.Device, fn func(context.Context, ops.Session) error) (error, error) {
+	if f.offline[d.Mgmt] {
+		return errors.New("device unavailable"), nil
+	}
 	return fn(ctx, fakeSession{f}), nil
 }
 
@@ -56,7 +61,7 @@ func (s fakeSession) Collect(_ context.Context, cmds []string) (capture.Capture,
 		if !ok {
 			body = answers[cmd]
 		}
-		c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: cmd + "\n" + body + "<sw1>", Prompt: "<sw1>", RecordedAt: time.Now()})
+		c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: cmd + "\n" + body + "<sw1>", Prompt: "<sw1>", RecordedPrompts: s.d.recorded, RecordedAt: time.Now()})
 	}
 	return c, nil
 }
@@ -77,7 +82,7 @@ func TestCollect(t *testing.T) {
 	fd := &fakeDialer{}
 	sw := device.Device{ID: "sw1", Name: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}
 	fw := device.Device{ID: "fw1", Name: "fw1", Mgmt: netip.MustParseAddr("192.0.2.2"), Platform: "fortinet"}
-	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw, fw}, raw: raw, rawDir: rawDir, liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
+	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw, fw}, raw: raw, liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
 
 	st, err := store.Open(data)
 	if err != nil {
@@ -167,7 +172,7 @@ func TestRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	fd := &fakeDialer{own: map[string]string{"display cpu-usage": "Slot 1 CPU 0 CPU usage:\n     55% in last 5 seconds\n     50% in last 1 minute\n     45% in last 5 minutes\n"}}
-	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw1, sw2}, raw: raw, rawDir: rawDir, liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
+	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw1, sw2}, raw: raw, liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
 	st, err := store.Open(data)
 	if err != nil {
 		t.Fatal(err)

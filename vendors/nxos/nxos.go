@@ -83,8 +83,8 @@ func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options)
 		loc = time.UTC
 	}
 	dev := swtele.New(id, c.RecordedAt())
-	st := &state{dev: dev, loc: loc}
-	if err := clidoc.Run(ctx, dev, c, steps, st, o.OnOutput); err != nil {
+	newState := func(d *swtele.Device) *state { return &state{dev: d, loc: loc} }
+	if err := clidoc.Run(ctx, dev, c, steps, newState, o.OnOutput); err != nil {
 		return nil, fmt.Errorf("nxos: %w", err)
 	}
 	for _, a := range dev.Aggregates {

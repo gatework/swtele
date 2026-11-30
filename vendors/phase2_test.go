@@ -98,3 +98,26 @@ func TestIOS(t *testing.T) {
 		t.Errorf("etherchannel/cpu %+v", a)
 	}
 }
+
+func TestOfflineHardwareAndMenus(t *testing.T) {
+	t.Parallel()
+	d := decode(t, vendors.Hillstone, "fw#",
+		out("fw#", "show chassis", "Platform: chassis-2\nDRAM: 8192MB\n"),
+		out("fw#", "show module", "Slot  State  Module Type       Serial Number\n----  -----  ----------------  -------------\n2     Online Interface board   board-1\n"))
+	if d.System.Model != "chassis-2" || d.System.InstalledMemory.Or(0) != 8<<30 || len(d.System.Modules) != 1 {
+		t.Fatalf("hardware %+v", d.System)
+	}
+	if m := d.System.Modules[0]; m.Slot != 2 || m.Model != "Interface board" || m.Serial != "board-1" || m.Status != "Online" {
+		t.Errorf("module %+v", m)
+	}
+	d = decode(t, vendors.Comware, "<sw>", out("<sw>", "display alarm",
+		"Chassis  Slot  CPU  Level  Info\n1        -     -    Error  A fan is absent.\n"),
+		out("<sw>", "display alarm active", "Seq  Level  Time                 Info\n2    Major  2026-01-01 12:00:00  A link went down.\n"))
+	if a := d.System.Alarms; len(a) != 2 || a[0].Unit.Chassis != 1 || a[0].Level != "Error" || a[1].Sequence.Or(0) != 2 || !a[1].At.OK {
+		t.Errorf("alarms %+v", a)
+	}
+	d = decode(t, vendors.Alteon, "adc#", out("adc#", "/info/l3/bgp", "[BGP Menu]\npeer - Show all BGP peers\n"))
+	if d.Coverage.Status(swtele.DimBGP) != evidence.StatusNotRequested {
+		t.Error("a navigation menu supplied routing coverage")
+	}
+}

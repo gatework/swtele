@@ -146,17 +146,21 @@ func TestLinkConsistency(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := ledger.New("t", at, []*swtele.Device{a, b})
-	g := topology.Build(l)
-	got := map[assess.RuleID][]assess.Finding{}
-	for _, d := range []*swtele.Device{a, b} {
-		res, err := eng.Run(t.Context(), &check.Target{Ledger: l, Graph: g, Device: d}, d.Coverage)
-		if err != nil {
-			t.Fatal(err)
+	findings := func() map[assess.RuleID][]assess.Finding {
+		g := topology.Build(l)
+		got := map[assess.RuleID][]assess.Finding{}
+		for _, d := range l.Devices() {
+			res, err := eng.Run(t.Context(), &check.Target{Ledger: l, Graph: g, Device: d}, d.Coverage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range res.Findings {
+				got[f.Rule] = append(got[f.Rule], f)
+			}
 		}
-		for _, f := range res.Findings {
-			got[f.Rule] = append(got[f.Rule], f)
-		}
+		return got
 	}
+	got := findings()
 	if fs := got["link.allowed_vlans"]; len(fs) != 1 || fs[0].Subject.String() != "device:a/interface:BAGG1" {
 		t.Errorf("allowed vlans %+v", fs)
 	} else if fs[0].Detail != "对端 b BAGG9；仅本端允许 30-40" {
@@ -164,5 +168,59 @@ func TestLinkConsistency(t *testing.T) {
 	}
 	if fs := got["link.mtu_mismatch"]; len(fs) != 1 {
 		t.Errorf("mtu %+v", fs)
+	}
+
+	// Only b receives the discrepant PVID and weak light.
+	ap, bp := a.Interfaces.Get("XGE1/0/1"), b.Interfaces.Get("XGE1/0/1")
+	bp.Aggregate, bp.Switching = "", &swtele.Switchport{PVID: swtele.Some(20)}
+	b.Neighbors[0].PVID = swtele.Some(10)
+	a.Observe(swtele.DimOptics, evidence.StatusComplete)
+	b.Observe(swtele.DimOptics, evidence.StatusComplete)
+	ap.Optics = &swtele.Transceiver{Lanes: []swtele.Lane{{TxPower: swtele.Reading{Value: swtele.Some(-1.0)}}}}
+	bp.Optics = &swtele.Transceiver{Lanes: []swtele.Lane{{RxPower: swtele.Reading{Value: swtele.Some(-16.0)}}}}
+	got = findings()
+	for _, id := range []assess.RuleID{"link.pvid_mismatch", "optics.link_loss"} {
+		if fs := got[id]; len(fs) != 1 || fs[0].Subject.String() != "device:b/interface:XGE1/0/1" {
+			t.Errorf("directional %s: %+v", id, fs)
+		}
+	}
+	a.Observe(swtele.DimOptics, evidence.StatusPartial)
+	if fs := findings()["optics.link_loss"]; len(fs) != 0 {
+		t.Errorf("remote optics partial: %+v", fs)
+	}
+	b.Observe(swtele.DimInterfaces, evidence.StatusPartial)
+	got = findings()
+	if len(got["link.allowed_vlans"])+len(got["link.mtu_mismatch"]) != 0 {
+		t.Errorf("remote interfaces partial: %+v", got)
+	}
+	a.Neighbors = a.Neighbors[:1]
+	if fs := findings()["link.one_way"]; len(fs) != 1 || fs[0].Subject.String() != "device:b/interface:XGE1/0/2" {
+		t.Errorf("one-way should report once at observer: %+v", fs)
+	}
+	a.Observe(swtele.DimNeighbors, evidence.StatusPartial)
+	if fs := findings()["link.one_way"]; len(fs) != 0 {
+		t.Errorf("partial remote neighbors: %+v", fs)
+	}
+}
+
+func TestDirectionalCounterEvidence(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	prev, now := dev(at), dev(at.Add(time.Hour))
+	for _, d := range []*swtele.Device{prev, now} {
+		i := d.Interfaces.Ensure("GE1/0/1")
+		i.Kind = swtele.KindPhysical
+		i.Counters.Out.Errors = swtele.Some[uint64](0)
+		i.Counters.In.Packets = swtele.Some[uint64](0)
+		i.Counters.Out.Packets = swtele.Some[uint64](0)
+	}
+	c := &now.Interfaces.Get("GE1/0/1").Counters
+	c.Out.Errors, c.Out.Packets, c.In.Packets = swtele.Some[uint64](11), swtele.Some[uint64](100), swtele.Some[uint64](1e9)
+	if got := run(t, now, prev)["counters.error_growth"]; got != 1 {
+		t.Errorf("outbound growth with a busy inbound direction = %d findings", got)
+	}
+	now.Collect(swtele.DimCounters, at)
+	if got := run(t, now, prev)["counters.error_growth"]; got != 0 {
+		t.Errorf("new batch with old counter sample = %d findings", got)
 	}
 }

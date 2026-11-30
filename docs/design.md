@@ -52,29 +52,36 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 
 ## 厂商解码
 
-- 每条命令对应一个 `clidoc.Step{Command, Dims, Decode}`。
-- `clidoc.Run` 依次执行各步骤并登记覆盖度。
-- 解码函数标记它理解的每一行；未标记的行变成 netops `parse` 的 `unparsed_line` Issue，所在维度随之降为 partial。在 830 台语料上，H3C（716 台）和 NX-OS（83 台）的每条命令都达到 0 未识别行。
+每条命令在 `clidoc.Step` 中声明解码函数和所供维度。分派先匹配完整命令，再匹配最长前缀。各步骤按声明顺序写入模型，同条命令重复出现时由最后一次回显提供事实。Alteon 的 ARP、FDB、OSPF、BGP 导航菜单可以识别，只有相应的数据命令提供业务维度。
+
+解码函数逐行标记已识别的内容。未消费的正文产生 `unparsed_line`，邻居总数与记录不符产生 `count_mismatch`，两者都会将对应维度降为 `partial`。设备拒绝或采集失败记为 `failed`。未知命令收到可用正文时记为 `unknown_command`。
+
+`vendors.Options.OnOutput` 对每条原始回显调用一次，包括重复命令和未注册命令。调用方将原先接收三个参数的回调改为 `func(r vendors.OutputReport)`。其中 `Family` 是声明的命令或前缀，空串表示未注册。`Status`、`Failure`、`Unparsed` 和 `Issues` 分别给出解析状态、标准失败原因、未消费行数和各问题代码的计数。
+
+`make corpus SWTELE_CORPUS=<目录>` 逐台核对原始回显与回调数，默认要求六个厂商都有样本。通过 `SWTELE_VENDOR=ios` 等选项可单独验收一个厂商。空语料、读取失败、未知平台、未识别命令或行、计数不符都会使验收失败。输出仅含聚合计数、已声明的命令族和原因代码。
 
 ## 定位算法
 
-1. **IP → MAC**：查全网 ARP。多台网关一致时取多数；多个不同 MAC 解析到同一 IP 时提示 IP 冲突。
-2. **MAC → 端口**：查全网 MAC 表，去重同一端口在不同 VLAN 的表项。
-3. **分类**：
-   - 对端是受管设备的口（LLDP/CDP 解析到台账设备，聚合按成员判断）、IRF/隧道口、down 口都是经过口。
-   - edge 口和面向非受管邻居（AP、IP 电话、桌面交换机）的口是末端口。
-4. **结论**：
-   - 1 个 edge 末端口为精确；若该口学到多个 MAC，标记为共享接入口。
-   - 仅有非受管邻居口时，结论为"位于某某之后"。
-   - 多个 edge 末端口为不唯一（漂移、环路或重复 MAC）。
-   - 只在互联口上学到时为仅网关可见。
-5. VRRP/HSRP 虚拟 MAC 与设备自身 MAC 单独提示。
+1. 先在台账中查管理地址和接口地址。命中即返回 `network_device` 和已知的所属接口，无需 ARP。其余 IP 查全网已解析的 ARP，多个 MAC 对应同一 IP 时提示冲突，并取观测数最多的 MAC。按 MAC 可直接查询转发表，VRRP/HSRP 虚拟 MAC 会附带说明。
+2. 按设备和规范化端口归并本地单播转发表项。一个 MAC 在同一口跨多个 VLAN 出现只计一次。系统、远端和阻断表项不计入该口学习的终端数量。
+3. 对端已识别为受管设备时，该口计入经过口，即使对端自己的 MAC 表项已老化。聚合口按成员判断，堆叠、隧道和 down 口也归入经过口。
+4. 明确的 access 模式、STP 边缘口或已识别的终端邻居支持接入判断。邻居维度完整时，沿用根据端口角色识别 edge 的规则。邻居覆盖不足且只有转发表证据的端口列入 `candidates`，每项 `reason` 说明还缺什么证据。
+5. 唯一末端口单独学到该 MAC 时返回 `exact`。该口学到多个终端 MAC，或连接 AP、桌面交换机等非受管网络设备时，返回 `behind_unmanaged`。多个已识别末端口返回 `ambiguous`。仍有端口待核实、无法确认唯一位置时返回 `candidate`。只有 ARP 或经过口证据时返回 `gateway_only`。
+
+`locate` 的终端输出和 JSON 均保留候选。路径遇到候选或多个末端口时返回 `unlocated`。终端轨迹只采纳 `exact` 和 `behind_unmanaged`。
 
 ## 拓扑
 
-- 远端设备按机箱 MAC（设备的桥 MAC 与各接口 MAC）、系统名（去域名）、管理地址解析，但不信任 169.254/16。
-- 两端互见为 confirmed，单端可见为 one_way，远端不在台账为 unmanaged。
-- 一个端口看到多个邻居为 shared：中间有转发 LLDP 的非网管交换机，这种链路不参与两端一致性检查。
+- `ledger.Remote` 按机箱 MAC、去域名的系统名、管理地址识别远端。机箱标识可以匹配台账中的桥 MAC 或接口 MAC。链路本地管理地址不参与匹配。
+- `confirmed` 要求两端都通告对方，而且两条通告往返指向同一对规范化端口。用 MAC 表示的端口标识可匹配远端唯一拥有该 MAC 的物理或管理接口。
+- `one_way` 保留实际收到通告的一端。两台设备的邻居覆盖都完整时，风险规则才在观察端报告一次。多个系统的通告表明存在共享网段时，受管邻居以 `shared` 展示。台账外的邻居以 `unmanaged` 展示。
+- 跨端风险和拓扑差异查询只比较已确认链路，并要求两端的邻居及所用维度完整。例如 MTU 比较要求两端接口覆盖完整，光衰计算还要求两端光模块诊断覆盖完整。
+
+## 端口指标与趋势
+
+查询、风险和容量共用根模型的端口计算。CRC 与输入错误可能重叠，只对同名计数器逐项比较两次采样，再取较大的入向增量。首个计数没有增量，回退标记清零，相同的采集时间沿用原采样。带宽利用率取已采集方向中的较大值。配置 shutdown 或运行态管理关闭的端口计入管理关闭，可回收时长按抖动维度的观测时间计算。
+
+`trend` 依据计数、速率、光功率、CPU、内存或环境各自的维度时间生成数据点。计数和增量以整数输出，每小时增长率使用实际采样间隔。JSON 中实测持平为 `"delta": 0`，计数清零为 `"reset": true`。指标缓存 schema 2 保存各维度时间。首次读取旧缓存时，存储层从同批次的设备文件重算，派生批次在父批清理后仍可独立读取。
 
 ## 风险目录（check）
 
@@ -117,14 +124,17 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 
 - `delta.Compare` 把每台设备展开为带键的事实，用 netops `diff.Maps` 比对。覆盖的变化：设备增减、端口状态/速率/描述、光模块序列号、邻居、路由邻居、堆叠角色、聚合成员、VLAN、软件版本。
 - 任一批次中该维度未完整采集时，不参与比对。
-- 每次导入后，对全部已解析的 ARP 做定位，按 MAC+IP 记入 `sightings/endpoints.json`：首次出现、最近出现、当前接入口，以及最近 10 次迁移。超过 `history_days`（默认 90 天）未见的终端会被清理。
+- 以全网台账定位终端，按 MAC+IP 记录确定的接入口和最近 10 次迁移。最近出现时间取自接入设备本次观测到的 MAC 表，单独刷新 CPU 会沿用原时间。超过 `history_days`（默认 90 天）未见的终端会被清理。
 
 ## 在线采集与定时巡检
 
-- `swtele collect [选择器]`：从 `inventory` 中选出 H3C 与 NX-OS 设备，用 net-connector 建立 SSH 会话，经 netops `ops.Collect` 执行采集清单（`vendors.Profile`）。结果合并进 `raw/`（netops snapshot 布局），再按导入流程生成批次。
+- `swtele collect [选择器]` 经 net-connector 和 netops `ops.Collect` 执行所选设备的采集清单。首次以成功设备建批，以后从最新台账派生。成功设备的本轮回显写入 `raw/`，未选设备和失败设备保留父批事实和采集时间。清单的 `refreshed.hosts` 和 `refreshed.failed` 记录本轮结果。
+- 局部刷新从原快照目录或原始缓存读取父批回显，核对设备输入摘要后替换本次执行的命令。旧批次通过重新解码核对运行态。无法核验的设备沿用父批记录。使用 `--max-age` 时，所需维度都完整且有时限内的观测时间才会跳过采集。
+- 所有写入先核对采集开始时的最新批次，写完设备、指标与清单后切换 `LATEST`。两个任务同时从同一父批出发时，后发布的任务会收到冲突，可基于最新批次重试。
+- 对在线批次运行 `rebuild` 时，按清单逐台核验并重放回显。任一设备输入无法复原时会报告失败并保留当前批次。
 - 凭据来自 `~/.gatework/.env` 中的 `NC_DEVICE_USERNAME` / `NC_DEVICE_PASSWORD`。
 - 采集清单只含语料采集时已被全网设备接受的命令。已能解码、但未经实机验证的 `display version` / `show version` 需要 `extra_commands: true` 才会采集。
-- `swtele watch`：用 netops `job` 按计划（`schedule` 或 `--every`）运行"采集、导入、评估"。高危发现与终端迁移作为 netops 事件写入 `events_file`，运行记录保存在 `runs/`。
+- `swtele watch`：用 netops `job` 按计划（`schedule` 或 `--every`）采集，用全网拓扑评估本轮成功设备。高危发现与终端迁移作为 netops 事件写入 `events_file`，运行记录保存在 `runs/`。
 - 批次保留 `retention_batches` 个（默认 30）。
 
 ## 二期厂商
@@ -144,4 +154,4 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 - **补采命令**：`display stp brief`、`show vpc brief`、路由表摘要，需实机验证并补解码器。
 - **netops 缺口**：
   - `iface` 缺 Vlan-interface、LoopBack、M-GE、SGE、REG、NULL 等族，当前在 `swtele.InterfaceKey` 中补齐。
-  - `neighbor` 的 Comware LLDP list 模板不识别 System Name 在前的版式，当前改用本地行计数。
+  - `neighbor` 的 Comware LLDP list 模板支持两种列顺序。遇到长单元格换行时，解码器按列宽识别续行，再与 verbose 的邻居数核对。

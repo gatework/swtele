@@ -1,0 +1,225 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/store/snapshot"
+)
+
+// Changed hosts occupy three temporary directories under raw. Until LATEST
+// switches, old contains the previous generation and absent marks a host that
+// had none. Each rename stays on the same filesystem and can be undone after
+// a restart. Normal reads and writes take the same public snapshot host lock.
+const pendingInputs = ".swtele-publish"
+
+var batchName = regexp.MustCompile(`^-?[0-9]{4,}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}(?:_[0-9]+)?$`)
+
+func (s *Store) inputDir() string {
+	return filepath.Join(s.Root(), "raw", pendingInputs)
+}
+
+func (s *Store) installInputs(ctx context.Context, batch string, inputs []capture.Capture) error {
+	if len(inputs) == 0 {
+		return nil
+	}
+	tx := s.inputDir()
+	cache, err := snapshot.Open(filepath.Dir(tx))
+	if err != nil {
+		return err
+	}
+	for _, area := range []string{"new", "old", "absent"} {
+		if err := disk.PrepareDir(filepath.Join(tx, area)); err != nil {
+			return err
+		}
+	}
+	hosts := make(map[netip.Addr]bool, len(inputs))
+	for _, c := range inputs {
+		h := c.Host.Unmap()
+		if !h.IsValid() || !filepath.IsLocal(h.String()) || filepath.Base(h.String()) != h.String() || hosts[h] {
+			return errors.New("store: invalid or repeated input host")
+		}
+		hosts[h] = true
+		if err := snapshot.WriteDir(ctx, filepath.Join(tx, "new", h.String()), c); err != nil {
+			return err
+		}
+	}
+	if err := errors.Join(disk.SyncDir(s.Root()), disk.SyncDir(cache.Root())); err != nil {
+		return err
+	}
+	// The durable marker comes after staging and before touching any live host.
+	if _, err := disk.WriteFile(ctx, filepath.Join(tx, "batch"), []byte(batch)); err != nil {
+		return err
+	}
+	for _, c := range inputs {
+		h := c.Host.Unmap()
+		if err := withHost(ctx, cache, h, func() error { return installHost(ctx, tx, h.String()) }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func withHost(ctx context.Context, cache *snapshot.Store, h netip.Addr, action func() error) error {
+	lock, err := cache.Lock(ctx, h)
+	if err != nil {
+		return fmt.Errorf("store: lock input: %w", err)
+	}
+	defer func() { _ = lock.Close() }()
+	return action()
+}
+
+func installHost(ctx context.Context, tx, h string) error {
+	live := filepath.Join(filepath.Dir(tx), h)
+	prior := live
+	if _, err := os.Stat(prior); errors.Is(err, fs.ErrNotExist) {
+		// An interrupted native snapshot swap can leave only its .old.
+		prior = live + ".old"
+	} else if err != nil {
+		return fmt.Errorf("inspect prior input: %w", err)
+	}
+	err := moveInput(prior, filepath.Join(tx, "old", h))
+	if errors.Is(err, fs.ErrNotExist) {
+		if _, err := disk.WriteFile(ctx, filepath.Join(tx, "absent", h), nil); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	if err := moveInput(filepath.Join(tx, "new", h), live); err != nil {
+		return err
+	}
+	if prior == live {
+		if err := os.RemoveAll(live + ".old"); err != nil {
+			return fmt.Errorf("discard superseded native backup: %w", err)
+		}
+	}
+	return nil
+}
+
+// Both directory entries must be durable before the next transaction step.
+func moveInput(from, to string) error {
+	if err := os.Rename(from, to); err != nil {
+		return fmt.Errorf("move input generation: %w", err)
+	}
+	return errors.Join(disk.SyncDir(filepath.Dir(to)), disk.SyncDir(filepath.Dir(from)))
+}
+
+// recoverInputs waits for an active publisher only when a transaction exists.
+// A store opened after a process exit also discards an interrupted preparation.
+func (s *Store) recoverInputs(ctx context.Context, includePreparation bool) error {
+	path := s.inputDir()
+	if !includePreparation {
+		path = filepath.Join(path, "batch")
+	}
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("store: inspect pending inputs: %w", err)
+	}
+	lock, err := s.root.Lock(ctx, "ledger", 30*time.Second)
+	if err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	defer func() { _ = lock.Close() }()
+	return s.recoverInputsLocked(ctx)
+}
+
+// recoverInputsLocked interprets LATEST as the transaction's commit record.
+// Rollback and cleanup can both be repeated if recovery is interrupted.
+func (s *Store) recoverInputsLocked(ctx context.Context) error {
+	tx := s.inputDir()
+	if _, err := os.Stat(tx); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("inspect input transaction: %w", err)
+	}
+	body, _, err := disk.ReadFile(ctx, filepath.Join(tx, "batch"), 128)
+	if errors.Is(err, fs.ErrNotExist) {
+		// No live directory has moved without a marker.
+		return s.clearInputs()
+	}
+	if err != nil {
+		return err
+	}
+	batch := strings.TrimSpace(string(body))
+	if !batchName.MatchString(batch) {
+		return errors.New("store: invalid input transaction record")
+	}
+	latest, err := s.latestOrEmpty(ctx)
+	if err != nil {
+		return err
+	}
+	if latest != batch {
+		cache, err := snapshot.Open(filepath.Dir(tx))
+		if err != nil {
+			return err
+		}
+		for _, area := range []string{"old", "absent"} {
+			if err := restoreHosts(ctx, cache, tx, area); err != nil {
+				return err
+			}
+		}
+		if err := s.root.Remove("ledger/" + batch); err != nil {
+			return err
+		}
+	}
+	if err := disk.SyncDir(filepath.Join(s.Root(), "ledger")); err != nil {
+		return err
+	}
+	return s.clearInputs()
+}
+
+func restoreHosts(ctx context.Context, cache *snapshot.Store, tx, area string) error {
+	dir := filepath.Join(tx, area)
+	hosts, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("enumerate previous inputs: %w", err)
+	}
+	for _, entry := range hosts {
+		h, err := netip.ParseAddr(entry.Name())
+		if err != nil || h.Unmap().String() != entry.Name() {
+			return errors.New("store: invalid pending input host")
+		}
+		live := filepath.Join(cache.Root(), entry.Name())
+		err = withHost(ctx, cache, h, func() error {
+			if err := os.RemoveAll(live); err != nil {
+				return fmt.Errorf("discard unpublished input: %w", err)
+			}
+			if area == "old" {
+				return moveInput(filepath.Join(dir, entry.Name()), live)
+			}
+			return disk.SyncDir(cache.Root())
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) clearInputs() error {
+	tx := s.inputDir()
+	// Remove the marker first, once the rollback or commit is durable.
+	// Interrupted cleanup then needs no backup files to finish.
+	if err := os.Remove(filepath.Join(tx, "batch")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove completed transaction marker: %w", err)
+	}
+	if err := disk.SyncDir(tx); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(tx); err != nil {
+		return fmt.Errorf("remove completed input transaction: %w", err)
+	}
+	return disk.SyncDir(filepath.Dir(tx))
+}

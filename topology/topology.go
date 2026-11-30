@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gatework/netops/evidence"
+
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 )
@@ -41,7 +43,23 @@ type End struct {
 type Link struct {
 	A, B     End
 	State    State
-	Neighbor swtele.Neighbor // the advertisement seen at A
+	Neighbor swtele.Neighbor // advertisement at A, empty if only B saw the link
+	reverse  swtele.Neighbor // advertisement at B
+}
+
+// Reversed returns the view from the opposite end, including its own advertisement.
+func (l Link) Reversed() Link {
+	l.A, l.B = l.B, l.A
+	l.Neighbor, l.reverse = l.reverse, l.Neighbor
+	return l
+}
+
+// ConfirmedWith reports whether the ports are reciprocal and both devices
+// have complete neighbor data and the dimensions needed for a comparison.
+func (l Link) ConfirmedWith(dims ...evidence.Dimension) bool {
+	return l.State == Confirmed && l.A.Device != nil && l.B.Device != nil &&
+		l.A.Device.Coverage.Complete(swtele.DimNeighbors) && l.B.Device.Coverage.Complete(swtele.DimNeighbors) &&
+		l.A.Device.Coverage.Complete(dims...) && l.B.Device.Coverage.Complete(dims...)
 }
 
 // Role classifies a port.
@@ -49,10 +67,11 @@ type Role string
 
 // Port roles.
 const (
-	RoleEdge   Role = "edge"   // faces endpoints
-	RoleInfra  Role = "infra"  // faces another managed or network device
-	RoleStack  Role = "stack"  // IRF, vPC peer-link, overlay
-	RoleUnused Role = "unused" // down
+	RoleEdge    Role = "edge"    // faces endpoints
+	RoleInfra   Role = "infra"   // faces another managed or network device
+	RoleStack   Role = "stack"   // IRF, vPC peer-link, overlay
+	RoleUnused  Role = "unused"  // down
+	RoleUnknown Role = "unknown" // no neighbor coverage or access-port evidence
 )
 
 // Graph is the topology of one ledger.
@@ -76,15 +95,18 @@ var infraCapabilities = []string{"bridge", "router", "switch", "b", "r", "s"}
 // Build derives the graph of l.
 func Build(l *ledger.Ledger) *Graph {
 	g := &Graph{roles: map[portKey]Role{}}
-	seen := map[[2]portKey]bool{}
-	for _, d := range l.Devices() {
+	observations := map[[2]portKey]int{}
+	devices := l.Devices()
+	for _, d := range devices {
 		shared := sharedSegments(l, d)
 		for _, n := range d.Neighbors {
-			g.add(l, d, n, shared(n), seen)
+			g.add(l, d, n, shared(n), observations)
 		}
+	}
+	for _, d := range devices {
 		markStack(g, d)
 	}
-	g.Links = dedupe(g.Links)
+	g.pair(observations)
 	slices.SortFunc(g.Links, func(a, b Link) int {
 		return cmp.Or(a.A.Device.Identity.Mgmt.Compare(b.A.Device.Identity.Mgmt), cmp.Compare(a.A.Port, b.A.Port))
 	})
@@ -108,7 +130,7 @@ func sharedSegments(l *ledger.Ledger, d *swtele.Device) func(swtele.Neighbor) bo
 	for _, n := range d.Neighbors {
 		k := swtele.InterfaceKey(n.LocalPort)
 		m := cdp
-		if n.Protocol == "lldp" {
+		if strings.EqualFold(n.Protocol, "lldp") {
 			m = lldp
 		}
 		if m[k] == nil {
@@ -118,8 +140,11 @@ func sharedSegments(l *ledger.Ledger, d *swtele.Device) func(swtele.Neighbor) bo
 	}
 	return func(n swtele.Neighbor) bool {
 		k := swtele.InterfaceKey(n.LocalPort)
-		if n.Protocol == "lldp" {
-			return len(lldp[k]) > 1
+		if len(lldp[k]) > 1 {
+			return true
+		}
+		if strings.EqualFold(n.Protocol, "lldp") {
+			return false
 		}
 		return len(cdp[k]) > 1 || len(lldp[k]) > 0 && !lldp[k][remoteID(l, n)]
 	}
@@ -132,59 +157,22 @@ func remotePort(remote *swtele.Device, port string) string {
 	if err != nil {
 		return port
 	}
+	if mac.IsZero() {
+		return ""
+	}
+	var name string
 	for _, i := range remote.Interfaces.All() {
 		if i.MAC == mac && (i.Kind == swtele.KindPhysical || i.Kind == swtele.KindMgmt) {
-			return i.Name
-		}
-	}
-	return port
-}
-
-// stateRank orders link states from best to worst.
-var stateRank = map[State]int{Confirmed: 0, OneWay: 1, Shared: 2, Unmanaged: 3}
-
-// dedupe keeps one link per local port and managed remote device: a
-// neighbor seen through several advertisements (LLDP agents, CDP, a port
-// ID given once by name and once by MAC) is one cable, recorded with its
-// best state.
-func dedupe(links []Link) []Link {
-	type key struct {
-		dev  *swtele.Device
-		port string
-		far  *swtele.Device
-	}
-	best := map[key]int{}
-	keys := func(l Link) []key {
-		if l.B.Device == nil {
-			return nil
-		}
-		return []key{{l.A.Device, swtele.InterfaceKey(l.A.Port), l.B.Device}, {l.B.Device, swtele.InterfaceKey(l.B.Port), l.A.Device}}
-	}
-	for _, l := range links {
-		for _, k := range keys(l) {
-			if r, ok := best[k]; !ok || stateRank[l.State] < r {
-				best[k] = stateRank[l.State]
+			if name != "" {
+				return port // more than one interface owns this port ID
 			}
+			name = i.Name
 		}
 	}
-	out := links[:0]
-	kept := map[key]bool{}
-	for _, l := range links {
-		ks := keys(l)
-		if len(ks) == 0 {
-			out = append(out, l)
-			continue
-		}
-		// The local end decides; a one-way record from the far end of a
-		// confirmed cable is the same cable.
-		if stateRank[l.State] > best[ks[0]] || kept[ks[0]] {
-			continue
-		}
-		kept[ks[0]], kept[ks[1]] = true, true
-		out = append(out, l)
-	}
-	return out
+	return cmp.Or(name, port)
 }
+
+func (e End) key() portKey { return portKey{e.Device, swtele.InterfaceKey(e.Port)} }
 
 // remoteID identifies the system behind an advertisement.
 func remoteID(l *ledger.Ledger, n swtele.Neighbor) string {
@@ -197,16 +185,19 @@ func remoteID(l *ledger.Ledger, n swtele.Neighbor) string {
 	return "chassis:" + strings.ToLower(n.ChassisID)
 }
 
-func networkDevice(n swtele.Neighbor) bool {
+func unmanagedRole(n swtele.Neighbor) Role {
 	if hostAdapter(n) {
-		return false
+		return RoleEdge
 	}
 	for _, c := range n.Capabilities {
 		if slices.Contains(infraCapabilities, strings.ToLower(strings.TrimSpace(c))) {
-			return true
+			return RoleInfra
 		}
 	}
-	return n.Platform != "" && !strings.Contains(strings.ToLower(n.Platform), "phone")
+	if n.Platform != "" && !strings.Contains(strings.ToLower(n.Platform), "phone") {
+		return RoleInfra
+	}
+	return RoleUnknown
 }
 
 // hostAdapter reports a server NIC speaking LLDP: firmware agents
@@ -239,30 +230,6 @@ func hostAdapter(n swtele.Neighbor) bool {
 	return false
 }
 
-// advertises reports whether remote sees local on port.
-func advertises(remote *swtele.Device, port string, local *swtele.Device) bool {
-	k := swtele.InterfaceKey(port)
-	for _, n := range remote.Neighbors {
-		if swtele.InterfaceKey(n.LocalPort) != k {
-			continue
-		}
-		if ledgerMatch(n, local) {
-			return true
-		}
-	}
-	return false
-}
-
-func ledgerMatch(n swtele.Neighbor, d *swtele.Device) bool {
-	if ledger.NameKey(n.System) != "" && (ledger.NameKey(n.System) == ledger.NameKey(d.System.Hostname) || ledger.NameKey(n.System) == ledger.NameKey(d.Identity.Name)) {
-		return true
-	}
-	if d.Stack != nil && n.ChassisMAC == d.Stack.MAC && !n.ChassisMAC.IsZero() {
-		return true
-	}
-	return n.MgmtAddr.IsValid() && n.MgmtAddr == d.Identity.Mgmt
-}
-
 // markStack marks IRF ports and aggregates whose members face other
 // network devices.
 func markStack(g *Graph, d *swtele.Device) {
@@ -286,10 +253,11 @@ func markStack(g *Graph, d *swtele.Device) {
 }
 
 // Role returns the role of port on d: infra or stack when the topology
-// says so, unused when it is down, edge otherwise.
+// says so, unused when down, and edge only with neighbor or port evidence.
 func (g *Graph) Role(d *swtele.Device, port string) Role {
-	if r, ok := g.roles[portKey{d, swtele.InterfaceKey(port)}]; ok {
-		return r
+	role := g.roles[portKey{d, swtele.InterfaceKey(port)}]
+	if role == RoleInfra || role == RoleStack {
+		return role
 	}
 	k := strings.ToLower(port)
 	if strings.HasPrefix(k, "nve") || strings.HasPrefix(k, "peer-link") || strings.HasPrefix(k, "sup-eth") || strings.HasPrefix(k, "vpc peer") {
@@ -304,8 +272,22 @@ func (g *Graph) Role(d *swtele.Device, port string) Role {
 		if i.Oper == swtele.StateDown {
 			return RoleUnused
 		}
+		if i.Switching != nil && i.Switching.Mode == swtele.ModeAccess {
+			return RoleEdge
+		}
 	}
-	return RoleEdge
+	if role == RoleEdge || d.Coverage.Status(swtele.DimNeighbors).Complete() {
+		return RoleEdge
+	}
+	if cfg := d.Config.Port(port); cfg != nil && (cfg.Edge.Or(false) || cfg.Mode == swtele.ModeAccess) {
+		return RoleEdge
+	}
+	for _, p := range d.L2.STP.Ports {
+		if p.Edge.Or(false) && swtele.InterfaceKey(p.Port) == swtele.InterfaceKey(port) {
+			return RoleEdge
+		}
+	}
+	return RoleUnknown
 }
 
 // LinksOf returns the links with an end on d, as seen from d.
@@ -317,7 +299,7 @@ func (g *Graph) LinksOf(d *swtele.Device) []Link {
 		case l.A.Device == d:
 			out = append(out, l)
 		case l.B.Device == d:
-			out = append(out, Link{A: l.B, B: l.A, State: l.State, Neighbor: l.Neighbor})
+			out = append(out, l.Reversed())
 		}
 	}
 	return out
@@ -335,57 +317,88 @@ func (g *Graph) Peer(d *swtele.Device, port string) (End, bool) {
 	}
 	var found End
 	ok := false
-	for _, l := range g.LinksOf(d) {
-		if !ports[swtele.InterfaceKey(l.A.Port)] {
+	for _, index := range g.byDev[d] {
+		link := &g.Links[index]
+		local, far := link.A, link.B
+		if local.Device != d {
+			local, far = far, local
+		}
+		if !ports[swtele.InterfaceKey(local.Port)] {
 			continue
 		}
-		if l.B.Device != nil {
-			return l.B, true
+		if far.Device != nil {
+			return far, true
 		}
-		found, ok = l.B, true
+		found, ok = far, true
 	}
 	return found, ok
 }
 
+// pair joins advertisements only when both devices name the same pair
+// of ports. One end seeing a shared segment rules out direct adjacency.
+func (g *Graph) pair(observations map[[2]portKey]int) {
+	paired := make([]bool, len(g.Links))
+	links := g.Links[:0]
+	for i, link := range g.Links {
+		if paired[i] {
+			continue
+		}
+		a, b := link.A.key(), link.B.key()
+		if j, ok := observations[[2]portKey{b, a}]; ok && a.port != "" && b.port != "" {
+			back := g.Links[j]
+			link.reverse = back.Neighbor
+			if link.State == Shared || back.State == Shared {
+				link.State = Shared
+			} else {
+				link.State = Confirmed
+			}
+			paired[j] = true
+		}
+		links = append(links, link)
+	}
+	g.Links = links
+}
+
 func (g *Graph) mark(d *swtele.Device, port string, r Role) {
 	k := portKey{d, swtele.InterfaceKey(port)}
-	if g.roles[k] == RoleStack {
+	if k.port == "" || g.roles[k] == RoleStack || g.roles[k] == RoleInfra && r == RoleEdge {
 		return
 	}
 	g.roles[k] = r
 }
 
 // add records the link one advertisement of d describes.
-func (g *Graph) add(l *ledger.Ledger, d *swtele.Device, n swtele.Neighbor, shared bool, seen map[[2]portKey]bool) {
+func (g *Graph) add(l *ledger.Ledger, d *swtele.Device, n swtele.Neighbor, shared bool, observations map[[2]portKey]int) {
 	local := End{Device: d, Port: n.LocalPort}
 	remote := l.Remote(n)
 	switch remote {
 	case nil:
 		g.Links = append(g.Links, Link{A: local, B: End{Name: n.System, Port: n.Port}, State: Unmanaged, Neighbor: n})
-		if networkDevice(n) {
-			g.mark(d, n.LocalPort, RoleInfra)
+		if role := unmanagedRole(n); role != RoleUnknown {
+			g.mark(d, n.LocalPort, role)
 		}
 		return
 	case d:
 		g.mark(d, n.LocalPort, RoleStack)
 		return
 	}
-	g.mark(d, n.LocalPort, RoleInfra)
-	n.Port = remotePort(remote, n.Port)
-	far := End{Device: remote, Port: n.Port}
+	far := End{Device: remote, Port: remotePort(remote, n.Port)}
+	g.mark(d, local.Port, RoleInfra)
+	g.mark(remote, far.Port, RoleInfra)
+	link := Link{A: local, B: far, State: OneWay, Neighbor: n}
 	if shared {
-		g.Links = append(g.Links, Link{A: local, B: far, State: Shared, Neighbor: n})
+		link.State = Shared
+	}
+	key := [2]portKey{local.key(), far.key()}
+	if i, ok := observations[key]; ok {
+		// A direct advertisement takes precedence over a relayed one.
+		// Of equivalent records keep the one with an advertised PVID.
+		prev := g.Links[i]
+		if prev.State == Shared && !shared || prev.State == link.State && !prev.Neighbor.PVID.OK && n.PVID.OK {
+			g.Links[i] = link
+		}
 		return
 	}
-	a, b := portKey{d, swtele.InterfaceKey(n.LocalPort)}, portKey{remote, swtele.InterfaceKey(n.Port)}
-	if seen[[2]portKey{a, b}] {
-		return
-	}
-	seen[[2]portKey{a, b}] = true
-	state := OneWay
-	if advertises(remote, n.Port, d) {
-		state = Confirmed
-		seen[[2]portKey{b, a}] = true
-	}
-	g.Links = append(g.Links, Link{A: local, B: far, State: state, Neighbor: n})
+	observations[key] = len(g.Links)
+	g.Links = append(g.Links, link)
 }

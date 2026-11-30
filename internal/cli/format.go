@@ -86,8 +86,11 @@ func vlanText(i *swtele.Interface) string {
 func (a *app) out() io.Writer { return a.env.Stdout }
 
 // rateText renders an error share: "100%", "0.0123%", "<0.0001%".
-func rateText(r float64) string {
+func rateText(rate swtele.Opt[float64]) string {
+	r, ok := rate.Get()
 	switch {
+	case !ok:
+		return "-"
 	case r == 0:
 		return "0"
 	case r >= 0.01:

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -27,7 +28,9 @@ const (
 	// Shared: one edge port learned it with other endpoints, so an
 	// unmanaged switch, AP or hypervisor sits behind the port.
 	Shared Confidence = "behind_unmanaged"
-	// Ambiguous: several edge ports learned it (a loop, a moving or
+	// Candidate: the MAC was learned but attachment is unproven.
+	Candidate Confidence = "candidate"
+	// Ambiguous: several terminal ports learned it (a loop, a moving or
 	// duplicated MAC).
 	Ambiguous Confidence = "ambiguous"
 	// GatewayOnly: the IP resolves to a MAC but no switch forwards it.
@@ -68,6 +71,8 @@ type Port struct {
 	MACs int `json:"macs"`
 	// Neighbor is what LLDP/CDP sees behind the port.
 	Neighbor string `json:"neighbor,omitempty"`
+	// Reason explains the evidence missing from a candidate.
+	Reason string `json:"reason,omitempty"`
 }
 
 // Location is the answer for one endpoint.
@@ -83,7 +88,9 @@ type Location struct {
 	Seen []Gateway `json:"seen,omitempty"`
 	// Access is the edge port the endpoint attaches to.
 	Access []Port `json:"access,omitempty"`
-	// Path is every other port that learned it, upstream first.
+	// Candidates learned the MAC without sufficient evidence of attachment.
+	Candidates []Port `json:"candidates,omitempty"`
+	// Path is every transit port that learned it, upstream first.
 	Path []Port `json:"path,omitempty"`
 	// Device and Interface name the network device owning the address,
 	// when Confidence is Device.
@@ -91,6 +98,14 @@ type Location struct {
 	Interface string `json:"interface,omitempty"`
 	// Notes explain anomalies: IP conflicts, MAC on several edges.
 	Notes []string `json:"notes,omitempty"`
+}
+
+// Attachment returns a single established access port or device uplink.
+func (l Location) Attachment() (Port, bool) {
+	if len(l.Access) == 1 && (l.Confidence == Exact || l.Confidence == Shared || l.Confidence == Device) {
+		return l.Access[0], true
+	}
+	return Port{}, false
 }
 
 // Locator answers location queries against one ledger.
@@ -113,6 +128,10 @@ func (x *Locator) Locate(query string) Location {
 	loc := Location{Query: query, Confidence: Unknown}
 	if ip, err := netip.ParseAddr(strings.TrimSpace(query)); err == nil {
 		loc.IP = ip
+		if owner := x.l.AddressOwner(ip); owner != nil {
+			x.device(&loc, owner)
+			return loc
+		}
 		x.resolveIP(&loc)
 	} else if mac, err := swtele.ParseMAC(query); err == nil {
 		loc.MAC = mac
@@ -129,7 +148,8 @@ func (x *Locator) Locate(query string) Location {
 		return loc
 	}
 	loc.OUI = loc.MAC.OUI()
-	if x.device(&loc) {
+	if owner := x.l.Owner(loc.MAC); owner != nil {
+		x.device(&loc, owner)
 		return loc
 	}
 	x.place(&loc)
@@ -179,6 +199,8 @@ func virtualMAC(m swtele.MAC) bool {
 
 // Sighting is where one endpoint was attached in one batch.
 type Sighting struct {
+	// ObservedAt is the time of the access port forwarding evidence.
+	ObservedAt time.Time  `json:"observed_at,omitzero"`
 	IP         netip.Addr `json:"ip"`
 	MAC        swtele.MAC `json:"mac"`
 	VLAN       int        `json:"vlan,omitempty"`
@@ -195,7 +217,7 @@ func (x *Locator) Sightings() []Sighting {
 	var out []Sighting
 	for _, d := range x.l.Devices() {
 		for _, e := range d.L3.ARP {
-			if e.Incomplete || e.MAC.IsZero() {
+			if e.Incomplete || e.MAC.IsZero() || x.l.AddressOwner(e.IP) != nil || x.l.Owner(e.MAC) != nil {
 				continue
 			}
 			k := e.IP.String() + "|" + e.MAC.String()
@@ -205,10 +227,10 @@ func (x *Locator) Sightings() []Sighting {
 			seen[k] = true
 			loc := Location{IP: e.IP, MAC: e.MAC, Confidence: Unknown}
 			x.place(&loc)
-			if (loc.Confidence != Exact && loc.Confidence != Shared) || len(loc.Access) == 0 {
+			a, ok := loc.Attachment()
+			if !ok {
 				continue
 			}
-			a := loc.Access[0]
 			out = append(out, Sighting{IP: e.IP, MAC: e.MAC, VLAN: a.VLAN, Device: a.Device, Mgmt: a.Mgmt, Port: a.Interface, Confidence: loc.Confidence})
 		}
 	}
@@ -216,35 +238,22 @@ func (x *Locator) Sightings() []Sighting {
 }
 
 func (x *Locator) resolveIP(loc *Location) {
-	macs := map[swtele.MAC]bool{}
+	votes := map[swtele.MAC]int{}
 	for _, r := range x.l.ARP(loc.IP) {
 		if r.Entry.Incomplete || r.Entry.MAC.IsZero() {
 			continue
 		}
-		macs[r.Entry.MAC] = true
+		votes[r.Entry.MAC]++
 		x.addGateway(loc, r)
 	}
-	switch len(macs) {
-	case 0:
-		if owner := x.l.Device(loc.IP.String()); owner != nil {
-			loc.Notes = append(loc.Notes, fmt.Sprintf("该地址属于网络设备 %s", owner.Name()))
-		}
-		return
-	case 1:
-	default:
-		loc.Notes = append(loc.Notes, fmt.Sprintf("IP 冲突嫌疑：%d 个不同 MAC 解析到该地址", len(macs)))
+	if len(votes) > 1 {
+		loc.Notes = append(loc.Notes, fmt.Sprintf("IP 冲突嫌疑：%d 个不同 MAC 解析到该地址", len(votes)))
 	}
-	// Prefer the MAC most gateways agree on; ties resolve by order.
+	// Prefer the MAC with the most observations; ties use address order.
 	best, n := swtele.MAC{}, 0
-	for m := range macs {
-		c := 0
-		for _, r := range x.l.ARP(loc.IP) {
-			if r.Entry.MAC == m {
-				c++
-			}
-		}
-		if c > n || c == n && m.String() < best.String() {
-			best, n = m, c
+	for m, count := range votes {
+		if count > n || count == n && slices.Compare(m[:], best[:]) < 0 {
+			best, n = m, count
 		}
 	}
 	loc.MAC = best
@@ -255,54 +264,62 @@ func (x *Locator) resolveIP(loc *Location) {
 // has aged the entry out: the endpoint sits further along. Edge ports, and
 // ports facing an unmanaged neighbor (an AP, a desk switch), are terminal.
 func (x *Locator) place(loc *Location) {
-	if owner := x.l.Owner(loc.MAC); owner != nil {
-		loc.Notes = append(loc.Notes, fmt.Sprintf("该 MAC 属于网络设备 %s", owner.Name()))
-	}
 	if virtualMAC(loc.MAC) {
 		loc.Notes = append(loc.Notes, "该 MAC 为 VRRP/HSRP 虚拟网关地址")
 	}
-	var behind []Port // terminal ports facing unmanaged neighbors
-	seen := map[string]bool{}
+	type learnedPort struct {
+		dev *swtele.Device
+		key string
+	}
+	seen := map[learnedPort]bool{}
 	for _, r := range x.l.MACs(loc.MAC) {
-		if r.Entry.Kind == swtele.MACSystem || r.Entry.Kind == swtele.MACRemote || r.Entry.Port == "" {
+		if !r.Entry.OnPort() {
 			continue
 		}
-		key := r.Device.Identity.Mgmt.String() + "|" + swtele.InterfaceKey(r.Entry.Port)
+		key := learnedPort{r.Device, swtele.InterfaceKey(r.Entry.Port)}
 		if seen[key] {
 			continue // the same port in another VLAN
 		}
 		seen[key] = true
-		p, far := x.port(r)
+		p, peer, hasPeer := x.port(r)
 		switch {
-		case far != nil, p.Role == string(topology.RoleStack), p.Role == string(topology.RoleUnused):
+		case peer.Device != nil, p.Role == string(topology.RoleStack), p.Role == string(topology.RoleUnused):
 			loc.Path = append(loc.Path, p)
-		case p.Role == string(topology.RoleEdge):
+		case p.Role == string(topology.RoleEdge), p.Role == string(topology.RoleInfra) && hasPeer:
 			loc.Access = append(loc.Access, p)
+		case p.Role == string(topology.RoleInfra):
+			loc.Path = append(loc.Path, p)
 		default:
-			behind = append(behind, p)
+			p.Reason = fmt.Sprintf("仅有 MAC 表项，邻居覆盖为 %s，缺少接入端口证据", r.Device.Coverage.Status(swtele.DimNeighbors))
+			loc.Candidates = append(loc.Candidates, p)
 		}
 	}
-	byMACs := func(a, b Port) int { return cmp.Compare(a.MACs, b.MACs) }
-	slices.SortFunc(loc.Path, func(a, b Port) int { return cmp.Compare(b.MACs, a.MACs) })
-	slices.SortFunc(loc.Access, byMACs)
-	slices.SortFunc(behind, byMACs)
+	slices.SortStableFunc(loc.Path, func(a, b Port) int { return cmp.Compare(b.MACs, a.MACs) })
 	switch {
-	case len(loc.Access) == 1:
-		loc.Confidence = Exact
-		if n := loc.Access[0].MACs; n > 1 {
-			loc.Confidence = Shared
-			loc.Notes = append(loc.Notes, fmt.Sprintf("接入口学到 %d 个 MAC，口下可能有非管交换机、AP 或虚拟化主机", n))
-		}
-		loc.Path = append(loc.Path, behind...)
 	case len(loc.Access) > 1:
 		loc.Confidence = Ambiguous
-		loc.Notes = append(loc.Notes, fmt.Sprintf("同一 MAC 出现在 %d 个接入口：MAC 漂移、环路或重复 MAC", len(loc.Access)))
-		loc.Path = append(loc.Path, behind...)
-	case len(behind) > 0:
-		loc.Confidence = Shared
-		loc.Access = behind[:1]
-		loc.Path = append(loc.Path, behind[1:]...)
-		loc.Notes = append(loc.Notes, fmt.Sprintf("终端位于非受管设备 %s 之后", cmp.Or(behind[0].Neighbor, "（未通告邻居）")))
+		loc.Notes = append(loc.Notes, fmt.Sprintf("同一 MAC 出现在 %d 个末端口，可能存在漂移、环路或重复 MAC", len(loc.Access)))
+	case len(loc.Candidates) > 0:
+		if len(loc.Access) == 1 {
+			p := loc.Access[0]
+			p.Reason = "该口有接入证据，仍有其他学习端口待核实"
+			loc.Candidates = append(loc.Candidates, p)
+			loc.Access = nil
+		}
+		loc.Confidence = Candidate
+		loc.Notes = append(loc.Notes, "转发表中有端口缺少邻居或接入证据，无法确认唯一接入位置")
+	case len(loc.Access) == 1:
+		a := loc.Access[0]
+		switch {
+		case a.Role == string(topology.RoleInfra):
+			loc.Confidence = Shared
+			loc.Notes = append(loc.Notes, fmt.Sprintf("终端位于非受管设备 %s 之后", cmp.Or(a.Neighbor, "（未通告名称）")))
+		case a.MACs > 1:
+			loc.Confidence = Shared
+			loc.Notes = append(loc.Notes, fmt.Sprintf("接入口学到 %d 个 MAC，口下可能有非管交换机、AP 或虚拟化主机", a.MACs))
+		default:
+			loc.Confidence = Exact
+		}
 	case len(loc.Gateways) > 0 || len(loc.Seen) > 0 || len(loc.Path) > 0:
 		loc.Confidence = GatewayOnly
 		if len(loc.Path) > 0 {
@@ -311,56 +328,52 @@ func (x *Locator) place(loc *Location) {
 	}
 }
 
-// port describes the port of r and returns the managed device at its far
-// end, if any.
-func (x *Locator) port(r ledger.MACRef) (Port, *swtele.Device) {
+// port describes the forwarding port and its observed peer, if any.
+func (x *Locator) port(r ledger.MACRef) (Port, topology.End, bool) {
 	d := r.Device
 	p := Port{Device: d.Name(), Mgmt: d.Identity.Mgmt.String(), Interface: r.Entry.Port, VLAN: r.Entry.VLAN, MACs: x.l.PortMACs(d, r.Entry.Port)}
 	role := x.g.Role(d, r.Entry.Port)
-	i := d.Interfaces.Get(r.Entry.Port)
-	if i != nil {
+	peer, hasPeer := x.g.Peer(d, r.Entry.Port)
+	if i := d.Interfaces.Get(r.Entry.Port); i != nil {
 		p.Desc, p.Up = i.Desc, i.Up()
 		p.Speed = i.Speed.Or(0)
-		if role == topology.RoleEdge && i.Switching != nil && i.Switching.Mode == swtele.ModeTrunk && p.MACs > x.limit {
+		switch {
+		case i.Oper == swtele.StateDown:
+			role = topology.RoleUnused
+		case !hasPeer && role == topology.RoleEdge && i.Switching != nil && i.Switching.Mode == swtele.ModeTrunk && p.MACs > x.limit:
 			role = topology.RoleInfra
 		}
 	}
-	var far *swtele.Device
-	if e, ok := x.g.Peer(d, r.Entry.Port); ok {
-		p.Neighbor, far = e.Name, e.Device
-		if e.Device != nil {
-			p.Neighbor = e.Device.Name()
-		}
+	p.Role, p.Neighbor = string(role), peer.Name
+	if peer.Device != nil {
+		p.Neighbor = peer.Device.Name()
 	}
-	p.Role = string(role)
-	return p, far
+	return p, peer, hasPeer
 }
 
-// device answers for an address of a network device in the ledger: the
-// device itself, and the port its owning interface connects to.
-func (x *Locator) device(loc *Location) bool {
-	owner := x.l.Owner(loc.MAC)
-	if owner == nil && loc.IP.IsValid() {
-		owner = x.l.Device(loc.IP.String())
-	}
-	if owner == nil {
-		return false
-	}
-	loc.Confidence = Device
-	loc.Device = owner.Name()
+// device answers for an address of a network device in the ledger.
+func (x *Locator) device(loc *Location, owner *swtele.Device) {
+	loc.Confidence, loc.Device = Device, owner.Name()
+	var match *swtele.Interface
 	for _, i := range owner.Interfaces.All() {
-		if i.MAC != loc.MAC && !hasAddr(i, loc.IP) {
-			continue
-		}
-		loc.Interface = i.Name
-		if e, ok := x.g.Peer(owner, i.Name); ok && e.Device != nil {
-			loc.Access = []Port{{Device: e.Device.Name(), Mgmt: e.Device.Identity.Mgmt.String(), Interface: e.Port, Role: string(x.g.Role(e.Device, e.Port)), Neighbor: owner.Name()}}
-		}
-		if i.Kind == swtele.KindPhysical || i.Kind == swtele.KindMgmt {
+		if loc.IP.IsValid() && hasAddr(i, loc.IP) {
+			match = i
 			break
 		}
+		if !loc.MAC.IsZero() && i.MAC == loc.MAC && (match == nil || i.Kind == swtele.KindPhysical || i.Kind == swtele.KindMgmt) {
+			match = i
+		}
 	}
-	return true
+	if match == nil {
+		return
+	}
+	loc.Interface = match.Name
+	if !match.MAC.IsZero() {
+		loc.MAC, loc.OUI = match.MAC, match.MAC.OUI()
+	}
+	if e, ok := x.g.Peer(owner, match.Name); ok && e.Device != nil {
+		loc.Access = []Port{{Device: e.Device.Name(), Mgmt: e.Device.Identity.Mgmt.String(), Interface: e.Port, Role: string(x.g.Role(e.Device, e.Port)), Neighbor: owner.Name()}}
+	}
 }
 
 // addGateway files an ARP holder as candidate gateway when it routes, as

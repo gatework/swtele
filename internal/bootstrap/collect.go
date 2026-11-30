@@ -15,6 +15,7 @@ import (
 	ncvendors "github.com/gatework/net-connector/vendors"
 
 	"github.com/gatework/netops/batch"
+	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/credential"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
@@ -50,7 +51,6 @@ type collector struct {
 	creds      credential.Provider
 	inv        []device.Device
 	raw        *nsnap.Store
-	rawDir     string
 	liveDialer func() (ops.Dialer, error)
 	workers    int
 	timeout    time.Duration
@@ -96,7 +96,7 @@ func newCollector(cfg Config, env map[string]string, devices []device.Device, da
 		}
 		return d.Port(), nil
 	}
-	return &collector{creds: creds, inv: devices, raw: raw, rawDir: rawDir, liveDialer: liveDialer, workers: or(cfg.Workers, 16),
+	return &collector{creds: creds, inv: devices, raw: raw, liveDialer: liveDialer, workers: or(cfg.Workers, 16),
 		timeout: duration(cfg.DeviceTimeout, 15*time.Minute), extra: cfg.ExtraCommands}, nil
 }
 
@@ -124,14 +124,14 @@ func (c *collector) Collect(ctx context.Context, selectors []string) (workflow.C
 	if err != nil {
 		return workflow.CollectResult{}, err
 	}
-	return c.collect(ctx, targets, func(platform string) []string { return vendors.Profile(platform, c.extra) }, nil)
+	return c.collect(ctx, targets, func(platform string) []string { return vendors.Profile(platform, c.extra) })
 }
 
 // Refresh collects, from hosts, the profile commands feeding dims only;
-// ops.Collect merges them into the raw store over the older outputs.
+// each returned capture contains only replies from this invocation.
 // Hosts the inventory does not name cannot be dialed and are reported
 // failed.
-func (c *collector) Refresh(ctx context.Context, hosts []netip.Addr, dims []evidence.Dimension, seed workflow.Source) (workflow.CollectResult, error) {
+func (c *collector) Refresh(ctx context.Context, hosts []netip.Addr, dims []evidence.Dimension) (workflow.CollectResult, error) {
 	want := map[netip.Addr]bool{}
 	for _, h := range hosts {
 		want[h] = true
@@ -151,20 +151,39 @@ func (c *collector) Refresh(ctx context.Context, hosts []netip.Addr, dims []evid
 		return workflow.CollectResult{Devices: len(hosts), Failed: missing},
 			fmt.Errorf("%w: none of the devices is in the inventory with a supported platform", ErrCollect)
 	}
-	res, err := c.collect(ctx, targets, func(platform string) []string { return vendors.CommandsFor(platform, dims, c.extra) }, seed)
+	res, err := c.collect(ctx, targets, func(platform string) []string { return vendors.CommandsFor(platform, dims, c.extra) })
 	res.Devices += len(missing)
 	res.Failed = append(res.Failed, missing...)
 	return res, err
 }
 
-func (c *collector) Source() workflow.Source {
-	d, _ := snapshot.Open(c.rawDir)
-	return d
+func (c *collector) Dimensions(platform string) []evidence.Dimension {
+	return vendors.ProfileDimensions(platform, c.extra)
 }
 
-// collect runs ops.Collect of commands over targets, after seeding the
-// raw store from seed for hosts it does not hold yet.
-func (c *collector) collect(ctx context.Context, targets []device.Device, commands func(string) []string, seed workflow.Source) (workflow.CollectResult, error) {
+func (c *collector) Source() workflow.Source {
+	return snapshot.Cached(c.raw)
+}
+
+// RawSource opens the live capture cache used to replay online batches.
+func RawSource(dir string) (workflow.Source, error) {
+	raw, err := nsnap.Open(dir)
+	if err != nil {
+		return nil, fmt.Errorf("bootstrap: %w", err)
+	}
+	return snapshot.Cached(raw), nil
+}
+
+// roundSnapshots records netops attempt status in the raw store. The ledger
+// publisher writes the accepted capture after verifying its parent batch.
+type roundSnapshots struct{ *nsnap.Store }
+
+func (roundSnapshots) Merge(_ context.Context, fresh capture.Capture) (capture.Capture, error) {
+	return fresh, nil
+}
+
+// collect runs the selected probes and returns only successful sessions.
+func (c *collector) collect(ctx context.Context, targets []device.Device, commands func(string) []string) (workflow.CollectResult, error) {
 	// Refuse before dialing anything when a platform has no credentials:
 	// every device would fail authentication, and be contacted for it.
 	for _, d := range targets {
@@ -176,17 +195,6 @@ func (c *collector) collect(ctx context.Context, targets []device.Device, comman
 	if err != nil {
 		return workflow.CollectResult{}, fmt.Errorf("%w: %w", ErrCollect, err)
 	}
-	if seed != nil {
-		for _, d := range targets {
-			if _, ok, err := c.raw.Load(ctx, d.Mgmt); err == nil && !ok {
-				if old, err := seed.Load(ctx, d.Mgmt); err == nil {
-					if err := c.raw.Save(ctx, old); err != nil {
-						return workflow.CollectResult{}, fmt.Errorf("%w: seed %s: %w", ErrCollect, d.Mgmt, err)
-					}
-				}
-			}
-		}
-	}
 	most := 0
 	for _, d := range targets {
 		most = max(most, len(commands(d.Platform)))
@@ -197,12 +205,13 @@ func (c *collector) collect(ctx context.Context, targets []device.Device, comman
 	}
 	rep, err := ops.Collect(ctx, ops.CollectRequest{
 		Devices: targets, Dimensions: dims, Probes: probes{commands: commands},
-		Dialer: dialer, Snapshots: c.raw, Workers: c.workers, Timeout: c.timeout,
+		Dialer: dialer, Snapshots: roundSnapshots{c.raw}, Workers: c.workers, Timeout: c.timeout,
 	})
 	res := workflow.CollectResult{Devices: len(targets)}
 	for _, r := range rep.Results {
-		if r.State == batch.StateSucceeded {
+		if r.State == batch.StateSucceeded && answered(r.Value, commands(r.Device.Platform)) {
 			res.Collected++
+			res.Captures = append(res.Captures, r.Value)
 		} else {
 			res.Failed = append(res.Failed, r.Device.Mgmt.String())
 		}
@@ -211,6 +220,20 @@ func (c *collector) collect(ctx context.Context, targets []device.Device, comman
 		return res, fmt.Errorf("%w: %w", ErrCollect, err)
 	}
 	return res, nil
+}
+
+// answered requires a result for every attempted command. A session may
+// report explicit command failures alongside usable answers.
+func answered(c capture.Capture, commands []string) bool {
+	usable := false
+	for _, command := range commands {
+		o, ok := c.Output(command)
+		if !ok {
+			return false
+		}
+		usable = usable || o.OK()
+	}
+	return usable
 }
 
 func or[T comparable](v, def T) T {

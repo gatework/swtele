@@ -107,6 +107,13 @@ type MACEntry struct {
 	Remote netip.Addr `json:"remote,omitzero"`
 }
 
+// OnPort reports that the entry associates a unicast MAC with a local
+// forwarding port.
+func (e MACEntry) OnPort() bool {
+	return e.Port != "" && !e.MAC.IsZero() && e.MAC[0]&1 == 0 &&
+		e.Kind != MACRemote && e.Kind != MACSystem && e.Kind != MACBlocked
+}
+
 // STP is the spanning-tree state of a device.
 type STP struct {
 	Enabled        Opt[bool] `json:"enabled,omitzero"`

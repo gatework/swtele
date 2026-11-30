@@ -34,10 +34,16 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep("/info/l3/ip", decodeIP, swtele.DimAddresses),
 	clidoc.NewStep("/stats/mp/cpu", decodeMPCPU, swtele.DimCPU),
 	clidoc.NewPrefixStep("/stats/sp", decodeSP, swtele.DimCPU, swtele.DimMemory),
-	clidoc.NewPrefixStep("/stats/port ", decodePortStats, swtele.DimCounters, swtele.DimRates),
+	{Command: "/stats/port ", Prefix: true, Decode: decodePortStats, AcceptRejected: portStatsAnswer,
+		Dims: []evidence.Dimension{swtele.DimCounters, swtele.DimRates}},
 	clidoc.NewStep("/info/sys/temp", decodeTemp, swtele.DimEnvironment),
 	clidoc.NewStep("/info/sys/fan", decodeFan, swtele.DimEnvironment),
 	clidoc.NewStep("/info/sys/ps", decodePS, swtele.DimEnvironment),
+	// These paths display navigation menus; only their leaf commands feed dimensions.
+	clidoc.NewStep("/info/l2/fdb", decodeMenu("[Forwarding Database Menu]")),
+	clidoc.NewStep("/info/l3/arp", decodeMenu("[Address Resolution Protocol Menu]")),
+	clidoc.NewStep("/info/l3/bgp", decodeMenu("[BGP Menu]")),
+	clidoc.NewStep("/info/l3/ospf", decodeMenu("[OSPF Information Menu]")),
 	clidoc.NewStep("/info/l3/arp/dump", decodeARP, swtele.DimARP),
 	clidoc.NewStep("/info/l2/fdb/dump", decodeFDB, swtele.DimMAC),
 	clidoc.NewStep("/info/l3/ha", decodeHA, swtele.DimStack),
@@ -59,7 +65,8 @@ func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options)
 		loc = time.UTC
 	}
 	dev := swtele.New(id, c.RecordedAt())
-	if err := clidoc.Run(ctx, dev, c, steps, &state{dev: dev, loc: loc}, o.OnOutput); err != nil {
+	newState := func(d *swtele.Device) *state { return &state{dev: d, loc: loc} }
+	if err := clidoc.Run(ctx, dev, c, steps, newState, o.OnOutput); err != nil {
 		return nil, fmt.Errorf("alteon: %w", err)
 	}
 	for _, a := range dev.Aggregates {

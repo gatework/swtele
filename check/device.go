@@ -76,15 +76,19 @@ func loggedFlap(in assess.Input[*Target]) []assess.Finding {
 
 func resetGrowth(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
+	elapsed := t.Elapsed()
+	if elapsed == 0 {
+		return nil
+	}
 	var out []assess.Finding
 	for _, i := range t.Device.Interfaces.All() {
 		p := prevInterface(t, i.Name)
 		if p == nil {
 			continue
 		}
-		if d, ok := delta(i.Counters.Resets, p.Counters.Resets); ok && d > 0 {
+		if d := swtele.CounterDelta(p.Counters.Resets, i.Counters.Resets, elapsed).Delta; d.OK && d.V > 0 {
 			out = append(out, finding(t, portSubject(t.Device, i.Name), "端口复位",
-				fmt.Sprintf("%s 内复位 %d 次", t.Elapsed().Round(time.Minute), d), field("resets", d)))
+				fmt.Sprintf("%s 内复位 %d 次", elapsed.Round(time.Minute), d.V), field("resets", d.V)))
 		}
 	}
 	return out

@@ -26,13 +26,12 @@ type Target struct {
 	Prev   *swtele.Device
 }
 
-// Elapsed returns the time between the previous and current observation,
-// or 0 without a previous one.
+// Elapsed returns the interval between distinct counter observations.
 func (t *Target) Elapsed() time.Duration {
-	if t.Prev == nil {
+	if t.Prev == nil || !t.Prev.Coverage.Status(swtele.DimCounters).Complete() {
 		return 0
 	}
-	return t.Device.Observed.Sub(t.Prev.Observed)
+	return t.Device.SampleInterval(t.Prev, swtele.DimCounters)
 }
 
 // Rule kinds.
