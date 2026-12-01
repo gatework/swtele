@@ -88,7 +88,8 @@ func TestCollect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Inventory: inventoryIndex{sw.Mgmt: sw}, Collector: c}
+	inv, _ := device.New([]device.Device{sw})
+	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Inventory: inv, Collector: c}
 	var selected int
 	var started, finished netip.Addr
 	var ok bool
@@ -187,7 +188,8 @@ func TestRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Inventory: inventoryIndex{sw1.Mgmt: sw1, sw2.Mgmt: sw2},
+	inv, _ := device.New([]device.Device{sw1, sw2})
+	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Inventory: inv,
 		Collector: c, Refresher: c, OpenSource: Source}
 	seed, err := Source(src)
 	if err != nil {

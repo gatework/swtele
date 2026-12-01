@@ -94,7 +94,7 @@ func (f *riskFilters) add(cmd *cobra.Command, fixedRules bool) {
 	if !fixedRules {
 		fl.StringSliceVar(&f.rules, "rule", nil, flagRule)
 	}
-	fl.StringSliceVar(&f.exclude, "exclude", nil, flagExclude)
+	fl.StringSliceVar(&f.exclude, "exclude-rule", nil, flagExclude)
 	fl.BoolVar(&f.detail, "detail", fixedRules, flagRiskDetail)
 	fl.BoolVar(&f.newOnly, "new", false, flagNew)
 	fl.BoolVar(&f.resolved, "resolved", false, flagResolved)

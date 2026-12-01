@@ -96,9 +96,12 @@ func (a *app) endpointsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			hist, err := s.r.App.History.All(cmd.Context())
-			if err != nil {
-				return err
+			var hist []locate.Record
+			if s.r.App.History != nil {
+				hist, err = s.r.App.History.All(cmd.Context())
+				if err != nil {
+					return err
+				}
 			}
 			in := map[string]bool{}
 			for _, d := range s.devs {

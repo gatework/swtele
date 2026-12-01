@@ -34,15 +34,14 @@ type onlineFixture struct {
 // Two selected hosts and one outside the site form the parent fleet.
 func newOnlineFixture(t *testing.T) onlineFixture {
 	t.Helper()
-	inv := inventoryIndex{}
 	var devices []device.Device
 	var hosts []netip.Addr
 	for i, site := range []string{"hq", "hq", "branch"} {
 		h := netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)})
 		d := device.Device{ID: h.String(), Mgmt: h, Site: site, Platform: "h3c"}
 		devices, hosts = append(devices, d), append(hosts, h)
-		inv[h] = d
 	}
+	inv, _ := device.New(devices)
 	dir := t.TempDir()
 	st, err := store.Open(dir)
 	if err != nil {

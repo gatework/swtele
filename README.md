@@ -35,6 +35,7 @@ swtele ledger rebuild                                # 解析器升级后按来�
 swtele ledger diff                                   # 与上一批次比较
 swtele history 192.0.2.10                     # 终端接入轨迹
 swtele collect --select site=hq                        # 在线采集（需 inventory 与凭据）
+swtele inventory --select site=hq --exclude 'hostname=LAB-*' # 筛选配置清单，包含尚未采集的设备
 swtele health --collect --select site=hq --exclude 'hostname=LAB-*' --parallel 8   # 采集该站点设备的健康证据
 swtele health --collect --max-age 10m                  # 复用十分钟内完整的所需维度
 swtele collection status --select site=hq              # 查看各设备最近采集和观测时间
@@ -70,6 +71,10 @@ events_file: ~/.local/share/gatework/swtele/events.jsonl
 
 `swtele settings import FILE --dry-run` 预览默认位置；去掉 `--dry-run` 后，命令在 `~/.gatework/swtele.yml` 建立指向源文件的符号链接。源文件须保留在原处，重复导入同一文件可直接成功，替换已有配置需要 `--replace`。
 
+
+`swtele inventory` 从设置中的 `inventory` 读取设备清单。用 `--file PATH` 直接选择文件，路径相对当前目录。表格及 `--json` 支持相同的 `--select` 和 `--exclude`，JSON 的 `.result` 是设备数组。此命令无需凭据或台账。
+
+`health`、`risk`、`flap` 使用 `--exclude-rule` 排除规则 ID 前缀，`--exclude` 排除设备。
 
 查询默认读取已保存的台账。使用 `--collect` 时，采集范围来自配置的设备清单。同一表达式中不同字段取交集，同字段的多个值取并集。重复的 `--select` 取并集，随后减去各 `--exclude` 命中的设备。仅指定 `--exclude` 会从工具清单或正在查询的批次中排除设备，空范围的采集连接数为零。`--snapshot DIR` 直接读取快照，在内存中分析。需要建立可重放的台账批次时执行 `swtele ledger import DIR`。
 

@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/netip"
 	"path/filepath"
 	"time"
 
@@ -129,17 +128,56 @@ func Load(ctx context.Context, env nboot.Env, explicit string) (*Resources, erro
 // LoadSettings wires resources with optional settings discovery. A positive
 // workers value overrides the settings for every online collection this run.
 func LoadSettings(ctx context.Context, env nboot.Env, explicit string, disabled bool, workers int) (*Resources, error) {
-	env.App = App
-	document, err := env.ReadSettings(ctx, explicit, disabled)
+	r, err := LoadAnalysis(ctx, env, explicit, disabled, workers)
 	if err != nil {
 		return nil, err
 	}
-	path := document.Path
+	if r.Data == "" {
+		return nil, ErrNoDataDir
+	}
+	st, err := store.OpenContext(ctx, r.Data)
+	if err != nil {
+		return nil, fmt.Errorf("bootstrap: %w", err)
+	}
+	hist, err := sightings.Open(r.Data)
+	if err != nil {
+		return nil, fmt.Errorf("bootstrap: %w", err)
+	}
+	r.App.Ledgers, r.App.History = st, hist
+	return r, nil
+}
+
+func readConfig(ctx context.Context, env nboot.Env, explicit string, disabled bool) (Config, string, error) {
+	env.App = App
+	document, err := env.ReadSettings(ctx, explicit, disabled)
 	var cfg Config
-	if path != "" {
-		if err := nboot.DecodeYAML(document.Body, &cfg); err != nil {
-			return nil, fmt.Errorf("bootstrap: %s: %w", path, err)
+	if err == nil && document.Path != "" {
+		err = nboot.DecodeYAML(document.Body, &cfg)
+	}
+	return cfg, document.Path, err
+}
+
+// ReadInventory opens only the selected inventory file. An explicit filename is relative to the caller.
+func ReadInventory(ctx context.Context, env nboot.Env, settings string, disabled bool, file string) (*device.Inventory, error) {
+	if file == "" {
+		cfg, path, err := readConfig(ctx, env, settings, disabled)
+		if err != nil {
+			return nil, err
 		}
+		if cfg.Inventory == "" {
+			return nil, fmt.Errorf("%w: 用 --file 指定清单或在设置中配置 inventory", nboot.ErrConfig)
+		}
+		file = nboot.ResolvePath(cfg.Inventory, filepath.Dir(path), env.Home)
+	}
+	return inventory.ReadFile(ctx, file)
+}
+
+// LoadAnalysis wires the decoder and analysis policies without touching the working ledger.
+func LoadAnalysis(ctx context.Context, env nboot.Env, explicit string, disabled bool, workers int) (*Resources, error) {
+	env.App = App
+	cfg, path, err := readConfig(ctx, env, explicit, disabled)
+	if err != nil {
+		return nil, err
 	}
 	cfg.Parallel = cmp.Or(workers, cfg.Parallel, cfg.Workers)
 	if cfg.Parallel < 0 {
@@ -157,22 +195,13 @@ func LoadSettings(ctx context.Context, env nboot.Env, explicit string, disabled 
 	if cfg.DataDir != "" {
 		data = resolve(cfg.DataDir)
 	}
-	if data == "" {
-		// Without a home directory the data area would be the working
-		// directory; refuse rather than scatter batches there.
-		return nil, ErrNoDataDir
-	}
 	hours := 8
 	if cfg.Timezone != nil {
 		hours = *cfg.Timezone
 	}
 	r := &Resources{Config: cfg, Path: path, Data: data, inventoryPath: resolve(cfg.Inventory), ConfigsDir: resolve(cfg.Configs), EventsFile: resolve(cfg.EventsFile),
 		Location: time.FixedZone(fmt.Sprintf("UTC%+d", hours), hours*3600)}
-	app, err := newApp(ctx, cfg, data)
-	if err != nil {
-		return nil, err
-	}
-	r.App = app
+	r.App = analysisApp(cfg, r.Location)
 	if cfg.Policy != "" {
 		if r.Policy, err = loadPolicy(ctx, resolve(cfg.Policy)); err != nil {
 			return nil, err
@@ -191,36 +220,24 @@ func LoadSettings(ctx context.Context, env nboot.Env, explicit string, disabled 
 	return r, nil
 }
 
-// newApp wires the stores and the decoder.
-func newApp(ctx context.Context, cfg Config, data string) (*workflow.App, error) {
-	st, err := store.OpenContext(ctx, data)
-	if err != nil {
-		return nil, fmt.Errorf("bootstrap: %w", err)
-	}
-	hist, err := sightings.Open(data)
-	if err != nil {
-		return nil, fmt.Errorf("bootstrap: %w", err)
-	}
-	hours := 8
-	if cfg.Timezone != nil {
-		hours = *cfg.Timezone
-	}
+// analysisApp constructs the workflow for snapshot or ledger analysis.
+func analysisApp(cfg Config, location *time.Location) *workflow.App {
 	keep := 90
 	if cfg.HistoryDays > 0 {
 		keep = cfg.HistoryDays
 	}
 	app := &workflow.App{
-		Ledgers: st, History: hist, Keep: time.Duration(keep) * 24 * time.Hour, Retain: 30,
+		Keep: time.Duration(keep) * 24 * time.Hour, Retain: 30,
 		Dimensions: func(platform string) []evidence.Dimension {
 			return vendors.ProfileDimensions(platform, cfg.ExtraCommands)
 		},
-		Decoder:    decoder{loc: time.FixedZone(fmt.Sprintf("UTC%+d", hours), hours*3600)},
+		Decoder:    decoder{loc: location},
 		OpenSource: Source,
 	}
 	if cfg.RetentionBatches != nil {
 		app.Retain = *cfg.RetentionBatches
 	}
-	return app, nil
+	return app
 }
 
 // UseInventory resolves device metadata for an import or a collection.
@@ -228,16 +245,12 @@ func (r *Resources) UseInventory(ctx context.Context) ([]device.Device, error) {
 	if r.inventoryPath == "" {
 		return nil, nil
 	}
-	devs, err := loadInventory(ctx, r.inventoryPath)
+	inv, err := inventory.ReadFile(ctx, r.inventoryPath)
 	if err != nil {
 		return nil, err
 	}
-	idx := inventoryIndex{}
-	for _, d := range devs {
-		idx[d.Mgmt] = d
-	}
-	r.App.Inventory = idx
-	return devs, nil
+	r.App.Inventory = inv
+	return inv.All(), nil
 }
 
 // EnableCollection loads connection credentials and event routes for a live operation.
@@ -367,23 +380,4 @@ func Configs(ctx context.Context, dir string) (workflow.Configs, error) {
 		return nil, fmt.Errorf("bootstrap: %w", err)
 	}
 	return b, nil
-}
-
-type inventoryIndex map[netip.Addr]device.Device
-
-func (i inventoryIndex) Lookup(host netip.Addr) (device.Device, bool) {
-	d, ok := i[host]
-	return d, ok
-}
-
-func loadInventory(ctx context.Context, path string) ([]device.Device, error) {
-	body, _, err := nboot.ReadFile(ctx, path, false)
-	if err != nil {
-		return nil, fmt.Errorf("bootstrap: inventory: %w", err)
-	}
-	devs, err := inventory.DecodeFile(body)
-	if err != nil {
-		return nil, fmt.Errorf("bootstrap: inventory: %w", err)
-	}
-	return devs, nil
 }

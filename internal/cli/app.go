@@ -63,6 +63,8 @@ func Run(ctx context.Context, args []string, env Env) int {
 	if env.Now == nil {
 		env.Now = time.Now
 	}
+	stdout := ncli.CheckedWriter(env.Stdout)
+	env.Stdout = stdout
 	a := &app{env: env}
 	root := a.root() //nolint:contextcheck // cobra hands ctx to every command through cmd.Context()
 	a.invocation = ncli.Configure(root)
@@ -71,10 +73,13 @@ func Run(ctx context.Context, args []string, env Env) int {
 	root.SetErr(env.Stderr)
 	err := root.ExecuteContext(ctx)
 	switch {
+	case errors.Is(ctx.Err(), context.Canceled), errors.Is(err, context.Canceled):
+		return 130
+	case stdout.Err() != nil:
+		fmt.Fprintln(env.Stderr, "写入标准输出失败：", stdout.Err())
+		return ExitError
 	case err == nil:
 		return ncli.Outcome(a.incomplete, a.thresholdHit)
-	case errors.Is(err, context.Canceled):
-		return 130
 	case errors.Is(err, ncli.ErrUsage), errors.Is(err, nboot.ErrConfig), errors.Is(err, errFormat):
 		fmt.Fprintln(env.Stderr, errText(err))
 		return ExitUsage
@@ -136,7 +141,7 @@ func (a *app) root() *cobra.Command {
 			root.AddCommand(cmd)
 		}
 	}
-	addGroup("data", "采集与数据", a.collectCmd(), a.watchCmd(), ledger, a.collectionCmd())
+	addGroup("data", "采集与数据", a.inventoryCmd(), a.collectCmd(), a.watchCmd(), ledger, a.collectionCmd())
 	addGroup("queries", "设备与定位", rf(a.devicesCmd(), dimsAll), rf(a.deviceCmd(), dimsAll), a.assetsCmd(),
 		rf(a.locateCmd(), dimsLocate), rf(a.endpointsCmd(), dimsLocate), rf(a.pathCmd(), dimsLocate),
 		rf(a.topologyCmd(), dimsTopology), rf(a.discoverCmd(), dimsTopology), a.historyCmd())
@@ -157,7 +162,11 @@ func (a *app) load(ctx context.Context) (*bootstrap.Resources, error) {
 	if a.res != nil {
 		return a.res, nil
 	}
-	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, a.config, a.noSettings, a.parallel)
+	load := bootstrap.LoadSettings
+	if a.snapshot != "" {
+		load = bootstrap.LoadAnalysis
+	}
+	r, err := load(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, a.config, a.noSettings, a.parallel)
 	if errors.Is(err, bootstrap.ErrNoDataDir) {
 		return nil, invalid("无法确定数据目录，请设置 HOME 或 data_dir")
 	}

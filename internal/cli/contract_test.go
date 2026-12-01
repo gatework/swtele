@@ -171,6 +171,9 @@ func TestReadOnlySnapshotAndReportExport(t *testing.T) {
 	if code = Run(t.Context(), []string{"--config", settings, "report", "--snapshot", source, "--format", "json"}, env); code != ExitError || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), "swtele.report.v1") {
 		t.Fatalf("snapshot JSON report: %d %s %s", code, &out, &diag)
 	}
+	if _, err := os.Stat(filepath.Join(home, ".local")); !os.IsNotExist(err) {
+		t.Fatalf("snapshot opened the working ledger: %v", err)
+	}
 	out.Reset()
 	diag.Reset()
 	if code = Run(t.Context(), []string{"--config", settings, "collect"}, env); code != ExitUsage || !strings.Contains(diag.String(), ".env") {
@@ -190,7 +193,7 @@ func TestFindingsExitThresholdAndEvidencePrecedence(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Now().UTC()
-	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1"), Site: "hq", Role: "core"}, at)
 	d.Observe(swtele.DimCPU, evidence.StatusComplete)
 	d.Collect(swtele.DimCPU, at)
 	d.System.CPU = []swtele.CPULoad{{Min5: swtele.Some(95.)}}
@@ -212,6 +215,12 @@ func TestFindingsExitThresholdAndEvidencePrecedence(t *testing.T) {
 	check(0)
 	check(3, "--fail-on", "high")
 	check(0, "--fail-on", "critical")
+	check(0, "--exclude", "site=hq,role=lab")
+	var out, diag bytes.Buffer
+	code := Run(t.Context(), []string{"--no-settings", "health", "--exclude-rule", "health.cpu", "--fail-on", "high", "--json"}, Env{Home: home, Stdout: &out, Stderr: &diag})
+	if code != 0 || strings.Contains(out.String(), "health.cpu") {
+		t.Fatalf("rule exclusion: %d %s %s", code, &out, &diag)
+	}
 	save([]string{"192.0.2.2"})
 	check(1, "--fail-on", "high")
 }
@@ -266,5 +275,43 @@ func TestExclusionOfAnyObservedHostnameWins(t *testing.T) {
 		if err != nil || len(l.Select(sel)) != 0 {
 			t.Fatalf("exclusion %s failed, err=%v", exclude, err)
 		}
+	}
+}
+
+func TestPrintInventoryWithoutLedger(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "devices.yml")
+	cfg := filepath.Join(root, "swtele.yml")
+	for name, body := range map[string]string{
+		file:                        "defaults: {site: hq}\ndevices:\n- {name: future, mgmt: 192.0.2.11, platform: unknown, vendor: H3C, model: S51, labels: {env: prod}}\n- {name: lab, mgmt: 192.0.2.12, vendor: H3C, model: S51}\n- {name: other, mgmt: 192.0.2.13, vendor: Cisco}\n",
+		cfg:                         "inventory: devices.yml\ndata_dir: devices.yml/invalid\npolicy: absent.yml\n",
+		filepath.Join(root, ".env"): "bad \x00",
+	} {
+		if err := os.WriteFile(name, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, diag bytes.Buffer
+	env := Env{Home: root, Stdout: &out, Stderr: &diag}
+	for _, args := range [][]string{
+		{"inventory", "--settings", cfg, "--select", "vendor=h3c,model=S51", "--exclude", "hostname=lab", "--json"},
+		{"inventory", "--settings", filepath.Join(root, "missing.yml"), "--file", file, "--select", "label:env=prod", "--format", "json"},
+	} {
+		out.Reset()
+		var doc struct {
+			Schema string
+			Result []device.Device
+		}
+		if code := Run(t.Context(), args, env); code != 0 || json.Unmarshal(out.Bytes(), &doc) != nil || doc.Schema != "swtele.inventory.v1" || len(doc.Result) != 1 || doc.Result[0].Name != "future" || doc.Result[0].Site != "hq" {
+			t.Fatalf("inventory %v: code %d, doc %s, diag %s", args, code, &out, &diag)
+		}
+	}
+	out.Reset()
+	if code := Run(t.Context(), []string{"inventory", "--file", file, "--select", "vendor=absent", "--json"}, env); code != 0 || !strings.Contains(out.String(), `"result": []`) {
+		t.Fatalf("empty: %d %s", code, &out)
+	}
+	out.Reset()
+	if code := Run(t.Context(), []string{"inventory", "--file", file, "--select", "192.0.2.11"}, env); code != 0 || !strings.Contains(out.String(), "future") || strings.Contains(out.String(), "192.0.2.12") {
+		t.Fatalf("text: %d %s", code, &out)
 	}
 }

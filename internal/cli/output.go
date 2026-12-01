@@ -229,7 +229,7 @@ func (s *session) unavailable(sel device.Selector) []string {
 		}
 		id := device.Device{Mgmt: h}
 		if s.r.App.Inventory != nil {
-			if named, ok := s.r.App.Inventory.Lookup(h); ok {
+			if named, ok := s.r.App.Inventory.ByAddr(h); ok {
 				id = named
 			}
 		}
