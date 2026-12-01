@@ -10,7 +10,9 @@ import (
 	"time"
 
 	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/cli/settings"
+	"github.com/gatework/netops/device"
 
 	"github.com/spf13/cobra"
 
@@ -115,7 +117,7 @@ func (a *app) root() *cobra.Command {
 	list.Use = "list"
 	ledger.AddCommand(a.importCmd(), list, a.rebuildCmd(), a.diffCmd())
 	root.AddCommand(settings.Command(nboot.Env{App: "swtele", Environ: a.env.Environ, Home: a.env.Home}, settings.Schema[bootstrap.Config]))
-	root.AddCommand(ledger, a.importCmd(), a.batchesCmd(),
+	root.AddCommand(a.cacheCommand(), ledger, a.importCmd(), a.batchesCmd(),
 		rf(a.devicesCmd(), dimsAll, nil), rf(a.deviceCmd(), dimsAll, nil),
 		rf(a.portCmd(), dimsPorts, nil), rf(a.errorsCmd(), dimsErrors, nil), rf(a.opticsCmd(), dimsOptics, nil),
 		rf(a.locateCmd(), dimsLocate, endpointDevices), rf(a.endpointsCmd(), dimsLocate, nil), rf(a.pathCmd(), dimsLocate, endpointDevices),
@@ -125,6 +127,29 @@ func (a *app) root() *cobra.Command {
 		rf(a.findingsCmd("flap [选择器...]", "抖动", shortFlap, []string{"flap."}, "  swtele flap role=core"), dimsFlap, nil),
 		rf(a.findingsCmd("health [选择器...]", "运行", shortHealth, []string{"health.", "stack.", "lag.", "routing.", "stp."}, "  swtele health --severity high"), dimsHealth, nil))
 	return root
+}
+
+func (a *app) cacheCommand() *cobra.Command {
+	var expressions []string
+	parent := cachecmd.Command(func(cmd *cobra.Command) (cachecmd.Scope, error) {
+		if a.batch != "" {
+			return cachecmd.Scope{}, invalid("--batch 指定历史台账，环境缓存操作不能与其同时使用")
+		}
+		profile, err := bootstrap.CacheEnvironment(cmd.Context(), nboot.Env{Home: a.env.Home, Environ: a.env.Environ}, bootstrap.Settings{Path: a.config, Environment: a.environment, Disabled: a.noSettings})
+		if err != nil {
+			return cachecmd.Scope{}, err
+		}
+		if profile == nil {
+			return cachecmd.Scope{}, invalid("请使用 --environment 指定设备环境")
+		}
+		sel, err := device.ParseSelector(expressions...)
+		if err != nil {
+			return cachecmd.Scope{}, invalid("无效的设备选择器：%w", err)
+		}
+		return cachecmd.Open(cmd.Context(), *profile, sel, bootstrap.SupportsTelemetry)
+	})
+	parent.PersistentFlags().StringArrayVar(&expressions, "select", nil, "设备选择器，可重复")
+	return parent
 }
 
 // load wires the resources once per run.

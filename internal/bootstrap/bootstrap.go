@@ -194,7 +194,24 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 	return r, nil
 }
 
-// newApp wires the stores and the decoder.
+// SupportsTelemetry reports whether a configured device has a telemetry decoder.
+func SupportsTelemetry(d device.Device) bool {
+	_, ok := vendors.Resolve(d.Platform, capture.Capture{})
+	return ok
+}
+
+// CacheEnvironment reads the selected environment without initializing ledgers, routes or credentials.
+func CacheEnvironment(ctx context.Context, env nboot.Env, opts Settings) (*nboot.Environment, error) {
+	env.App = App
+	doc, err := env.ReadSettings(ctx, opts.Path, opts.Disabled)
+	if err != nil {
+		return nil, err
+	}
+	opts.Offline = true
+	_, profile, _, err := resolveSettings(ctx, env, opts, doc)
+	return profile, err
+}
+
 func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document nboot.SettingsFile) (Config, *nboot.Environment, map[string]string, error) {
 	path := document.Path
 	var err error
