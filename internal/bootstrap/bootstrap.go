@@ -123,7 +123,7 @@ func Load(ctx context.Context, env nboot.Env, explicit string) (*Resources, erro
 // Settings selects the configuration, network and optional historical input.
 type Settings struct {
 	Path, EnvFile, Environment string
-	Disabled, Pinned           bool
+	Disabled, Pinned, Offline  bool
 }
 
 // LoadSettings wires resources with optional settings discovery.
@@ -166,7 +166,7 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 	}
 	r.App = app
 	if cfg.Inventory != "" && !opts.Pinned {
-		if err := wireInventory(ctx, r, resolve(cfg.Inventory), effective); err != nil {
+		if err := wireInventory(ctx, r, resolve(cfg.Inventory), effective, opts.Offline); err != nil {
 			return nil, err
 		}
 	}
@@ -180,7 +180,7 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 			return nil, err
 		}
 	}
-	if !opts.Pinned {
+	if !opts.Pinned && !opts.Offline {
 		r.Routes, err = routes(cfg, r.EventsFile, effective)
 	}
 	if err != nil {
@@ -215,7 +215,7 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 		cfg.SSH = SSH{Port: ssh.Port, KnownHosts: ssh.KnownHosts, HostKeyPolicy: ssh.HostKeyPolicy, Jump: ssh.Jump, Legacy: ssh.Legacy, ConnectRetries: ssh.ConnectRetries, LoginTimeout: ssh.LoginTimeout.String(), CommandTimeout: ssh.CommandTimeout.String()}
 	}
 	effective := env.Environ
-	if !opts.Pinned {
+	if !opts.Pinned && !opts.Offline {
 		effective, err = env.LoadCredentials(ctx, path, opts.EnvFile, opts.Disabled)
 		if err != nil {
 			return Config{}, nil, nil, err
@@ -253,14 +253,14 @@ func newApp(ctx context.Context, cfg Config, data string) (*workflow.App, error)
 }
 
 // wireInventory names imported devices and enables online collection.
-func wireInventory(ctx context.Context, r *Resources, inventoryPath string, env map[string]string) error {
+func wireInventory(ctx context.Context, r *Resources, inventoryPath string, env map[string]string, offline bool) error {
 	inv, err := inventory.ReadFile(ctx, inventoryPath)
 	if err != nil {
 		return err
 	}
 	r.App.Inventory = inv
 	devs := inv.All()
-	if len(devs) == 0 {
+	if offline || len(devs) == 0 {
 		return nil
 	}
 	c, err := newCollector(r.Config, env, devs, r.Data)

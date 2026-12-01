@@ -43,6 +43,7 @@ type Env struct {
 type app struct {
 	invocation  *ncli.Invocation
 	noSettings  bool
+	offline     bool
 	envFile     string
 	env         Env
 	config      string
@@ -88,6 +89,17 @@ func (a *app) root() *cobra.Command {
 		Use: "swtele", Short: shortRoot, Long: longRoot, Version: ncli.Version(),
 		SilenceErrors: true, SilenceUsage: true,
 	}
+	root.PersistentFlags().BoolVar(&a.offline, "offline", false, "只读取本地证据")
+	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		if !a.offline && a.batch == "" {
+			return nil
+		}
+		sp := a.refresh[cmd]
+		if cmd.Name() == "collect" || cmd.Name() == "watch" || sp != nil && (sp.on || sp.maxAge != "") {
+			return invalid("在线采集与 --offline 或 --batch 冲突")
+		}
+		return nil
+	}
 	root.PersistentFlags().StringVar(&a.environment, "environment", "", "设备清单与缓存所属环境")
 	root.PersistentFlags().StringVar(&a.envFile, "env-file", "", "凭据文件")
 	root.PersistentFlags().StringVar(&a.config, "settings", "", "工具运行设置 YAML 文件")
@@ -120,7 +132,7 @@ func (a *app) load(ctx context.Context) (*bootstrap.Resources, error) {
 	if a.res != nil {
 		return a.res, nil
 	}
-	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, bootstrap.Settings{Path: a.config, EnvFile: a.envFile, Environment: a.environment, Disabled: a.noSettings, Pinned: a.batch != ""})
+	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, bootstrap.Settings{Path: a.config, EnvFile: a.envFile, Environment: a.environment, Disabled: a.noSettings, Offline: a.offline, Pinned: a.batch != ""})
 	if errors.Is(err, bootstrap.ErrNoDataDir) {
 		return nil, invalid("无法确定数据目录，请设置 HOME 或 data_dir")
 	}

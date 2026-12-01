@@ -264,3 +264,24 @@ func TestSharedRuntimeKeepsRoundEvidenceSeparate(t *testing.T) {
 		t.Fatalf("shared cache: %+v %v", merged, err)
 	}
 }
+
+func TestOfflineLoadsInventoryWithoutCredentials(t *testing.T) {
+	home := t.TempDir()
+	files := map[string]string{"settings.yml": "inventory: devices.yml\n", "devices.yml": "devices:\n  - {id: leaf-one, mgmt: 192.0.2.1, platform: cisco_nxos, site: campus}\n"}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(home, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := LoadSettings(t.Context(), nboot.Env{Home: home}, Settings{Offline: true, Path: filepath.Join(home, "settings.yml"), EnvFile: filepath.Join(home, "missing.env")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, ok := r.App.Inventory.ByAddr(netip.MustParseAddr("192.0.2.1"))
+	if !ok || d.ID != "leaf-one" || d.Site != "campus" {
+		t.Fatalf("lost identity: %+v", d)
+	}
+	if r.App.Collector != nil || r.App.Refresher != nil {
+		t.Fatal("offline mode installed network collector")
+	}
+}

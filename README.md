@@ -62,3 +62,7 @@ events_file: ~/.local/share/gatework/swtele/events.jsonl
 `swtele settings show --json` 显示配置来源和路径。用 `swtele settings validate FILE` 检查 YAML 字段及类型。
 
 `swtele settings import FILE --dry-run` 预览默认位置；去掉 `--dry-run` 后，命令在 `~/.gatework/swtele.yml` 建立指向源文件的符号链接。源文件须保留在原处，重复导入同一文件可直接成功，替换已有配置需要 `--replace`。
+
+### 离线导入与查询
+
+`swtele ledger import DIR --environment lab --offline` 从快照目录创建环境内的台账批次。导入按管理地址关联本地清单，因此可用 `swtele devices site=campus --environment lab --offline` 按站点查询。离线模式跳过凭据文件和 SSH 初始化；`--batch ID` 固定查询已有批次。显式指定离线或历史批次后请求实时刷新会返回用法错误（退出码 2）。
