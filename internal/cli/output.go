@@ -169,11 +169,15 @@ func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*sessio
 	if err != nil {
 		return nil, err
 	}
-	r, err := a.load(cmd.Context())
+	sp := a.refresh[cmd]
+	load := a.load
+	if sp != nil && sp.on {
+		load = a.online
+	}
+	r, err := load(cmd.Context())
 	if err != nil {
 		return nil, err
 	}
-	sp := a.refresh[cmd]
 	var v *workflow.View
 	origin := "已保存台账"
 	switch {

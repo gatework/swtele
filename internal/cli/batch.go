@@ -36,6 +36,9 @@ func (a *app) importCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if _, err := r.UseInventory(cmd.Context()); err != nil {
+				return err
+			}
 			src, err := bootstrap.Source(args[0])
 			if err != nil {
 				return err
@@ -88,6 +91,9 @@ func (a *app) rebuildCmd() *cobra.Command {
 			}
 			if v.Manifest.Source == "" {
 				return fmt.Errorf("批次 %s 没有记录来源目录，无法重建", v.Manifest.Batch)
+			}
+			if _, err := r.UseInventory(cmd.Context()); err != nil {
+				return err
 			}
 			cache, err := bootstrap.RawSource(filepath.Join(r.Data, "raw"))
 			if err != nil {

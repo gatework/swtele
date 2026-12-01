@@ -157,7 +157,7 @@ func (a *app) load(ctx context.Context) (*bootstrap.Resources, error) {
 	if a.res != nil {
 		return a.res, nil
 	}
-	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, a.config, a.envFile, a.noSettings, a.parallel)
+	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, a.config, a.noSettings, a.parallel)
 	if errors.Is(err, bootstrap.ErrNoDataDir) {
 		return nil, invalid("无法确定数据目录，请设置 HOME 或 data_dir")
 	}
@@ -166,6 +166,18 @@ func (a *app) load(ctx context.Context) (*bootstrap.Resources, error) {
 	}
 	r.App.Now = a.env.Now
 	a.res = r
+	return r, nil
+}
+
+func (a *app) online(ctx context.Context) (*bootstrap.Resources, error) {
+	r, err := a.load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	env := nboot.Env{Environ: a.env.Environ, Home: a.env.Home}
+	if err := r.EnableCollection(ctx, env, a.envFile, a.noSettings); err != nil {
+		return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
+	}
 	return r, nil
 }
 

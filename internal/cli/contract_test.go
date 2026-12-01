@@ -141,7 +141,14 @@ func TestReadOnlySnapshotAndReportExport(t *testing.T) {
 	filename := filepath.Join(t.TempDir(), "report.json")
 	var out, diag bytes.Buffer
 	env := Env{Home: home, Stdout: &out, Stderr: &diag}
-	code := Run(t.Context(), []string{"--no-settings", "report", "--snapshot", source, "--export", filename}, env)
+	settings := filepath.Join(home, "swtele.yml")
+	if err := os.WriteFile(settings, []byte("inventory: missing-inventory.yml\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".env"), []byte("bad \x00credentials"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code := Run(t.Context(), []string{"--config", settings, "report", "--snapshot", source, "--export", filename}, env)
 	if code != ExitError || !strings.Contains(out.String(), "网络运行态台账报告") {
 		t.Fatalf("snapshot report: %d %s %s", code, &out, &diag)
 	}
@@ -158,6 +165,16 @@ func TestReadOnlySnapshotAndReportExport(t *testing.T) {
 	}
 	if err = json.Unmarshal(body, &doc); err != nil || doc.Schema != "swtele.report.v1" || doc.Freshness.Source != source || len(doc.Freshness.Receipts) != 2 {
 		t.Fatalf("export: %v %+v", err, doc)
+	}
+	out.Reset()
+	diag.Reset()
+	if code = Run(t.Context(), []string{"--config", settings, "report", "--snapshot", source, "--format", "json"}, env); code != ExitError || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), "swtele.report.v1") {
+		t.Fatalf("snapshot JSON report: %d %s %s", code, &out, &diag)
+	}
+	out.Reset()
+	diag.Reset()
+	if code = Run(t.Context(), []string{"--config", settings, "collect"}, env); code != ExitUsage || !strings.Contains(diag.String(), ".env") {
+		t.Fatalf("collect must diagnose the configured credentials: %d %s", code, &diag)
 	}
 	out.Reset()
 	diag.Reset()

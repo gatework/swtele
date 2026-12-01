@@ -97,11 +97,12 @@ type Webhook struct {
 
 // Resources are the wired dependencies of one run.
 type Resources struct {
-	Config Config
-	Path   string // the configuration file, "" when none
-	App    *workflow.App
-	Policy assess.Policy
-	Data   string
+	Config        Config
+	Path          string // the configuration file, "" when none
+	App           *workflow.App
+	Policy        assess.Policy
+	Data          string
+	inventoryPath string
 	// ConfigsDir is the configured backup directory, "" when none.
 	ConfigsDir string
 	// EventsFile receives watch events, "" when none.
@@ -118,18 +119,18 @@ type Resources struct {
 
 // Load reads the configuration and wires the workflow.
 func Load(ctx context.Context, env nboot.Env, explicit string) (*Resources, error) {
-	return LoadSettings(ctx, env, explicit, "", false, 0)
+	r, err := LoadSettings(ctx, env, explicit, false, 0)
+	if err == nil {
+		err = r.EnableCollection(ctx, env, "", false)
+	}
+	return r, err
 }
 
 // LoadSettings wires resources with optional settings discovery. A positive
 // workers value overrides the settings for every online collection this run.
-func LoadSettings(ctx context.Context, env nboot.Env, explicit, envFile string, disabled bool, workers int) (*Resources, error) {
+func LoadSettings(ctx context.Context, env nboot.Env, explicit string, disabled bool, workers int) (*Resources, error) {
 	env.App = App
 	document, err := env.ReadSettings(ctx, explicit, disabled)
-	if err != nil {
-		return nil, err
-	}
-	effective, err := env.LoadCredentials(ctx, document.Path, envFile, disabled)
 	if err != nil {
 		return nil, err
 	}
@@ -165,18 +166,13 @@ func LoadSettings(ctx context.Context, env nboot.Env, explicit, envFile string, 
 	if cfg.Timezone != nil {
 		hours = *cfg.Timezone
 	}
-	r := &Resources{Config: cfg, Path: path, Data: data, ConfigsDir: resolve(cfg.Configs), EventsFile: resolve(cfg.EventsFile),
+	r := &Resources{Config: cfg, Path: path, Data: data, inventoryPath: resolve(cfg.Inventory), ConfigsDir: resolve(cfg.Configs), EventsFile: resolve(cfg.EventsFile),
 		Location: time.FixedZone(fmt.Sprintf("UTC%+d", hours), hours*3600)}
 	app, err := newApp(ctx, cfg, data)
 	if err != nil {
 		return nil, err
 	}
 	r.App = app
-	if cfg.Inventory != "" {
-		if err := wireInventory(ctx, r, resolve(cfg.Inventory), effective); err != nil {
-			return nil, err
-		}
-	}
 	if cfg.Policy != "" {
 		if r.Policy, err = loadPolicy(ctx, resolve(cfg.Policy)); err != nil {
 			return nil, err
@@ -186,9 +182,6 @@ func LoadSettings(ctx context.Context, env nboot.Env, explicit, envFile string, 
 		if r.Lifecycle, err = loadLifecycle(ctx, resolve(cfg.Lifecycle)); err != nil {
 			return nil, err
 		}
-	}
-	if r.Routes, err = routes(cfg, r.EventsFile, effective); err != nil {
-		return nil, err
 	}
 	if cfg.OUIFile != "" {
 		if r.OUI, err = oui.ReadFile(resolve(cfg.OUIFile)); err != nil {
@@ -230,25 +223,46 @@ func newApp(ctx context.Context, cfg Config, data string) (*workflow.App, error)
 	return app, nil
 }
 
-// wireInventory names imported devices and enables online collection.
-func wireInventory(ctx context.Context, r *Resources, inventoryPath string, env map[string]string) error {
-	devs, err := loadInventory(ctx, inventoryPath)
+// UseInventory resolves device metadata for an import or a collection.
+func (r *Resources) UseInventory(ctx context.Context) ([]device.Device, error) {
+	if r.inventoryPath == "" {
+		return nil, nil
+	}
+	devs, err := loadInventory(ctx, r.inventoryPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	idx := inventoryIndex{}
 	for _, d := range devs {
 		idx[d.Mgmt] = d
 	}
 	r.App.Inventory = idx
-	if len(devs) == 0 {
-		return nil
-	}
-	c, err := newCollector(r.Config, env, devs, r.Data)
+	return devs, nil
+}
+
+// EnableCollection loads connection credentials and event routes for a live operation.
+func (r *Resources) EnableCollection(ctx context.Context, env nboot.Env, envFile string, disabled bool) error {
+	env.App = App
+	effective, err := env.LoadCredentials(ctx, r.Path, envFile, disabled)
 	if err != nil {
 		return err
 	}
-	r.App.Collector, r.App.Refresher = c, c
+	routes, err := routes(r.Config, r.EventsFile, effective)
+	if err != nil {
+		return err
+	}
+	devs, err := r.UseInventory(ctx)
+	if err != nil {
+		return err
+	}
+	if len(devs) > 0 {
+		c, err := newCollector(r.Config, effective, devs, r.Data)
+		if err != nil {
+			return err
+		}
+		r.App.Collector, r.App.Refresher = c, c
+	}
+	r.Routes = routes
 	return nil
 }
 

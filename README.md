@@ -9,6 +9,8 @@ swtele 是网络设备运行态台账。它解析 H3C Comware、Cisco NX-OS、Ci
 - CPU、内存、温度
 - IRF/MAD、聚合、STP 与路由邻居的风险发现
 
+读取台账和运行 `report --snapshot` 只使用本地观测、报表策略与显示设置。显式采集和定时巡检才读取连接凭据。
+
 ## 安装
 
 使用 Go 1.26 或更高版本安装。

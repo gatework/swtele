@@ -80,7 +80,7 @@ func (a *app) collectCmd() *cobra.Command {
 			if !a.quiet {
 				fmt.Fprintln(cmd.ErrOrStderr(), "正在读取采集目标与台账…")
 			}
-			r, err := a.load(cmd.Context())
+			r, err := a.online(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -159,7 +159,7 @@ func (a *app) watchCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			r, err := a.load(cmd.Context())
+			r, err := a.online(cmd.Context())
 			if err != nil {
 				return err
 			}
