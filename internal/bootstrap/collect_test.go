@@ -227,6 +227,18 @@ func TestRefresh(t *testing.T) {
 	if err != nil || again.Batch != "" || same != nv || len(fd.asked) != 0 || len(again.Fresh) != 1 {
 		t.Errorf("fresh refresh %+v asked %v err %v", again, fd.asked, err)
 	}
+	live, err := app.Live(t.Context(), one, dims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(live.Ledger.Devices()) != 1 || live.Ledger.Device("sw1").Interfaces.Get("GE1/0/1") != nil {
+		t.Fatal("live query inherited devices or interfaces from the parent batch")
+	}
+	fd.own["display cpu-usage"] = ""
+	if _, err := app.Live(t.Context(), one, dims); err == nil {
+		t.Fatal("live query accepted a missing CPU observation")
+	}
+
 }
 
 func TestCollectorParsesRecordingSettingsOnlyForLiveWork(t *testing.T) {

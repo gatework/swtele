@@ -53,6 +53,9 @@ func decodeCPU(doc *clidoc.Doc, st *state) {
 		}
 		doc.Mark(l)
 	}
+	if cur == nil || !(cur.Now.OK || cur.Min1.OK || cur.Min5.OK) {
+		doc.Issue(clidoc.IssueValue, nil)
+	}
 }
 
 func decodeMemory(doc *clidoc.Doc, st *state) {
