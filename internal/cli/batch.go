@@ -119,7 +119,7 @@ func (a *app) reportCmd() *cobra.Command {
 			case "markdown", "md":
 				return report.Markdown(a.out(), doc)
 			case "json":
-				return a.invocation.WriteResult(doc, nil)
+				return a.writeQuery(doc)
 			case "text", "table":
 				return report.Text(a.out(), doc)
 			default:
@@ -161,7 +161,7 @@ func summary(s *session, res []workflow.DeviceAssessment, floor assess.Severity)
 		detail.Add(severityText[x.Severity], x.Subject.Parts()[0].Key, subjectText(x.Subject, true), x.Title, x.Detail)
 	}
 	return report.Document{
-		Title:     "网络运行态台账报告（批次 " + v.Ledger.Batch + "）",
+		Title:     "网络运行态台账报告（" + s.sourceLabel() + "）",
 		Generated: v.Ledger.At.In(s.clk.loc),
 		Summary: []report.KV{
 			{Key: "设备", Value: strconv.Itoa(len(s.devs))},

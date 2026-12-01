@@ -61,7 +61,11 @@ func (a *app) collectCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cr, ir, err := a.collectOnce(cmd.Context(), r, args, configs)
+			selectors, err := collectionSelectors(cmd, args, r.Inventory)
+			if err != nil {
+				return err
+			}
+			cr, ir, err := a.collectOnce(cmd.Context(), r, selectors, configs)
 			if a.json {
 				if writeErr := a.invocation.WriteResult(map[string]any{"collect": cr, "import": ir}, nil); writeErr != nil {
 					return writeErr
@@ -75,11 +79,18 @@ func (a *app) collectCmd() *cobra.Command {
 					fmt.Fprintf(a.out(), "批次 %s：解析 %d 台，终端 %d 个，迁移 %d 个\n", ir.Manifest.Batch, ir.Decoded, ir.Endpoints, len(ir.Moves))
 				}
 			}
-			return err
+			return errors.Join(err, partialCollection(cr))
 		},
 	}
 	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
 	return cmd
+}
+
+func partialCollection(cr workflow.CollectResult) error {
+	if len(cr.Failed) != 0 {
+		return fmt.Errorf("采集失败：%d/%d 台设备", len(cr.Failed), cr.Devices)
+	}
+	return nil
 }
 
 func (a *app) watchCmd() *cobra.Command {
@@ -90,6 +101,10 @@ func (a *app) watchCmd() *cobra.Command {
 		Example: "  swtele watch --every @every 4h\n  swtele watch --every '0 */2 * * *' role=core",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			r, err := a.load(cmd.Context())
+			if err != nil {
+				return err
+			}
+			selectors, err := collectionSelectors(cmd, args, r.Inventory)
 			if err != nil {
 				return err
 			}
@@ -113,7 +128,7 @@ func (a *app) watchCmd() *cobra.Command {
 				return err
 			}
 			j := job.Job{Name: "swtele.watch", Spec: spec, Timeout: 6 * time.Hour,
-				Run: func(ctx context.Context) (string, error) { return a.watchRun(ctx, r, bus, args) }}
+				Run: func(ctx context.Context) (string, error) { return a.watchRun(ctx, r, bus, selectors) }}
 			s, err := job.NewScheduler([]job.Job{j}, job.Options{History: hist, Events: bus, Source: "swtele"})
 			if err != nil {
 				return err
@@ -207,5 +222,5 @@ func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.B
 	if err := bus.Publish(ctx, events...); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("采集 %d/%d 台，批次 %s，高危发现 %d，终端迁移 %d", cr.Collected, cr.Devices, ir.Manifest.Batch, high, len(ir.Moves)), nil
+	return fmt.Sprintf("采集 %d/%d 台，批次 %s，高危发现 %d，终端迁移 %d", cr.Collected, cr.Devices, ir.Manifest.Batch, high, len(ir.Moves)), partialCollection(cr)
 }

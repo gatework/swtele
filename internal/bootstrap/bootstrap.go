@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/gatework/netops/assess"
@@ -19,6 +20,7 @@ import (
 	"github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/lifecycle"
 	"github.com/gatework/netops/notify"
+	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/secret"
 	nsnap "github.com/gatework/netops/store/snapshot"
 
@@ -96,6 +98,8 @@ type Webhook struct {
 // Resources are the wired dependencies of one run.
 type Resources struct {
 	Environment *nboot.Environment
+	Inventory   *device.Inventory
+	runtime     *collector
 	Config      Config
 	Path        string // the configuration file, "" when none
 	App         *workflow.App
@@ -124,6 +128,8 @@ func Load(ctx context.Context, env nboot.Env, explicit string) (*Resources, erro
 type Settings struct {
 	Path, EnvFile, Environment string
 	Disabled, Pinned, Offline  bool
+	// Query delays credentials until a device actually needs a connection.
+	Query bool
 }
 
 // LoadSettings wires resources with optional settings discovery.
@@ -133,7 +139,7 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 	if err != nil {
 		return nil, err
 	}
-	cfg, profile, effective, err := resolveSettings(ctx, env, opts, document)
+	cfg, profile, err := resolveSettings(ctx, env, opts, document)
 	if err != nil {
 		return nil, err
 	}
@@ -165,8 +171,15 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 		return nil, err
 	}
 	r.App = app
+	envFile := opts.EnvFile
+	if profile != nil {
+		envFile = cmp.Or(envFile, profile.EnvFile)
+	}
+	credentials := sync.OnceValues(func() (map[string]string, error) {
+		return env.LoadCredentials(ctx, path, envFile, opts.Disabled)
+	})
 	if cfg.Inventory != "" && !opts.Pinned {
-		if err := wireInventory(ctx, r, resolve(cfg.Inventory), effective, opts.Offline); err != nil {
+		if err := wireInventory(ctx, r, resolve(cfg.Inventory), credentials, opts.Offline); err != nil {
 			return nil, err
 		}
 	}
@@ -180,11 +193,14 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 			return nil, err
 		}
 	}
-	if !opts.Pinned && !opts.Offline {
-		r.Routes, err = routes(cfg, r.EventsFile, effective)
-	}
-	if err != nil {
-		return nil, err
+	if !opts.Query && !opts.Pinned && !opts.Offline {
+		effective, err := credentials()
+		if err != nil {
+			return nil, err
+		}
+		if r.Routes, err = routes(cfg, r.EventsFile, effective); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.OUIFile != "" {
 		if r.OUI, err = oui.ReadFile(resolve(cfg.OUIFile)); err != nil {
@@ -207,38 +223,28 @@ func CacheEnvironment(ctx context.Context, env nboot.Env, opts Settings) (*nboot
 	if err != nil {
 		return nil, err
 	}
-	opts.Offline = true
-	_, profile, _, err := resolveSettings(ctx, env, opts, doc)
+	_, profile, err := resolveSettings(ctx, env, opts, doc)
 	return profile, err
 }
 
-func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document nboot.SettingsFile) (Config, *nboot.Environment, map[string]string, error) {
+func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document nboot.SettingsFile) (Config, *nboot.Environment, error) {
 	path := document.Path
-	var err error
 	var cfg Config
 	if path != "" {
 		if err := nboot.DecodeYAML(document.Body, &cfg); err != nil {
-			return Config{}, nil, nil, fmt.Errorf("bootstrap: %s: %w", path, err)
+			return Config{}, nil, fmt.Errorf("bootstrap: %s: %w", path, err)
 		}
 	}
 	profile, err := env.ReadEnvironment(ctx, opts.Environment, cfg.Environment)
 	if err != nil {
-		return Config{}, nil, nil, err
+		return Config{}, nil, err
 	}
 	if profile != nil {
 		cfg.Inventory = profile.Inventory
-		opts.EnvFile = cmp.Or(opts.EnvFile, profile.EnvFile)
 		ssh := profile.SSH
 		cfg.SSH = SSH{Port: ssh.Port, KnownHosts: ssh.KnownHosts, HostKeyPolicy: ssh.HostKeyPolicy, Jump: ssh.Jump, Legacy: ssh.Legacy, ConnectRetries: ssh.ConnectRetries, LoginTimeout: ssh.LoginTimeout.String(), CommandTimeout: ssh.CommandTimeout.String()}
 	}
-	effective := env.Environ
-	if !opts.Pinned && !opts.Offline {
-		effective, err = env.LoadCredentials(ctx, path, opts.EnvFile, opts.Disabled)
-		if err != nil {
-			return Config{}, nil, nil, err
-		}
-	}
-	return cfg, profile, effective, nil
+	return cfg, profile, nil
 }
 
 func newApp(ctx context.Context, cfg Config, data string) (*workflow.App, error) {
@@ -270,24 +276,27 @@ func newApp(ctx context.Context, cfg Config, data string) (*workflow.App, error)
 }
 
 // wireInventory names imported devices and enables online collection.
-func wireInventory(ctx context.Context, r *Resources, inventoryPath string, env map[string]string, offline bool) error {
+func wireInventory(ctx context.Context, r *Resources, inventoryPath string, credentials credentialSource, offline bool) error {
 	inv, err := inventory.ReadFile(ctx, inventoryPath)
 	if err != nil {
 		return err
 	}
-	r.App.Inventory = inv
-	devs := inv.All()
-	if offline || len(devs) == 0 {
+	r.Inventory, r.App.Inventory = inv, inv
+	var snapshots ops.Snapshots
+	if r.Environment != nil {
+		snapshots = nsnap.NewFleet(r.Environment.CacheDir, inv)
+	}
+	if offline && snapshots == nil {
 		return nil
 	}
-	c, err := newCollector(r.Config, env, devs, r.Data)
+	c, err := newCollector(r.Config, credentials, inv.All(), r.Data, snapshots)
 	if err != nil {
 		return err
 	}
-	if r.Environment != nil {
-		c.shared = nsnap.NewFleet(r.Environment.CacheDir, inv)
+	r.runtime = c
+	if !offline && len(c.inv) > 0 {
+		r.App.Collector, r.App.Refresher = c, c
 	}
-	r.App.Collector, r.App.Refresher = c, c
 	return nil
 }
 

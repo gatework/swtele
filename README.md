@@ -63,6 +63,19 @@ events_file: ~/.local/share/gatework/swtele/events.jsonl
 
 `swtele settings import FILE --dry-run` 预览默认位置；去掉 `--dry-run` 后，命令在 `~/.gatework/swtele.yml` 建立指向源文件的符号链接。源文件须保留在原处，重复导入同一文件可直接成功，替换已有配置需要 `--replace`。
 
-### 离线导入与查询
+### 环境查询与历史批次
 
-`swtele ledger import DIR --environment lab --offline` 从快照目录创建环境内的台账批次。导入按管理地址关联本地清单，因此可用 `swtele devices site=campus --environment lab --offline` 按站点查询。离线模式跳过凭据文件和 SSH 初始化；`--batch ID` 固定查询已有批次。显式指定离线或历史批次后请求实时刷新会返回用法错误（退出码 2）。
+`--environment lab` 使用该环境的当前设备清单和共享运行缓存。首次查询即可按清单选择目标。省略选择器时，查询覆盖清单中受支持的平台。普通查询按命令所需的维度和设备平台读取证据，完整且在环境 `runtime_ttl` 内的缓存可直接复用。需要采集时才读取凭据。以下命令可分别用于导入已有回显、离线分析和实时核验。
+
+```sh
+swtele cache import DIR --environment lab --select site=campus
+swtele devices --environment lab --offline --select site=campus
+swtele optics --environment lab --live --select id=leaf --json
+swtele locate 192.0.2.10 --environment lab --select role=access
+```
+
+`--offline` 仅使用本地回显，可查看过期或部分覆盖的观测。`--live` 要求所选设备在本轮完整提供查询所需的平台维度。多台设备中有失败时，命令输出成功项并以非零状态退出。`--select` 可重复，同一组内任一子句命中即可。设备位置参数与标志同时使用时取交集。`locate` 和 `path` 的位置参数是端点。`risk`、`flap` 和 `health` 的 `--exclude` 继续按规则前缀过滤发现。
+
+JSON 的 `.result` 保存业务结果。`.freshness.devices[]` 按设备列出采集失败码和证据回执。`receipt.dimensions[].commands[]` 给出各条命令的来源及原观测时间。比对查询使用历史台账作为基准时，`.freshness.comparison_batch` 给出基准批次。
+
+`ledger import DIR --environment lab --offline` 创建可重放的历史批次。`--batch ID` 按该批次内的身份和观测查询。`--refresh` 在核验父批次的输入后主动派生新批次，`--max-age` 允许沿用满足时限的父批次观测。显式离线或固定批次与在线刷新冲突时，命令返回退出码 2。未配置环境时，普通查询沿用最新台账。`trend`、`history` 和 `diff` 使用已保存的历史记录。

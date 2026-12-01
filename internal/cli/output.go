@@ -11,14 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/report"
 	"github.com/gatework/netops/term"
-
-	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/internal/bootstrap"
-	"github.com/gatework/swtele/internal/workflow"
-	"github.com/gatework/swtele/query"
 )
 
 // outFlags are the output options every listing command takes.
@@ -60,7 +54,7 @@ func (a *app) emit(o *outFlags, title string, t *report.Table, data any, notes .
 	}
 	switch format {
 	case "json":
-		return a.invocation.WriteResult(data, nil)
+		return a.writeQuery(data)
 	case "csv":
 		return report.CSV(a.out(), shown)
 	case "markdown", "md":
@@ -130,40 +124,6 @@ func cell(row []string, i int) string {
 	return ""
 }
 
-// session is one command's view of the ledger: the batch, the selected
-// devices and the query context.
-type session struct {
-	v    *workflow.View
-	r    *bootstrap.Resources
-	clk  clock
-	devs []*swtele.Device
-	q    query.Context
-	// selected is true when selectors narrowed the fleet.
-	selected bool
-}
-
-// session opens the batch and selects devices with the netops selector
-// expressions of args (all devices without one).
-func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*session, error) {
-	v, r, err := a.view(cmd.Context(), withPrev)
-	if err != nil {
-		return nil, err
-	}
-	sel, err := device.ParseSelector(args...)
-	if err != nil {
-		return nil, invalid("无效的设备选择器：%w", err)
-	}
-	s := &session{v: v, r: r, clk: clock{loc: r.Location}, devs: v.Ledger.Select(sel), selected: len(args) > 0,
-		q: query.Context{Ledger: v.Ledger, Graph: v.Graph, Prev: v.Prev}}
-	if len(s.devs) == 0 {
-		return nil, fmt.Errorf("台账中没有设备匹配：%s", strings.Join(args, " "))
-	}
-	if err := a.applyRefresh(cmd, s, cmd.Flags().Args()); err != nil {
-		return nil, err
-	}
-	return s, nil
-}
-
 // dataNote tells which batch and observation time a result comes from.
 func (s *session) dataNote() string {
 	first, last := time.Time{}, time.Time{}
@@ -179,7 +139,14 @@ func (s *session) dataNote() string {
 	if last.Sub(first) > time.Minute {
 		at += " ～ " + s.clk.time(last)
 	}
-	return fmt.Sprintf("数据：批次 %s，采集于 %s（%s）", s.v.Ledger.Batch, at, s.clk.zone())
+	return fmt.Sprintf("数据：%s，采集于 %s（%s）", s.sourceLabel(), at, s.clk.zone())
+}
+
+func (s *session) sourceLabel() string {
+	if s.runtime {
+		return "环境 " + s.r.Environment.Name
+	}
+	return "批次 " + s.v.Ledger.Batch
 }
 
 // matched is the "匹配 N / 共 M" footer.

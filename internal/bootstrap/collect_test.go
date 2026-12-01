@@ -33,6 +33,7 @@ import (
 // own answer when it has one.
 type fakeDialer struct {
 	asked    []string
+	opened   []netip.Addr
 	own      map[string]string
 	offline  map[netip.Addr]bool
 	recorded *capture.Prompts
@@ -46,6 +47,7 @@ var answers = map[string]string{
 }
 
 func (f *fakeDialer) Open(ctx context.Context, d device.Device, fn func(context.Context, ops.Session) error) (error, error) {
+	f.opened = append(f.opened, d.Mgmt)
 	if f.offline[d.Mgmt] {
 		return errors.New("device unavailable"), nil
 	}
@@ -83,7 +85,7 @@ func TestCollect(t *testing.T) {
 	fd := &fakeDialer{}
 	sw := device.Device{ID: "sw1", Name: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}
 	fw := device.Device{ID: "fw1", Name: "fw1", Mgmt: netip.MustParseAddr("192.0.2.2"), Platform: "fortinet"}
-	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw, fw}, raw: raw, liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
+	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw, fw}, raw: raw, snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
 
 	st, err := store.Open(data)
 	if err != nil {
@@ -173,7 +175,7 @@ func TestRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	fd := &fakeDialer{own: map[string]string{"display cpu-usage": "Slot 1 CPU 0 CPU usage:\n     55% in last 5 seconds\n     50% in last 1 minute\n     45% in last 5 minutes\n"}}
-	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw1, sw2}, raw: raw, liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
+	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw1, sw2}, raw: raw, snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
 	st, err := store.Open(data)
 	if err != nil {
 		t.Fatal(err)
@@ -249,7 +251,7 @@ func TestRefresh(t *testing.T) {
 
 func TestCollectorParsesRecordingSettingsOnlyForLiveWork(t *testing.T) {
 	env := map[string]string{"EXPECT_RECORD": "invalid"}
-	c, err := newCollector(Config{}, env, nil, t.TempDir())
+	c, err := newCollector(Config{}, func() (map[string]string, error) { return env, nil }, nil, t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,21 +267,32 @@ func (i inventoryIndex) ByAddr(host netip.Addr) (device.Device, bool) {
 	return d, ok
 }
 
+func testSnapshots(t *testing.T) *nsnap.Store {
+	t.Helper()
+	s, err := nsnap.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func TestSharedRuntimeKeepsRoundEvidenceSeparate(t *testing.T) {
-	d := device.Device{ID: "leaf", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "cisco_nxos"}
-	inv, _ := device.New([]device.Device{d})
+	f := newOnlineFixture(t)
+	inv, _ := device.New(f.c.inv)
 	fleet := nsnap.NewFleet(t.TempDir(), inv)
-	round := roundSnapshots{shared: fleet}
-	for _, command := range []string{"show version", "show vlan"} {
-		input := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: command, Raw: "ok", RecordedAt: time.Now().UTC()}}}
-		fresh, err := round.Merge(t.Context(), input)
-		if err != nil || len(fresh.Outputs) != 1 || fresh.Outputs[0].Command != command {
-			t.Fatalf("round %q: %+v %v", command, fresh, err)
-		}
+	f.c.snapshots = fleet
+	d := f.c.inv[0]
+	old := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "display version", Raw: "old", RecordedAt: time.Now().Add(-time.Hour)}}}
+	if _, err := fleet.Merge(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.c.Refresh(t.Context(), []netip.Addr{d.Mgmt}, []evidence.Dimension{swtele.DimCPU})
+	if err != nil || len(res.Captures) != 1 || len(res.Captures[0].Outputs) != 1 || res.Captures[0].Outputs[0].Command != "display cpu-usage" {
+		t.Fatalf("round evidence: %d captures, error %v", len(res.Captures), err)
 	}
 	merged, ok, err := fleet.Load(t.Context(), d.Mgmt)
 	if err != nil || !ok || len(merged.Outputs) != 2 {
-		t.Fatalf("shared cache: %+v %v", merged, err)
+		t.Fatalf("shared cache: %d outputs, error %v", len(merged.Outputs), err)
 	}
 }
 

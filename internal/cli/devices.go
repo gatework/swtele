@@ -170,7 +170,13 @@ func (a *app) scores(cmd *cobra.Command, s *session) (map[*swtele.Device]int, ma
 
 func (a *app) deviceCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use: "device <选择器...>", Aliases: []string{"设备"}, Short: shortDevice, Args: cobra.MinimumNArgs(1),
+		Use: "device [选择器...]", Aliases: []string{"设备"}, Short: shortDevice,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 && !cmd.Flags().Changed("select") {
+				return invalid("请用位置参数或 --select 指定设备")
+			}
+			return nil
+		},
 		Example: "  swtele device SW01\n  swtele device 192.0.2.1",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := a.session(cmd, args, true)
@@ -207,7 +213,7 @@ func (a *app) printDevice(cmd *cobra.Command, s *session, d *swtele.Device) erro
 		fmt.Fprintf(w, "，已运行 %d 天", int(up.Hours()/24))
 	}
 	fmt.Fprintln(w)
-	fmt.Fprintf(w, "  采集于 %s（%s），批次 %s；%s\n", s.clk.time(d.Observed), s.clk.zone(), s.v.Ledger.Batch, coverageLine(d))
+	fmt.Fprintf(w, "  采集于 %s（%s），%s；%s\n", s.clk.time(d.Observed), s.clk.zone(), s.sourceLabel(), coverageLine(d))
 	if c := d.Config; c != nil {
 		fmt.Fprintf(w, "  配置备份于 %s\n", s.clk.time(c.At))
 	}

@@ -14,7 +14,6 @@ import (
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/locate"
-	"github.com/gatework/swtele/query"
 )
 
 // maxRefresh bounds a refresh from an analysis command; a whole-fleet
@@ -35,13 +34,16 @@ type refreshSpec struct {
 // Dimension sets of the analyses.
 var (
 	dimsAll      []evidence.Dimension // every dimension of the profile
-	dimsPorts    = []evidence.Dimension{swtele.DimInterfaces, swtele.DimCounters, swtele.DimRates, swtele.DimOptics, swtele.DimNeighbors, swtele.DimMAC, swtele.DimAggregates}
+	dimsPorts    = []evidence.Dimension{swtele.DimInterfaces, swtele.DimCounters, swtele.DimRates, swtele.DimOptics, swtele.DimNeighbors, swtele.DimMAC, swtele.DimAggregates, swtele.DimARP, swtele.DimOpticsInv, swtele.DimFlap}
 	dimsErrors   = []evidence.Dimension{swtele.DimInterfaces, swtele.DimCounters, swtele.DimRates}
 	dimsOptics   = []evidence.Dimension{swtele.DimInterfaces, swtele.DimOptics, swtele.DimOpticsInv}
 	dimsTopology = []evidence.Dimension{swtele.DimInterfaces, swtele.DimNeighbors, swtele.DimAggregates, swtele.DimStack}
 	dimsLocate   = []evidence.Dimension{swtele.DimInterfaces, swtele.DimNeighbors, swtele.DimAggregates, swtele.DimARP, swtele.DimMAC, swtele.DimAddresses}
-	dimsFlap     = []evidence.Dimension{swtele.DimInterfaces, swtele.DimFlap, swtele.DimLogs}
-	dimsHealth   = []evidence.Dimension{swtele.DimSystem, swtele.DimCPU, swtele.DimMemory, swtele.DimEnvironment, swtele.DimStack, swtele.DimMAD, swtele.DimAggregates, swtele.DimOSPF, swtele.DimBGP, swtele.DimSTP}
+	dimsPath     = slices.Concat(dimsLocate, []evidence.Dimension{swtele.DimCounters, swtele.DimOptics})
+	dimsSystem   = []evidence.Dimension{swtele.DimSystem}
+	dimsCapacity = []evidence.Dimension{swtele.DimInterfaces, swtele.DimRates, swtele.DimFlap}
+	dimsFlap     = []evidence.Dimension{swtele.DimInterfaces, swtele.DimFlap, swtele.DimLogs, swtele.DimCounters}
+	dimsHealth   = []evidence.Dimension{swtele.DimSystem, swtele.DimCPU, swtele.DimMemory, swtele.DimEnvironment, swtele.DimStack, swtele.DimMAD, swtele.DimAggregates, swtele.DimOSPF, swtele.DimBGP, swtele.DimSTP, swtele.DimInterfaces}
 )
 
 // refreshable adds --refresh and --max-age to cmd.
@@ -56,7 +58,7 @@ func (a *app) refreshable(cmd *cobra.Command, dims []evidence.Dimension, related
 		a.refresh = map[*cobra.Command]*refreshSpec{}
 	}
 	a.refresh[cmd] = sp
-	return cmd
+	return selectable(cmd)
 }
 
 // neighbors is the related set of topology views: the managed one-hop
@@ -102,12 +104,10 @@ func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error 
 	if err != nil {
 		return err
 	}
-	sp.on, sp.maxAge = false, "" // once per run
 	var targets []*swtele.Device
 	if s.selected {
 		targets = slices.Clone(s.devs)
-	}
-	if sp.related != nil {
+	} else if sp.related != nil {
 		for _, d := range sp.related(s, args) {
 			if !slices.Contains(targets, d) {
 				targets = append(targets, d)
@@ -125,8 +125,11 @@ func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error 
 		if v == nil {
 			return err
 		}
-		a.liveErr = err
+		a.readErr = err
 		s.replaceView(v)
+		if a.json {
+			a.freshness = ledgerFreshness(s, targets, sp)
+		}
 		return nil
 	}
 	cfg, _, err := a.configs(cmd.Context(), s.r, "")
@@ -145,6 +148,9 @@ func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error 
 		return fmt.Errorf("刷新失败：%w", err)
 	}
 	a.refreshNote(res, maxAge > 0)
+	if len(res.Failed) != 0 {
+		a.readErr = fmt.Errorf("刷新失败：%d 台设备", len(res.Failed))
+	}
 	if nv == s.v {
 		return nil
 	}
@@ -157,7 +163,7 @@ func (s *session) replaceView(nv *workflow.View) {
 	for _, d := range s.devs {
 		keep[d.Identity.Mgmt.String()] = true
 	}
-	s.v, s.q = nv, query.Context{Ledger: nv.Ledger, Graph: nv.Graph, Prev: nv.Prev}
+	s.setView(nv)
 	s.devs = slices.DeleteFunc(nv.Ledger.Devices(), func(d *swtele.Device) bool { return !keep[d.Identity.Mgmt.String()] })
 }
 

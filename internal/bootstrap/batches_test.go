@@ -54,7 +54,7 @@ func newOnlineFixture(t *testing.T) onlineFixture {
 	}
 	fd := &fakeDialer{offline: map[netip.Addr]bool{}}
 	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: devices,
-		raw: raw, liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 1, timeout: time.Minute}
+		raw: raw, snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 1, timeout: time.Minute}
 	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Collector: c, Refresher: c, Inventory: inv, OpenSource: Source}
 	source, err := Source(seedDir(t, time.Now().Add(-48*time.Hour), hosts...))
 	if err != nil {

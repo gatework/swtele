@@ -12,7 +12,6 @@ import (
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/cli/settings"
-	"github.com/gatework/netops/device"
 
 	"github.com/spf13/cobra"
 
@@ -43,7 +42,8 @@ type Env struct {
 }
 
 type app struct {
-	liveErr     error
+	readErr     error
+	freshness   *queryFreshness
 	invocation  *ncli.Invocation
 	noSettings  bool
 	offline     bool
@@ -71,11 +71,11 @@ func Run(ctx context.Context, args []string, env Env) int {
 	root.SetOut(env.Stdout)
 	root.SetErr(env.Stderr)
 	err := root.ExecuteContext(ctx)
-	if a.liveErr != nil {
+	if a.readErr != nil {
 		if err == nil || errors.Is(err, errFindings) {
-			err = a.liveErr
+			err = a.readErr
 		} else {
-			err = errors.Join(err, a.liveErr)
+			err = errors.Join(err, a.readErr)
 		}
 	}
 	switch {
@@ -128,17 +128,16 @@ func (a *app) root() *cobra.Command {
 	root.AddCommand(a.cacheCommand(), ledger, a.importCmd(), a.batchesCmd(),
 		rf(a.devicesCmd(), dimsAll, nil), rf(a.deviceCmd(), dimsAll, nil),
 		rf(a.portCmd(), dimsPorts, nil), rf(a.errorsCmd(), dimsErrors, nil), rf(a.opticsCmd(), dimsOptics, nil),
-		rf(a.locateCmd(), dimsLocate, endpointDevices), rf(a.endpointsCmd(), dimsLocate, nil), rf(a.pathCmd(), dimsLocate, endpointDevices),
+		rf(a.locateCmd(), dimsLocate, endpointDevices), rf(a.endpointsCmd(), dimsLocate, nil), rf(a.pathCmd(), dimsPath, endpointDevices),
 		rf(a.topologyCmd(), dimsTopology, neighbors), rf(a.discoverCmd(), dimsTopology, nil),
-		rf(a.riskCmd(), dimsAll, nil), a.reportCmd(), a.historyCmd(), a.diffCmd(), a.trendCmd(), a.collectCmd(), a.watchCmd(),
-		rf(a.capacityCmd(), dimsErrors, nil), a.assetsCmd(), a.rebuildCmd(),
+		rf(a.riskCmd(), dimsAll, nil), rf(a.reportCmd(), dimsAll, nil), a.historyCmd(), a.diffCmd(), selectable(a.trendCmd()), selectable(a.collectCmd()), selectable(a.watchCmd()),
+		rf(a.capacityCmd(), dimsCapacity, nil), a.assetsCmd(), a.rebuildCmd(),
 		rf(a.findingsCmd("flap [选择器...]", "抖动", shortFlap, []string{"flap."}, "  swtele flap role=core"), dimsFlap, nil),
 		rf(a.findingsCmd("health [选择器...]", "运行", shortHealth, []string{"health.", "stack.", "lag.", "routing.", "stp."}, "  swtele health --severity high"), dimsHealth, nil))
 	return root
 }
 
 func (a *app) cacheCommand() *cobra.Command {
-	var expressions []string
 	parent := cachecmd.Command(func(cmd *cobra.Command) (cachecmd.Scope, error) {
 		if a.batch != "" {
 			return cachecmd.Scope{}, invalid("--batch 指定历史台账，环境缓存操作不能与其同时使用")
@@ -150,22 +149,26 @@ func (a *app) cacheCommand() *cobra.Command {
 		if profile == nil {
 			return cachecmd.Scope{}, invalid("请使用 --environment 指定设备环境")
 		}
-		sel, err := device.ParseSelector(expressions...)
+		sel, err := ncli.DeviceSelector(cmd)
 		if err != nil {
 			return cachecmd.Scope{}, invalid("无效的设备选择器：%w", err)
 		}
 		return cachecmd.Open(cmd.Context(), *profile, sel, bootstrap.SupportsTelemetry)
 	})
-	parent.PersistentFlags().StringArrayVar(&expressions, "select", nil, "设备选择器，可重复")
+	parent.PersistentFlags().StringArray("select", nil, "设备选择器，可重复")
 	return parent
 }
 
 // load wires the resources once per run.
 func (a *app) load(ctx context.Context) (*bootstrap.Resources, error) {
+	return a.loadResources(ctx, false)
+}
+
+func (a *app) loadResources(ctx context.Context, query bool) (*bootstrap.Resources, error) {
 	if a.res != nil {
 		return a.res, nil
 	}
-	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, bootstrap.Settings{Path: a.config, EnvFile: a.envFile, Environment: a.environment, Disabled: a.noSettings, Offline: a.offline, Pinned: a.batch != ""})
+	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, bootstrap.Settings{Path: a.config, EnvFile: a.envFile, Environment: a.environment, Disabled: a.noSettings, Offline: a.offline, Pinned: a.batch != "", Query: query})
 	if errors.Is(err, bootstrap.ErrNoDataDir) {
 		return nil, invalid("无法确定数据目录，请设置 HOME 或 data_dir")
 	}

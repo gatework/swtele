@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"sync"
 	"time"
 
 	ncbootstrap "github.com/gatework/net-connector/bootstrap"
@@ -17,6 +18,7 @@ import (
 	"github.com/gatework/netops/credential"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/ops"
 	nsnap "github.com/gatework/netops/store/snapshot"
 
@@ -48,7 +50,7 @@ type SSH struct {
 type collector struct {
 	creds      credential.Provider
 	inv        []device.Device
-	shared     *nsnap.Fleet
+	snapshots  ops.Snapshots
 	raw        *nsnap.Store
 	liveDialer func() (ops.Dialer, error)
 	workers    int
@@ -61,25 +63,63 @@ var (
 	_ workflow.Refresher = (*collector)(nil)
 )
 
-// newCollector wires online collection of devices.
-func newCollector(cfg Config, env map[string]string, devices []device.Device, data string) (*collector, error) {
-	rawDir := filepath.Join(data, "raw")
-	raw, err := nsnap.Open(rawDir)
+// credentialSource loads the effective environment on the first lookup.
+type credentialSource func() (map[string]string, error)
+
+func (load credentialSource) Lookup(ctx context.Context, d device.Device) (credential.Credentials, error) {
+	env, err := load()
+	if err != nil {
+		return credential.Credentials{}, failure.Wrap(failure.CodeNoCreds, "credentials", err)
+	}
+	return (credential.Env{Environ: env}).Lookup(ctx, d)
+}
+
+func newCollector(cfg Config, credentials credentialSource, devices []device.Device, data string, snapshots ops.Snapshots) (*collector, error) {
+	raw, err := nsnap.Open(filepath.Join(data, "raw"))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrCollect, err)
 	}
-	creds := credential.Env{Environ: env}
-	liveDialer := func() (ops.Dialer, error) {
-		d, err := ncbootstrap.SSH(ssh.Options{KnownHosts: cfg.SSH.KnownHosts, HostKeys: ssh.Policy(cfg.SSH.HostKeyPolicy), Jump: cfg.SSH.Jump, Legacy: cfg.SSH.Legacy, Timeout: duration(cfg.SSH.LoginTimeout, 30*time.Second)}, cfg.SSH.ConnectRetries, connector.Options{Credentials: creds,
+	// Publication owns raw, the replay input of the committed ledger. A
+	// failed publication must never replace it with a rolling snapshot.
+	if snapshots == nil {
+		snapshots, err = nsnap.Open(filepath.Join(data, "runtime"))
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrCollect, err)
+		}
+	}
+	liveDialer := sync.OnceValues(func() (ops.Dialer, error) {
+		env, err := credentials()
+		if err != nil {
+			return nil, err
+		}
+		d, err := ncbootstrap.SSH(ssh.Options{KnownHosts: cfg.SSH.KnownHosts, HostKeys: ssh.Policy(cfg.SSH.HostKeyPolicy), Jump: cfg.SSH.Jump, Legacy: cfg.SSH.Legacy, Timeout: duration(cfg.SSH.LoginTimeout, 30*time.Second)}, cfg.SSH.ConnectRetries, connector.Options{Credentials: credentials,
 			Port: cfg.SSH.Port, Timeout: duration(cfg.SSH.CommandTimeout, 5*time.Minute),
 		}, env)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrCollect, err)
 		}
 		return d.Port(), nil
-	}
-	return &collector{creds: creds, inv: devices, raw: raw, liveDialer: liveDialer, workers: or(cfg.Workers, 16),
+	})
+	return &collector{creds: credentials, inv: devices, raw: raw, snapshots: snapshots, liveDialer: liveDialer, workers: or(cfg.Workers, 16),
 		timeout: duration(cfg.DeviceTimeout, 15*time.Minute), extra: cfg.ExtraCommands}, nil
+}
+
+// CanConnect is consulted by ops only for a device with stale evidence.
+func (c *collector) CanConnect(ctx context.Context, d device.Device) bool {
+	cr, err := c.creds.Lookup(ctx, d)
+	return err == nil && cr.Valid()
+}
+
+// Open also guards live reads, which skip the auto policy's CanConnect check.
+func (c *collector) Open(ctx context.Context, d device.Device, fn func(context.Context, ops.Session) error) (error, error) {
+	if !c.CanConnect(ctx, d) {
+		return credential.ErrNotFound, nil
+	}
+	dialer, err := c.liveDialer()
+	if err != nil {
+		return err, nil
+	}
+	return dialer.Open(ctx, d, fn)
 }
 
 // ProbeCommands returns the platform profile in device command order.
@@ -142,43 +182,38 @@ func RawSource(dir string) (workflow.Source, error) {
 	return snapshot.Cached(raw), nil
 }
 
-// roundSnapshots records netops attempt status in the raw store. The ledger
-// publisher writes the accepted capture after verifying its parent batch.
-type roundSnapshots struct {
-	ops.Snapshots
-	shared *nsnap.Fleet
-}
-
-func (r roundSnapshots) Merge(ctx context.Context, fresh capture.Capture) (capture.Capture, error) {
-	if r.shared != nil {
-		_, err := r.shared.Merge(ctx, fresh)
-		return fresh, err
-	}
-	return fresh, nil
-}
-
-// collect runs the selected probes and returns only successful sessions.
+// collect retains the per-session capture before the real snapshot store
+// merges it. Only accepted round inputs can enter a derived ledger.
 func (c *collector) collect(ctx context.Context, targets []device.Device, dims []evidence.Dimension) (workflow.CollectResult, error) {
-	// Refuse before dialing anything when a platform has no credentials:
-	// every device would fail authentication, and be contacted for it.
+	res := workflow.CollectResult{Devices: len(targets)}
+	var ready []device.Device
 	for _, d := range targets {
-		if cr, err := c.creds.Lookup(ctx, d); err != nil || !cr.Valid() {
-			return workflow.CollectResult{}, fmt.Errorf("%w: platform %s", ErrNoCredentials, d.Platform)
+		if c.CanConnect(ctx, d) {
+			ready = append(ready, d)
+		} else {
+			res.Failed = append(res.Failed, d.Mgmt.String())
 		}
 	}
-	dialer, err := c.liveDialer()
-	if err != nil {
-		return workflow.CollectResult{}, fmt.Errorf("%w: %w", ErrCollect, err)
+	if len(ready) == 0 {
+		return res, ErrNoCredentials
 	}
+	var mu sync.Mutex
+	current := make(map[netip.Addr]capture.Capture, len(ready))
 	rep, err := ops.Collect(ctx, ops.CollectRequest{
-		Devices: targets, Dimensions: dims, Probes: c,
-		Dialer: dialer, Snapshots: roundSnapshots{Snapshots: c.raw, shared: c.shared}, Workers: c.workers, Timeout: c.timeout,
+		Devices: ready, Dimensions: dims, Probes: c, Dialer: c,
+		Snapshots: c.snapshots, Workers: c.workers, Timeout: c.timeout,
+		OnCapture: func(_ context.Context, d device.Device, fresh capture.Capture) error {
+			mu.Lock()
+			current[d.Mgmt] = fresh
+			mu.Unlock()
+			return nil
+		},
 	})
-	res := workflow.CollectResult{Devices: len(targets)}
 	for _, r := range rep.Results {
-		if r.State == batch.StateSucceeded && answered(r.Value, c.ProbeCommands(r.Device, dims)) {
+		fresh := current[r.Device.Mgmt]
+		if r.State == batch.StateSucceeded && answered(fresh, c.ProbeCommands(r.Device, dims)) {
 			res.Collected++
-			res.Captures = append(res.Captures, r.Value)
+			res.Captures = append(res.Captures, fresh)
 		} else {
 			res.Failed = append(res.Failed, r.Device.Mgmt.String())
 		}
