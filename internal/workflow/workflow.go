@@ -68,7 +68,7 @@ type Ledgers interface {
 // Inventory names the devices of a source: identity, platform, site.
 // Hosts it does not know keep their address as identity.
 type Inventory interface {
-	Lookup(host netip.Addr) (device.Device, bool)
+	ByAddr(host netip.Addr) (device.Device, bool)
 }
 
 // History keeps endpoint attachments across batches.
@@ -401,7 +401,7 @@ func (a *App) decodeCapture(ctx context.Context, c capture.Capture, cfg Configs,
 		id = parent.Identity
 	}
 	if a.Inventory != nil {
-		if d, ok := a.Inventory.Lookup(h); ok {
+		if d, ok := a.Inventory.ByAddr(h); ok {
 			id = d
 		}
 	}

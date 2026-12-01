@@ -239,3 +239,28 @@ func TestCollectorParsesRecordingSettingsOnlyForLiveWork(t *testing.T) {
 		t.Fatalf("live dialer error = %v", err)
 	}
 }
+
+type inventoryIndex map[netip.Addr]device.Device
+
+func (i inventoryIndex) ByAddr(host netip.Addr) (device.Device, bool) {
+	d, ok := i[host]
+	return d, ok
+}
+
+func TestSharedRuntimeKeepsRoundEvidenceSeparate(t *testing.T) {
+	d := device.Device{ID: "leaf", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "cisco_nxos"}
+	inv, _ := device.New([]device.Device{d})
+	fleet := nsnap.NewFleet(t.TempDir(), inv)
+	round := roundSnapshots{shared: fleet}
+	for _, command := range []string{"show version", "show vlan"} {
+		input := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: command, Raw: "ok", RecordedAt: time.Now().UTC()}}}
+		fresh, err := round.Merge(t.Context(), input)
+		if err != nil || len(fresh.Outputs) != 1 || fresh.Outputs[0].Command != command {
+			t.Fatalf("round %q: %+v %v", command, fresh, err)
+		}
+	}
+	merged, ok, err := fleet.Load(t.Context(), d.Mgmt)
+	if err != nil || !ok || len(merged.Outputs) != 2 {
+		t.Fatalf("shared cache: %+v %v", merged, err)
+	}
+}

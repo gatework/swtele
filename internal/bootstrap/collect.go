@@ -8,10 +8,9 @@ import (
 	"path/filepath"
 	"time"
 
+	ncbootstrap "github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/net-connector/connector"
-	"github.com/gatework/net-connector/transport"
 	"github.com/gatework/net-connector/transport/ssh"
-	ncvendors "github.com/gatework/net-connector/vendors"
 
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/capture"
@@ -49,6 +48,7 @@ type SSH struct {
 type collector struct {
 	creds      credential.Provider
 	inv        []device.Device
+	shared     *nsnap.Fleet
 	raw        *nsnap.Store
 	liveDialer func() (ops.Dialer, error)
 	workers    int
@@ -69,18 +69,9 @@ func newCollector(cfg Config, env map[string]string, devices []device.Device, da
 		return nil, fmt.Errorf("%w: %w", ErrCollect, err)
 	}
 	creds := credential.Env{Environ: env}
-	sshDialer, err := ssh.New(ssh.Options{
-		KnownHosts: cfg.SSH.KnownHosts, HostKeys: ssh.Policy(or(cfg.SSH.HostKeyPolicy, string(ssh.Strict))),
-		Jump: cfg.SSH.Jump, Legacy: cfg.SSH.Legacy, Timeout: duration(cfg.SSH.LoginTimeout, 30*time.Second),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("%w: ssh: %w", ErrCollect, err)
-	}
 	liveDialer := func() (ops.Dialer, error) {
-		d, err := connector.NewDialerFromEnv(connector.Options{
-			Registry: ncvendors.Builtin(), Credentials: creds,
-			Transport: transport.Retrying{Dialer: sshDialer, Retries: cfg.SSH.ConnectRetries},
-			Port:      cfg.SSH.Port, Timeout: duration(cfg.SSH.CommandTimeout, 5*time.Minute),
+		d, err := ncbootstrap.SSH(ssh.Options{KnownHosts: cfg.SSH.KnownHosts, HostKeys: ssh.Policy(cfg.SSH.HostKeyPolicy), Jump: cfg.SSH.Jump, Legacy: cfg.SSH.Legacy, Timeout: duration(cfg.SSH.LoginTimeout, 30*time.Second)}, cfg.SSH.ConnectRetries, connector.Options{Credentials: creds,
+			Port: cfg.SSH.Port, Timeout: duration(cfg.SSH.CommandTimeout, 5*time.Minute),
 		}, env)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrCollect, err)
@@ -91,23 +82,9 @@ func newCollector(cfg Config, env map[string]string, devices []device.Device, da
 		timeout: duration(cfg.DeviceTimeout, 15*time.Minute), extra: cfg.ExtraCommands}, nil
 }
 
-// probes maps the per-command dimensions "c00", "c01"... to the commands
-// of each device's platform: one swtele dimension is fed by several
-// commands, so collection addresses commands directly.
-type probes struct {
-	commands func(platform string) []string
-}
-
-func dimension(n int) evidence.Dimension { return evidence.Dimension(fmt.Sprintf("c%02d", n)) }
-
-func (p probes) Command(d device.Device, dim evidence.Dimension) (string, bool) {
-	cmds := p.commands(d.Platform)
-	for n, c := range cmds {
-		if dimension(n) == dim {
-			return c, true
-		}
-	}
-	return "", false
+// ProbeCommands returns the platform profile in device command order.
+func (c *collector) ProbeCommands(d device.Device, dims []evidence.Dimension) []string {
+	return vendors.CommandsFor(d.Platform, dims, c.extra)
 }
 
 func (c *collector) Collect(ctx context.Context, selectors []string) (workflow.CollectResult, error) {
@@ -115,7 +92,7 @@ func (c *collector) Collect(ctx context.Context, selectors []string) (workflow.C
 	if err != nil {
 		return workflow.CollectResult{}, err
 	}
-	return c.collect(ctx, targets, func(platform string) []string { return vendors.Profile(platform, c.extra) })
+	return c.collect(ctx, targets, nil)
 }
 
 // Refresh collects, from hosts, the profile commands feeding dims only;
@@ -142,7 +119,7 @@ func (c *collector) Refresh(ctx context.Context, hosts []netip.Addr, dims []evid
 		return workflow.CollectResult{Devices: len(hosts), Failed: missing},
 			fmt.Errorf("%w: none of the devices is in the inventory with a supported platform", ErrCollect)
 	}
-	res, err := c.collect(ctx, targets, func(platform string) []string { return vendors.CommandsFor(platform, dims, c.extra) })
+	res, err := c.collect(ctx, targets, dims)
 	res.Devices += len(missing)
 	res.Failed = append(res.Failed, missing...)
 	return res, err
@@ -167,14 +144,21 @@ func RawSource(dir string) (workflow.Source, error) {
 
 // roundSnapshots records netops attempt status in the raw store. The ledger
 // publisher writes the accepted capture after verifying its parent batch.
-type roundSnapshots struct{ *nsnap.Store }
+type roundSnapshots struct {
+	ops.Snapshots
+	shared *nsnap.Fleet
+}
 
-func (roundSnapshots) Merge(_ context.Context, fresh capture.Capture) (capture.Capture, error) {
+func (r roundSnapshots) Merge(ctx context.Context, fresh capture.Capture) (capture.Capture, error) {
+	if r.shared != nil {
+		_, err := r.shared.Merge(ctx, fresh)
+		return fresh, err
+	}
 	return fresh, nil
 }
 
 // collect runs the selected probes and returns only successful sessions.
-func (c *collector) collect(ctx context.Context, targets []device.Device, commands func(string) []string) (workflow.CollectResult, error) {
+func (c *collector) collect(ctx context.Context, targets []device.Device, dims []evidence.Dimension) (workflow.CollectResult, error) {
 	// Refuse before dialing anything when a platform has no credentials:
 	// every device would fail authentication, and be contacted for it.
 	for _, d := range targets {
@@ -186,21 +170,13 @@ func (c *collector) collect(ctx context.Context, targets []device.Device, comman
 	if err != nil {
 		return workflow.CollectResult{}, fmt.Errorf("%w: %w", ErrCollect, err)
 	}
-	most := 0
-	for _, d := range targets {
-		most = max(most, len(commands(d.Platform)))
-	}
-	dims := make([]evidence.Dimension, most)
-	for n := range dims {
-		dims[n] = dimension(n)
-	}
 	rep, err := ops.Collect(ctx, ops.CollectRequest{
-		Devices: targets, Dimensions: dims, Probes: probes{commands: commands},
-		Dialer: dialer, Snapshots: roundSnapshots{c.raw}, Workers: c.workers, Timeout: c.timeout,
+		Devices: targets, Dimensions: dims, Probes: c,
+		Dialer: dialer, Snapshots: roundSnapshots{Snapshots: c.raw, shared: c.shared}, Workers: c.workers, Timeout: c.timeout,
 	})
 	res := workflow.CollectResult{Devices: len(targets)}
 	for _, r := range rep.Results {
-		if r.State == batch.StateSucceeded && answered(r.Value, commands(r.Device.Platform)) {
+		if r.State == batch.StateSucceeded && answered(r.Value, c.ProbeCommands(r.Device, dims)) {
 			res.Collected++
 			res.Captures = append(res.Captures, r.Value)
 		} else {

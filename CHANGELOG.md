@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- 支持 --environment 选择清单和 SSH 参数。在环境模式下，实时命令输出可供其他工具复用，台账保留当次采集证据。
+
 ## v0.4.0（2026-12-01）
 
 - 台账使用 `ledger import/list/rebuild/diff`。原顶层命令在本次版本仍可使用。阈值命中的退出码由 1 调整为 3。
