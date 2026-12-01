@@ -122,9 +122,10 @@ func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error 
 	}
 	if sp.live {
 		v, err := s.r.App.Live(cmd.Context(), targets, sp.dims)
-		if err != nil {
+		if v == nil {
 			return err
 		}
+		a.liveErr = err
 		s.replaceView(v)
 		return nil
 	}

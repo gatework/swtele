@@ -43,6 +43,7 @@ type Env struct {
 }
 
 type app struct {
+	liveErr     error
 	invocation  *ncli.Invocation
 	noSettings  bool
 	offline     bool
@@ -70,6 +71,13 @@ func Run(ctx context.Context, args []string, env Env) int {
 	root.SetOut(env.Stdout)
 	root.SetErr(env.Stderr)
 	err := root.ExecuteContext(ctx)
+	if a.liveErr != nil {
+		if err == nil || errors.Is(err, errFindings) {
+			err = a.liveErr
+		} else {
+			err = errors.Join(err, a.liveErr)
+		}
+	}
 	switch {
 	case err == nil:
 		return ExitOK

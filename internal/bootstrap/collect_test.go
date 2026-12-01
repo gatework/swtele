@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -233,6 +234,11 @@ func TestRefresh(t *testing.T) {
 	}
 	if len(live.Ledger.Devices()) != 1 || live.Ledger.Device("sw1").Interfaces.Get("GE1/0/1") != nil {
 		t.Fatal("live query inherited devices or interfaces from the parent batch")
+	}
+	c.inv = []device.Device{sw1}
+	partial, err := app.Live(t.Context(), v.Ledger.Devices(), dims)
+	if err == nil || !strings.Contains(err.Error(), sw2.Mgmt.String()) || partial == nil || len(partial.Ledger.Devices()) != 1 || partial.Ledger.Device("sw1") == nil {
+		t.Fatalf("mixed live collection: view %v, error %v", partial, err)
 	}
 	fd.own["display cpu-usage"] = ""
 	if _, err := app.Live(t.Context(), one, dims); err == nil {

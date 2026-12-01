@@ -80,11 +80,15 @@ func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidenc
 		pending[h] = d
 	}
 	cr, err := a.Refresher.Refresh(ctx, hosts, dims)
-	if err != nil {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil && len(cr.Captures) == 0 {
 		return nil, err
 	}
-	if len(cr.Failed) > 0 {
-		return nil, fmt.Errorf("workflow: live collection failed for %v", cr.Failed)
+	var failures []error
+	if err != nil {
+		failures = append(failures, err)
 	}
 	current := make([]*swtele.Device, 0, len(hosts))
 	for _, c := range cr.Captures {
@@ -94,7 +98,9 @@ func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidenc
 		}
 		r := a.decodeCapture(ctx, onlineInput(capture.Capture{}, c), nil, &swtele.Device{Identity: target.Identity})
 		if r.err != nil {
-			return nil, fmt.Errorf("workflow: live capture %s: %w", c.Host, r.err)
+			failures = append(failures, fmt.Errorf("workflow: live capture %s: %w", c.Host, r.err))
+			delete(pending, c.Host)
+			continue
 		}
 		required := a.Refresher.Dimensions(target.Identity.Platform)
 		var applicable []evidence.Dimension
@@ -104,15 +110,28 @@ func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidenc
 			}
 		}
 		if len(applicable) == 0 || !r.dev.Coverage.Complete(applicable...) {
-			return nil, fmt.Errorf("workflow: incomplete live coverage for %s", c.Host)
+			failures = append(failures, fmt.Errorf("workflow: incomplete live coverage for %s", c.Host))
+			delete(pending, c.Host)
+			continue
 		}
 		delete(pending, c.Host)
 		current = append(current, r.dev)
 	}
-	if len(pending) > 0 || len(current) == 0 {
-		return nil, fmt.Errorf("workflow: missing live captures: %w", ErrNoCaptures)
+	missing := slices.Clone(cr.Failed)
+	for host := range pending {
+		missing = append(missing, host.String())
 	}
-	return publishedView(ledger.Manifest{Batch: "live", At: a.now()}, nil, current), nil
+	slices.Sort(missing)
+	if len(missing) > 0 {
+		failures = append(failures, fmt.Errorf("workflow: missing live captures for %v", slices.Compact(missing)))
+	}
+	if len(current) == 0 {
+		return nil, errors.Join(append(failures, ErrNoCaptures)...)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return publishedView(ledger.Manifest{Batch: "live", At: a.now()}, nil, current), errors.Join(failures...)
 }
 
 // Refresh collects req.Dims of the stale req.Devices again and saves the
