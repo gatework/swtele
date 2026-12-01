@@ -109,13 +109,13 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 
 ## 存储
 
-- `~/.local/share/gatework/swtele/ledger/<批次>/{manifest.json,devices/<ip>.json}` 与 `ledger/LATEST`，均为原子写。
+- `~/.local/share/gatework/swtele/latest/ledger/<批次>/{manifest.json,devices/<ip>.json}` 与 `ledger/LATEST`，均为原子写。
 - 830 台设备的批次约 300 MB，主要是 MAC 表。查询时全量加载，约 2 秒。
 - 增长类规则会自动比较上一批次。
 
 ## 配置叠加
 
-- `import --configs <备份目录>`，或配置项 `configs`，按文件名中的管理地址匹配设备。
+- `ledger import --configs <备份目录>`，或配置项 `configs`，按文件名中的管理地址匹配设备。
 - 解析使用 netops `config.Comware()` / `config.Cisco()`，结果写入 `Device.Config`，即配置意图：端口模式、PVID、允许 VLAN、shutdown、聚合组、VRF、地址、STP 边缘口与 BPDU 保护、vPC、VLAN、STP 全局、IRF 优先级、MAD BFD、静态路由。
 - 意图与运行态分开存放。漂移由 `config.*` 规则报告。
 - NX-OS 端口默认的管理状态随版本和 `system default switchport shutdown` 而变，所以只认明确写出的 shutdown / no shutdown。
@@ -128,10 +128,12 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 
 ## 在线采集与定时巡检
 
+- 采集、已有台账查询、采集状态、导入与重建共用 `--select` 和 `--exclude`。排除条件优先，先限定管理地址，再用清单、系统型号和已验证回显主机名匹配身份。首次导入可以在解码后筛选系统字段。按范围导入的批次记录选中的源地址，重建仍使用该范围。
 - `swtele collect [选择器]` 经 net-connector 和 netops `ops.Collect` 执行所选设备的采集清单。首次以成功设备建批，以后从最新台账派生。成功设备的本轮回显写入 `raw/`，未选设备和失败设备保留父批事实和采集时间。清单的 `refreshed.hosts` 和 `refreshed.failed` 记录本轮结果。
-- 局部刷新从原快照目录或原始缓存读取父批回显，核对设备输入摘要后替换本次执行的命令。旧批次通过重新解码核对运行态。无法核验的设备沿用父批记录。使用 `--max-age` 时，所需维度都完整且有时限内的观测时间才会跳过采集。
+- 局部刷新从原快照目录或原始缓存读取父批回显，核对设备输入摘要后替换本次执行的命令。旧批次通过重新解码核对运行态。查询加 `--collect` 时，无法核验父批的设备仅用本次回显建立记录。当前视图包含本次采集所得，以及 `--collect --max-age` 明确允许复用的观测。设备失败或维度缺失在回执中单独标记。
+- 查询仅在实际联系设备时向 stderr 汇总刷新进度。`--quiet` 和 JSON 输出隐藏进度与成功摘要，沿用旧数据的告警仍可见。`--verbose` 可列出本次成功刷新的设备。
 - 所有写入先核对采集开始时的最新批次，写完设备、指标与清单后切换 `LATEST`。两个任务同时从同一父批出发时，后发布的任务会收到冲突，可基于最新批次重试。
-- 对在线批次运行 `rebuild` 时，按清单逐台核验并重放回显。任一设备输入无法复原时会报告失败并保留当前批次。
+- 对在线批次运行 `ledger rebuild` 时，按清单逐台核验并重放回显。任一设备输入无法复原时会报告失败并保留当前批次。
 - 凭据来自 `~/.gatework/.env` 中的 `NC_DEVICE_USERNAME` / `NC_DEVICE_PASSWORD`。
 - 采集清单只含语料采集时已被全网设备接受的命令。已能解码、但未经实机验证的 `display version` / `show version` 需要 `extra_commands: true` 才会采集。
 - `swtele watch`：用 netops `job` 按计划（`schedule` 或 `--every`）采集，用全网拓扑评估本轮成功设备。高危发现与终端迁移作为 netops 事件写入 `events_file`，运行记录保存在 `runs/`。

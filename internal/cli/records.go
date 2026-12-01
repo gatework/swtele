@@ -72,7 +72,7 @@ func (a *app) diffCmd() *cobra.Command {
 	var o outFlags
 	cmd := &cobra.Command{
 		Use: "diff [旧批次] [新批次]", Aliases: []string{"变化"}, Short: shortDiff, Args: cobra.MaximumNArgs(2),
-		Example: "  swtele diff                 # 最新批次与上一批次\n  swtele diff --kind port_state --kind neighbor",
+		Example: "  swtele ledger diff                 # 最新批次与上一批次\n  swtele ledger diff --kind port_state --kind neighbor",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			r, err := a.load(cmd.Context())
 			if err != nil {

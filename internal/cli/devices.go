@@ -170,7 +170,12 @@ func (a *app) scores(cmd *cobra.Command, s *session) (map[*swtele.Device]int, ma
 
 func (a *app) deviceCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use: "device <选择器...>", Aliases: []string{"设备"}, Short: shortDevice, Args: cobra.MinimumNArgs(1),
+		Use: "device <选择器...>", Aliases: []string{"设备"}, Short: shortDevice, Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 && !cmd.Flags().Changed("select") && !cmd.Flags().Changed("exclude") {
+				return invalid("请提供设备名称、管理地址或 --select")
+			}
+			return nil
+		},
 		Example: "  swtele device SW01\n  swtele device 192.0.2.1",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := a.session(cmd, args, true)

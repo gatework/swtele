@@ -168,10 +168,24 @@ func (a *app) findingsCmd(use, alias, short string, fixed []string, example stri
 			if err != nil {
 				return err
 			}
-			fs, err := a.selectFindings(cmd, s, &f)
+			floor, err := parseSeverity(f.severity)
 			if err != nil {
 				return err
 			}
+			threshold, err := parseSeverity(a.failOn)
+			if err != nil {
+				return err
+			}
+			all := f
+			if threshold != assess.SeverityUnset && threshold < floor {
+				all.severity = a.failOn
+			}
+			fs, err := a.selectFindings(cmd, s, &all)
+			if err != nil {
+				return err
+			}
+			a.thresholdHit = threshold != assess.SeverityUnset && slices.ContainsFunc(fs, func(x assess.Finding) bool { return x.Severity >= threshold })
+			fs = slices.DeleteFunc(fs, func(x assess.Finding) bool { return x.Severity < floor })
 			if f.detail {
 				t := &report.Table{Columns: []string{"级别", "设备", "对象", "问题", "说明", "规则"}}
 				for _, x := range fs {
@@ -184,6 +198,7 @@ func (a *app) findingsCmd(use, alias, short string, fixed []string, example stri
 				fmt.Sprintf("共 %d 条发现；--detail 查看明细，--rule 规则前缀 限定范围", len(fs)), s.dataNote())
 		},
 	}
+	cmd.Flags().StringVar(&a.failOn, "fail-on", "", "存在达到该严重级的发现时返回 3")
 	f.add(cmd, len(fixed) > 0)
 	o.add(cmd, 200)
 	return cmd

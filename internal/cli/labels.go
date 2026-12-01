@@ -46,7 +46,8 @@ var roleText = map[topology.Role]string{
 }
 
 var linkText = map[topology.State]string{
-	topology.Confirmed: "双向确认", topology.OneWay: "单向", topology.Shared: "共享网段", topology.Unmanaged: "非受管邻居",
+	topology.Unobserved: "对端未观测",
+	topology.Confirmed:  "双向确认", topology.OneWay: "单向", topology.Shared: "共享网段", topology.Unmanaged: "非受管邻居",
 }
 
 var duplexText = map[swtele.Duplex]string{swtele.DuplexFull: "全双工", swtele.DuplexHalf: "半双工", swtele.DuplexAuto: "自协商"}

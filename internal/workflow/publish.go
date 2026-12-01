@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"time"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -29,7 +33,7 @@ func (a *App) latest(ctx context.Context) (string, error) {
 
 // Collect replaces the devices with usable answers in this round. Other
 // devices of the latest batch remain available for fleet-wide analysis.
-func (a *App) Collect(ctx context.Context, selectors []string, cfg Configs) (CollectResult, ImportResult, error) {
+func (a *App) Collect(ctx context.Context, selection device.Selector, cfg Configs, events CollectionEvents) (CollectResult, ImportResult, error) {
 	if a.Collector == nil {
 		return CollectResult{}, ImportResult{}, ErrNoCollector
 	}
@@ -46,15 +50,17 @@ func (a *App) Collect(ctx context.Context, selectors []string, cfg Configs) (Col
 		}
 		m.Source = parent.Source
 	}
-	cr, err := a.Collector.Collect(ctx, selectors)
+	cr, err := a.Collector.Collect(ctx, selection, previous, events)
 	if err != nil {
 		return cr, ImportResult{}, fmt.Errorf("workflow: %w", err)
 	}
 	m.Failed = slices.Clone(cr.Failed)
+	m.Receipts = cr.Receipts
 	results := make([]decoded, 0, len(cr.Captures))
 	inputs := make([]capture.Capture, 0, len(cr.Captures))
 	captures := cr.Captures
 	cr.Captures = nil
+	rcByHost := receiptIndex(cr.Receipts)
 	for _, fresh := range captures {
 		c := onlineInput(capture.Capture{}, fresh)
 		var old *swtele.Device
@@ -66,12 +72,25 @@ func (a *App) Collect(ctx context.Context, selectors []string, cfg Configs) (Col
 			r.err = ErrNoCaptures
 		}
 		results = append(results, r)
+		if rc := rcByHost[c.Host]; r.err != nil && rc != nil && rc.Failure == "" {
+			rc.Failure = failure.CodeIncomplete
+		}
 		if r.err == nil {
+			if rc := rcByHost[c.Host]; rc != nil && !parsedReceipt(rc, r.dev) {
+				cr.Partial = append(cr.Partial, c.Host.String())
+			}
 			inputs = append(inputs, c)
 		}
 	}
+	slices.Sort(cr.Partial)
+	cr.Partial = slices.Compact(cr.Partial)
 	ir, err := a.publish(ctx, expected, m, results, inputs, previous)
 	cr.Collected = ir.Decoded
+	for i, rc := range cr.Receipts {
+		if rc.Source == cache.SourceCollected && ir.Manifest.Refreshed != nil {
+			_, cr.Receipts[i].Stored = slices.BinarySearch(ir.Manifest.Refreshed.Hosts, rc.Device.Mgmt.String())
+		}
+	}
 	cr.Failed = slices.Concat(ir.Failed, ir.Unsupported)
 	slices.Sort(cr.Failed)
 	return cr, ir.ImportResult, err
@@ -79,7 +98,7 @@ func (a *App) Collect(ctx context.Context, selectors []string, cfg Configs) (Col
 
 // Rebuild replays an offline source. Online batches span the original
 // source and the raw cache, so replay their recorded fleet and inputs.
-func (a *App) Rebuild(ctx context.Context, v *View, cache Source, cfg Configs) (ImportResult, error) {
+func (a *App) Rebuild(ctx context.Context, v *View, cache Source, cfg Configs, sel device.Selector) (ImportResult, error) {
 	m := v.Manifest
 	if m.Refreshed == nil && m.Parent == "" && m.ReplayedFrom == "" {
 		if a.OpenSource == nil {
@@ -89,7 +108,7 @@ func (a *App) Rebuild(ctx context.Context, v *View, cache Source, cfg Configs) (
 		if err != nil {
 			return ImportResult{}, fmt.Errorf("workflow: %w", err)
 		}
-		return a.Import(ctx, src, cfg)
+		return a.importSource(ctx, src, cfg, sel, m.SourceHosts)
 	}
 	expected, err := a.latest(ctx)
 	if err != nil {
@@ -97,7 +116,7 @@ func (a *App) Rebuild(ctx context.Context, v *View, cache Source, cfg Configs) (
 	}
 	sources := a.parentSources(m.Source, cache)
 	var results []decoded
-	for _, d := range v.Ledger.Devices() {
+	for _, d := range v.Ledger.Select(sel) {
 		h := d.Identity.Mgmt.String()
 		input, ok := a.parentInput(ctx, d, m.Inputs[h], sources)
 		if err := ctx.Err(); err != nil {
@@ -112,7 +131,14 @@ func (a *App) Rebuild(ctx context.Context, v *View, cache Source, cfg Configs) (
 		}
 		results = append(results, r)
 	}
-	out, err := a.publish(ctx, expected, ledger.Manifest{Source: m.Source, ReplayedFrom: m.Batch, Failed: m.Failed}, results, nil, nil)
+	failed := m.Failed
+	if !sel.Empty() {
+		failed = slices.DeleteFunc(slices.Clone(failed), func(raw string) bool {
+			h, err := netip.ParseAddr(raw)
+			return err != nil || !v.Ledger.AddressOwner(h).Matches(sel, a.sourceIdentity(h))
+		})
+	}
+	out, err := a.publish(ctx, expected, ledger.Manifest{Source: m.Source, ReplayedFrom: m.Batch, Failed: failed}, results, nil, nil)
 	return out.ImportResult, err
 }
 

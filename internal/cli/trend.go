@@ -71,6 +71,7 @@ func (a *app) trendCmd() *cobra.Command {
 			return a.emit(&o, metricText[m]+"趋势", t, rows, append(notes, s.dataNote())...)
 		},
 	}
+	cmd.Flags().StringArray("select", nil, "包含匹配设备，可重复")
 	cmd.Flags().StringVar(&metric, "metric", "crc", flagMetric)
 	cmd.Flags().StringVar(&port, "port", "", flagPort)
 	cmd.Flags().IntVar(&batches, "batches", 10, flagBatches)

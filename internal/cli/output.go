@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,7 +12,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/cache"
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/report"
 	"github.com/gatework/netops/term"
 
@@ -60,7 +64,7 @@ func (a *app) emit(o *outFlags, title string, t *report.Table, data any, notes .
 	}
 	switch format {
 	case "json":
-		return a.invocation.WriteResult(data, nil)
+		return a.invocation.WriteResult(data, a.evidence)
 	case "csv":
 		return report.CSV(a.out(), shown)
 	case "markdown", "md":
@@ -140,32 +144,145 @@ type session struct {
 	q    query.Context
 	// selected is true when selectors narrowed the fleet.
 	selected bool
+	origin   string
+}
+
+func deviceSelection(cmd *cobra.Command, args []string) (device.Selector, error) {
+	if len(args) == 0 {
+		return ncli.DeviceSelector(cmd)
+	}
+	if cmd.Flags().Changed("select") {
+		return device.Selector{}, invalid("请使用 --select 或位置设备选择器中的一种")
+	}
+	for _, arg := range args {
+		if err := cmd.Flags().Set("select", arg); err != nil {
+			return device.Selector{}, err
+		}
+	}
+	return ncli.DeviceSelector(cmd)
 }
 
 // session opens the batch and selects devices with the netops selector
 // expressions of args (all devices without one).
 func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*session, error) {
-	v, r, err := a.view(cmd.Context(), withPrev)
+	sel, err := deviceSelection(cmd, args)
 	if err != nil {
 		return nil, err
 	}
-	sel, err := device.ParseSelector(args...)
+	r, err := a.load(cmd.Context())
 	if err != nil {
-		return nil, invalid("无效的设备选择器：%w", err)
-	}
-	s := &session{v: v, r: r, clk: clock{loc: r.Location}, devs: v.Ledger.Select(sel), selected: len(args) > 0,
-		q: query.Context{Ledger: v.Ledger, Graph: v.Graph, Prev: v.Prev}}
-	if len(s.devs) == 0 {
-		return nil, fmt.Errorf("台账中没有设备匹配：%s", strings.Join(args, " "))
-	}
-	if err := a.applyRefresh(cmd, s, cmd.Flags().Args()); err != nil {
 		return nil, err
 	}
+	sp := a.refresh[cmd]
+	var v *workflow.View
+	origin := "已保存台账"
+	switch {
+	case sp != nil && sp.on:
+		if !a.quiet && !a.json {
+			fmt.Fprintln(cmd.ErrOrStderr(), "正在读取设备清单与最近台账…")
+		}
+		v, err = r.App.CollectionBase(cmd.Context(), withPrev)
+		origin = "采集请求"
+	case a.snapshot != "":
+		var source workflow.Source
+		source, err = bootstrap.Source(a.snapshot)
+		if err == nil {
+			v, err = r.App.ReadSnapshot(cmd.Context(), source, sel)
+		}
+		origin = "快照文件"
+	default:
+		v, err = r.App.Open(cmd.Context(), a.batch, withPrev)
+	}
+	if err != nil {
+		return nil, friendly(err)
+	}
+	s := &session{r: r, v: v, clk: clock{loc: r.Location}, selected: !sel.Empty(), origin: origin}
+	if sp != nil && sp.on {
+		v, err = a.acquire(cmd, s, sp, sel)
+		if err != nil {
+			return nil, err
+		}
+		s.devs = v.Ledger.Devices()
+	} else {
+		s.devs = v.Ledger.Select(sel)
+		if err := a.storedEvidence(cmd, s, sp, sel); err != nil {
+			return nil, err
+		}
+		if s.selected && (cmd.Name() == "locate" || cmd.Name() == "path" || cmd.Flags().Changed("exclude")) {
+			v = v.ForDevices(s.devs, nil)
+		}
+	}
+	s.v, s.q = v, query.Context{Ledger: v.Ledger, Graph: v.Graph, Prev: v.Prev}
 	return s, nil
+}
+
+func (s *session) unavailable(sel device.Selector) []string {
+	var unavailable []string
+	for _, host := range s.v.Manifest.Failed {
+		h, err := netip.ParseAddr(host)
+		if err != nil {
+			continue
+		}
+		id := device.Device{Mgmt: h}
+		if s.r.App.Inventory != nil {
+			if named, ok := s.r.App.Inventory.Lookup(h); ok {
+				id = named
+			}
+		}
+		if d := s.v.Ledger.AddressOwner(h); d.Matches(sel, id) {
+			unavailable = append(unavailable, host)
+		}
+	}
+	return unavailable
+}
+
+func (a *app) storedEvidence(cmd *cobra.Command, s *session, sp *refreshSpec, sel device.Selector) error {
+	var receipts []cache.Receipt
+	var uncovered int
+	var dims []evidence.Dimension
+	if sp != nil {
+		dims = sp.dims
+	}
+	for _, d := range s.devs {
+		rc := workflow.StoredReceipt(d, cache.SourceStored, s.r.App.QueryDimensions(d, dims))
+		for _, dimension := range rc.Dimensions {
+			if dimension.Status == evidence.StatusPartial || dimension.Status == evidence.StatusFailed || dimension.Status == evidence.StatusNotRequested {
+				uncovered++
+				break
+			}
+		}
+		receipts = append(receipts, rc)
+	}
+	if uncovered > 0 {
+		a.incomplete = true
+		if !a.quiet && !a.json {
+			fmt.Fprintf(cmd.ErrOrStderr(), "%d 台设备的所需维度缺少完整观测\n", uncovered)
+		}
+	}
+	unavailable := s.unavailable(sel)
+	if len(unavailable) > 0 {
+		a.incomplete = true
+		if !a.quiet && !a.json {
+			fmt.Fprintf(cmd.ErrOrStderr(), "最近批次有 %d 台设备采集失败，可用观测时间见结果\n", len(unavailable))
+		}
+	}
+	a.evidence = struct {
+		Batch    string          `json:"batch"`
+		Source   string          `json:"source"`
+		Failed   []string        `json:"failed,omitempty"`
+		Receipts []cache.Receipt `json:"receipts"`
+	}{s.v.Manifest.Batch, s.v.Manifest.Source, unavailable, receipts}
+	if len(s.devs) == 0 && len(unavailable) == 0 {
+		return fmt.Errorf("台账中没有设备匹配：%s", sel.String())
+	}
+	return nil
 }
 
 // dataNote tells which batch and observation time a result comes from.
 func (s *session) dataNote() string {
+	if len(s.devs) == 0 {
+		return "没有可用于本次分析的设备观测"
+	}
 	first, last := time.Time{}, time.Time{}
 	for _, d := range s.devs {
 		if first.IsZero() || d.Observed.Before(first) {
@@ -179,7 +296,11 @@ func (s *session) dataNote() string {
 	if last.Sub(first) > time.Minute {
 		at += " ～ " + s.clk.time(last)
 	}
-	return fmt.Sprintf("数据：批次 %s，采集于 %s（%s）", s.v.Ledger.Batch, at, s.clk.zone())
+	batch := s.v.Ledger.Batch
+	if batch == "" {
+		batch = "尚未保存"
+	}
+	return fmt.Sprintf("数据：%s，批次 %s，采集于 %s（%s）", s.origin, batch, at, s.clk.zone())
 }
 
 // matched is the "匹配 N / 共 M" footer.

@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/report"
 
 	"github.com/gatework/swtele"
@@ -23,7 +24,7 @@ func (a *app) assetsCmd() *cobra.Command {
 			"  swtele assets software site=hq        # 软件版本分布（配置 lifecycle 后含合规）\n" +
 			"  swtele assets hardware --format csv   # 型号分布",
 	}
-	cmd.AddCommand(a.assetOpticsCmd(), a.assetSoftwareCmd(), a.assetHardwareCmd())
+	cmd.AddCommand(a.refreshable(a.assetOpticsCmd(), dimsOptics), a.refreshable(a.assetSoftwareCmd(), []evidence.Dimension{swtele.DimSystem}), a.refreshable(a.assetHardwareCmd(), []evidence.Dimension{swtele.DimSystem}))
 	return cmd
 }
 

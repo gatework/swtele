@@ -15,9 +15,11 @@ import (
 	"time"
 
 	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/lifecycle"
 
 	"github.com/gatework/swtele"
@@ -80,8 +82,16 @@ type History interface {
 
 // Collector returns captures from the selected devices in this invocation.
 type Collector interface {
-	Collect(ctx context.Context, selectors []string) (CollectResult, error)
+	Collect(ctx context.Context, selection device.Selector, parent *ledger.Ledger, events CollectionEvents) (CollectResult, error)
 	Source() Source
+}
+
+// CollectionEvents observes the selected targets and the outcome of each
+// device session before decoding and publishing the ledger.
+type CollectionEvents struct {
+	Targets  func(int)
+	Started  func(netip.Addr)
+	Finished func(netip.Addr, bool)
 }
 
 // CollectResult summarizes a collection.
@@ -90,6 +100,67 @@ type CollectResult struct {
 	Devices   int               `json:"devices"`
 	Collected int               `json:"collected"`
 	Failed    []string          `json:"failed,omitempty"`
+	Partial   []string          `json:"partial,omitempty"`
+	Receipts  []cache.Receipt   `json:"receipts,omitempty"`
+}
+
+// StoredReceipt records the covered dimensions of an existing observation.
+func StoredReceipt(d *swtele.Device, source cache.Source, dims []evidence.Dimension) cache.Receipt {
+	r := cache.Receipt{Device: d.Identity, Source: source, Stored: true}
+	if len(dims) == 0 {
+		dims = d.Coverage.Dimensions()
+	}
+	for _, dim := range dims {
+		r.Dimensions = append(r.Dimensions, cache.DimensionReceipt{Dimension: dim, Status: d.Coverage.Status(dim), Source: source, ObservedAt: d.Collected[dim]})
+	}
+	return r
+}
+
+// parsedReceipt reconciles device command outcomes with the decoder's assessment
+// of their contents. A CLI can reject a command even if its transport succeeded.
+func parsedReceipt(r *cache.Receipt, d *swtele.Device) bool {
+	complete := r.Failure == ""
+	for i, dim := range r.Dimensions {
+		if dim.Status == evidence.StatusUnsupported {
+			continue
+		}
+		status := evidence.Worse(dim.Status, d.Coverage.Status(dim.Dimension))
+		r.Dimensions[i].Status = status
+		if !status.Complete() {
+			complete = false
+		}
+	}
+	if !complete && r.Failure == "" {
+		r.Failure = failure.CodeIncomplete
+	}
+	return complete
+}
+
+func receiptIndex(receipts []cache.Receipt) map[netip.Addr]*cache.Receipt {
+	index := make(map[netip.Addr]*cache.Receipt, len(receipts))
+	for i, r := range receipts {
+		index[r.Device.Mgmt] = &receipts[i]
+	}
+	return index
+}
+
+// QueryDimensions intersects a query's requirements with this platform's profile.
+// For an unknown platform, use the named request or the dimensions present.
+func (a *App) QueryDimensions(d *swtele.Device, requested []evidence.Dimension) []evidence.Dimension {
+	var supported []evidence.Dimension
+	switch {
+	case a.Refresher != nil:
+		supported = a.Refresher.Dimensions(d.Identity.Platform)
+	case a.Dimensions != nil:
+		supported = a.Dimensions(d.Identity.Platform)
+	}
+	if len(supported) == 0 {
+		supported = d.Coverage.Dimensions()
+	}
+	if len(requested) == 0 {
+		return supported
+	}
+	return slices.DeleteFunc(slices.Clone(supported), func(dim evidence.Dimension) bool { return !slices.Contains(requested, dim) })
 }
 
 // ErrNoCollector reports online collection without its configuration.
@@ -102,10 +173,11 @@ type App struct {
 	// Keep is how long an endpoint unseen stays in the history.
 	Keep time.Duration
 	// Retain is how many batches to keep (0 keeps all).
-	Retain    int
-	Decoder   Decoder
-	Inventory Inventory
-	Collector Collector
+	Retain     int
+	Dimensions func(string) []evidence.Dimension
+	Decoder    Decoder
+	Inventory  Inventory
+	Collector  Collector
 	// Refresher collects some dimensions again, nil without online
 	// collection; OpenSource reopens a batch's import source by name.
 	Refresher  Refresher
@@ -128,20 +200,10 @@ type ImportResult struct {
 	Moves     []locate.Move `json:"moves,omitempty"`
 }
 
-// Import decodes every capture of src into a new batch. When cfg is not
-// nil, each device's configuration backup is overlaid as its intent.
-func (a *App) Import(ctx context.Context, src Source, cfg Configs) (ImportResult, error) {
-	expected, err := a.latest(ctx)
-	if err != nil {
-		return ImportResult{}, err
-	}
-	hosts, err := src.Hosts(ctx)
-	if err != nil {
-		return ImportResult{}, fmt.Errorf("workflow: %w", err)
-	}
-	results := a.decodeAll(ctx, src, cfg, hosts)
-	out, err := a.publish(ctx, expected, ledger.Manifest{Source: src.Name()}, results, nil, nil)
-	return out.ImportResult, err
+// Import decodes a source into a new batch. A scoped import records the exact
+// source addresses it admitted so later rebuilds retain the same fleet.
+func (a *App) Import(ctx context.Context, src Source, cfg Configs, sel device.Selector) (ImportResult, error) {
+	return a.importSource(ctx, src, cfg, sel, nil)
 }
 
 // Changes compares two batches ("" for the latest and the one before it).
@@ -255,6 +317,44 @@ func (a *App) Open(ctx context.Context, batch string, withPrev bool) (*View, err
 	return v, nil
 }
 
+// CollectionBase opens the latest ledger or an empty first batch.
+func (a *App) CollectionBase(ctx context.Context, withPrev bool) (*View, error) {
+	v, err := a.Open(ctx, "", withPrev)
+	if !errors.Is(err, ledger.ErrNoBatch) {
+		return v, err
+	}
+	l := ledger.New("", a.now().UTC(), nil)
+	return &View{Ledger: l, Graph: topology.Build(l), withPrev: withPrev}, nil
+}
+
+// ReadSnapshot decodes an external snapshot in memory, preserving the source observation times.
+func (a *App) ReadSnapshot(ctx context.Context, src Source, sel device.Selector) (*View, error) {
+	hosts, err := src.Hosts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	m := ledger.Manifest{Source: src.Name(), Batch: "snapshot"}
+	var devs []*swtele.Device
+	for _, r := range a.decodeSelected(ctx, src, nil, hosts, sel) {
+		if r.err != nil {
+			m.Failed = append(m.Failed, r.host.String())
+			continue
+		}
+		devs = append(devs, r.dev)
+		if r.dev.Observed.After(m.At) {
+			m.At = r.dev.Observed
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(devs) == 0 {
+		return nil, ErrNoCaptures
+	}
+	l := ledger.New(m.Batch, m.At, devs)
+	return &View{Manifest: m, Ledger: l, Graph: topology.Build(l)}, nil
+}
+
 // Device returns the device matching query.
 func (v *View) Device(query string) (*swtele.Device, error) {
 	if d := v.Ledger.Device(query); d != nil {
@@ -343,6 +443,37 @@ func (v *View) Assess(ctx context.Context, policy assess.Policy, keep func(*swte
 	return out, nil
 }
 
+func (a *App) importSource(ctx context.Context, src Source, cfg Configs, sel device.Selector, recorded []string) (ImportResult, error) {
+	expected, err := a.latest(ctx)
+	if err != nil {
+		return ImportResult{}, err
+	}
+	var hosts []netip.Addr
+	if recorded == nil {
+		hosts, err = src.Hosts(ctx)
+		if err != nil {
+			return ImportResult{}, fmt.Errorf("workflow: %w", err)
+		}
+	} else {
+		for _, raw := range recorded {
+			h, err := netip.ParseAddr(raw)
+			if err != nil {
+				return ImportResult{}, fmt.Errorf("workflow: %w", err)
+			}
+			hosts = append(hosts, h)
+		}
+	}
+	results := a.decodeSelected(ctx, src, cfg, hosts, sel)
+	m := ledger.Manifest{Source: src.Name()}
+	if !sel.Empty() || recorded != nil {
+		for _, r := range results {
+			m.SourceHosts = append(m.SourceHosts, r.host.String())
+		}
+	}
+	out, err := a.publish(ctx, expected, m, results, nil, nil)
+	return out.ImportResult, err
+}
+
 func (a *App) now() time.Time {
 	if a.Now != nil {
 		return a.Now()
@@ -356,6 +487,29 @@ type decoded struct {
 	err   error
 	input evidence.Digest
 	macAt time.Time
+}
+
+func (a *App) sourceIdentity(addr netip.Addr) device.Device {
+	if a.Inventory != nil {
+		if d, ok := a.Inventory.Lookup(addr); ok {
+			return d
+		}
+	}
+	return device.Device{ID: addr.String(), Mgmt: addr}
+}
+
+func (a *App) decodeSelected(ctx context.Context, src Source, cfg Configs, hosts []netip.Addr, sel device.Selector) []decoded {
+	if sel.Empty() {
+		return a.decodeAll(ctx, src, cfg, hosts)
+	}
+	wanted := make([]netip.Addr, 0, len(hosts))
+	for _, h := range hosts {
+		if sel.MayMatchKnown(a.sourceIdentity(h)) {
+			wanted = append(wanted, h)
+		}
+	}
+	results := a.decodeAll(ctx, src, cfg, wanted)
+	return slices.DeleteFunc(results, func(r decoded) bool { return !r.dev.Matches(sel, a.sourceIdentity(r.host)) })
 }
 
 // decodeAll decodes the captures of hosts concurrently, overlaying their

@@ -9,8 +9,10 @@ const (
 	longRoot  = `swtele 解析设备运行态回显（及配置），为每台设备建立厂商无关的台账，
 并在全网台账上做 IP/MAC 定位、拓扑、光模块质量、错包增长、抖动与风险评估。
 
-数据目录：~/.local/share/gatework/swtele（台账批次为 JSON 文件）
+采集目录：~/.local/share/gatework/swtele/latest（含原始回显和台账批次）
 配置文件：~/.gatework/swtele.yml（可选）`
+
+	rootExamples = "  swtele collect --select site=hq\n  swtele health --severity high\n  swtele locate 192.0.2.10"
 
 	flagConfig  = "配置文件路径（默认 ~/.gatework/swtele.yml）"
 	flagBatch   = "台账批次（默认最新）"
@@ -51,8 +53,13 @@ const (
 	shortAssetSoftware = "软件版本分布；配置 lifecycle 策略后判定合规"
 	shortAssetHardware = "硬件型号分布"
 	flagNonCompliant   = "只看版本不合规的设备（需配置 lifecycle）"
-	flagRefresh        = "先在线采集本分析所需的命令（只采选中设备及相关设备），合并为新批次再分析"
-	flagMaxAge         = "只刷新数据早于该时长的设备，如 15m、2h（隐含 --refresh）"
+	flagQuiet          = "隐藏采集进度和成功摘要"
+	flagParallel       = "同时采集的设备数（默认取设置 parallel）"
+	flagRefreshVerbose = "列出本次查询成功采集的设备"
+	msgRefreshBatch    = "已采集 %d 台，生成批次 %s"
+	msgRefreshReused   = "，%d 台数据仍在有效期内"
+	msgRefreshTargets  = "已更新设备：%s\n"
+	msgRefreshFailed   = "%d 台采集失败，缺少本次证据：%s\n"
 	shortTrend         = "指标趋势：错包、丢包、利用率、收光、CPU、内存、温度跨批次变化"
 	flagMetric         = "指标：crc、errors、discards、util、rx、cpu、mem、temp"
 	flagBatches        = "最近多少个批次"
@@ -114,7 +121,7 @@ const (
 	flagNew             = "只看较上一批次新增的发现"
 	flagResolved        = "只看较上一批次已消失的发现"
 	flagHops            = "同时显示 N 跳内的邻居设备"
-	flagLinkState       = "链路状态：confirmed、one-way、shared、unmanaged"
+	flagLinkState       = "链路状态：confirmed、one-way、shared、unmanaged、unobserved"
 	flagMismatch        = "两端不一致的项：speed、duplex、mtu、pvid、vlans"
 	flagAnyMismatch     = "两端有任何不一致的链路"
 	flagExactOnly       = "只输出精确定位到接入口的结果"

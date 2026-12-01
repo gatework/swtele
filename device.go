@@ -1,8 +1,10 @@
 package swtele
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/gatework/netops/device"
@@ -78,6 +80,43 @@ func (d *Device) Name() string {
 		return d.System.Hostname
 	}
 	return d.Identity.Mgmt.String()
+}
+
+// SelectionIdentity fills missing inventory attributes from this device's recorded observations.
+func (d *Device) SelectionIdentity(id device.Device) device.Device {
+	if d == nil {
+		return id
+	}
+	old := d.Identity
+	id.ID = cmp.Or(id.ID, old.ID, old.Mgmt.String())
+	if !id.Mgmt.IsValid() {
+		id.Mgmt = old.Mgmt
+	}
+	id.Name = cmp.Or(id.Name, old.Name, d.System.Hostname)
+	id.Platform = cmp.Or(id.Platform, old.Platform)
+	id.Vendor = cmp.Or(id.Vendor, old.Vendor)
+	id.Model = cmp.Or(id.Model, old.Model, d.System.Model)
+	id.Site = cmp.Or(id.Site, old.Site)
+	id.Role = cmp.Or(id.Role, old.Role)
+	if len(old.Labels) > 0 {
+		labels := maps.Clone(old.Labels)
+		maps.Copy(labels, id.Labels)
+		id.Labels = labels
+	}
+	return id
+}
+
+// Matches applies the same exclusion to the inventory name, observed hostname and backed-up hostname.
+func (d *Device) Matches(sel device.Selector, id device.Device, aliases ...string) bool {
+	if d == nil {
+		return sel.MatchNames(id, aliases...)
+	}
+	var configured string
+	if d.Config != nil {
+		configured = d.Config.Hostname
+	}
+	names := append([]string{d.Identity.Name, d.System.Hostname, configured}, aliases...)
+	return sel.MatchNames(d.SelectionIdentity(id), names...)
 }
 
 // Observe records the status of a dimension, keeping the worse one when

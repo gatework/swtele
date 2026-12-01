@@ -4,6 +4,7 @@
 package bootstrap
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -16,10 +17,12 @@ import (
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/event"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/lifecycle"
 	"github.com/gatework/netops/notify"
 	"github.com/gatework/netops/secret"
+	nstore "github.com/gatework/netops/store"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/backup"
@@ -39,7 +42,7 @@ const App = "swtele"
 
 // Config is ~/.gatework/swtele.yml. Every field is optional.
 type Config struct {
-	// DataDir overrides ~/.local/share/gatework/swtele.
+	// DataDir overrides the tool's current collection directory.
 	DataDir string `yaml:"data_dir"`
 	// Timezone is the zone of device clocks that print no offset, as a
 	// fixed offset in hours (default 8).
@@ -65,7 +68,8 @@ type Config struct {
 	// commands. Credentials come from NC_DEVICE_USERNAME/PASSWORD (or the
 	// platform-specific NC_<PLATFORM>_* variables) in ~/.gatework/.env.
 	SSH           SSH    `yaml:"ssh"`
-	Workers       int    `yaml:"workers"`
+	Parallel      int    `yaml:"parallel,omitempty"`
+	Workers       int    `yaml:"workers,omitempty"` // Older settings files.
 	DeviceTimeout string `yaml:"device_timeout"`
 	ExtraCommands bool   `yaml:"extra_commands"`
 	// Lifecycle is a netops lifecycle policy file: target and minimum
@@ -114,11 +118,12 @@ type Resources struct {
 
 // Load reads the configuration and wires the workflow.
 func Load(ctx context.Context, env nboot.Env, explicit string) (*Resources, error) {
-	return LoadSettings(ctx, env, explicit, "", false)
+	return LoadSettings(ctx, env, explicit, "", false, 0)
 }
 
-// LoadSettings wires resources with optional settings discovery.
-func LoadSettings(ctx context.Context, env nboot.Env, explicit, envFile string, disabled bool) (*Resources, error) {
+// LoadSettings wires resources with optional settings discovery. A positive
+// workers value overrides the settings for every online collection this run.
+func LoadSettings(ctx context.Context, env nboot.Env, explicit, envFile string, disabled bool, workers int) (*Resources, error) {
 	env.App = App
 	document, err := env.ReadSettings(ctx, explicit, disabled)
 	if err != nil {
@@ -135,6 +140,11 @@ func LoadSettings(ctx context.Context, env nboot.Env, explicit, envFile string, 
 			return nil, fmt.Errorf("bootstrap: %s: %w", path, err)
 		}
 	}
+	cfg.Parallel = cmp.Or(workers, cfg.Parallel, cfg.Workers)
+	if cfg.Parallel < 0 {
+		return nil, fmt.Errorf("bootstrap: parallel 必须为正整数")
+	}
+	cfg.Workers = cfg.Parallel
 	base := filepath.Dir(path)
 	resolve := func(p string) string {
 		if p == "" {
@@ -142,7 +152,7 @@ func LoadSettings(ctx context.Context, env nboot.Env, explicit, envFile string, 
 		}
 		return nboot.ResolvePath(p, base, env.Home)
 	}
-	data := env.DataDir()
+	data := nstore.LatestDir(env.CollectionDir())
 	if cfg.DataDir != "" {
 		data = resolve(cfg.DataDir)
 	}
@@ -208,6 +218,9 @@ func newApp(ctx context.Context, cfg Config, data string) (*workflow.App, error)
 	}
 	app := &workflow.App{
 		Ledgers: st, History: hist, Keep: time.Duration(keep) * 24 * time.Hour, Retain: 30,
+		Dimensions: func(platform string) []evidence.Dimension {
+			return vendors.ProfileDimensions(platform, cfg.ExtraCommands)
+		},
 		Decoder:    decoder{loc: time.FixedZone(fmt.Sprintf("UTC%+d", hours), hours*3600)},
 		OpenSource: Source,
 	}

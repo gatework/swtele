@@ -12,6 +12,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -137,6 +138,18 @@ func (s *Store) Load(ctx context.Context, batch string) (*ledger.Ledger, ledger.
 			return nil, ledger.Manifest{}, fmt.Errorf("%w: %s", ErrNoBatch, batch)
 		}
 		return nil, ledger.Manifest{}, fmt.Errorf("store: %w", err)
+	}
+	if m.ReceiptDigest != "" {
+		body, err := s.root.Read(ctx, "ledger/"+batch+"/receipts.json", deviceLimit)
+		if err != nil {
+			return nil, ledger.Manifest{}, fmt.Errorf("store: load receipts: %w", err)
+		}
+		if evidence.DigestOf(body) != m.ReceiptDigest {
+			return nil, ledger.Manifest{}, errors.New("store: collection receipt digest mismatch")
+		}
+		if err := json.Unmarshal(body, &m.Receipts); err != nil {
+			return nil, ledger.Manifest{}, fmt.Errorf("store: decode receipts: %w", err)
+		}
 	}
 	devs := make([]*swtele.Device, 0, len(m.Devices))
 	for _, f := range m.Devices {

@@ -283,6 +283,9 @@ func (x *Locator) place(loc *Location) {
 		seen[key] = true
 		p, peer, hasPeer := x.port(r)
 		switch {
+		case peer.Unobserved:
+			p.Reason = "受管对端缺少本次观测，接入位置待核实"
+			loc.Candidates = append(loc.Candidates, p)
 		case peer.Device != nil, p.Role == string(topology.RoleStack), p.Role == string(topology.RoleUnused):
 			loc.Path = append(loc.Path, p)
 		case p.Role == string(topology.RoleEdge), p.Role == string(topology.RoleInfra) && hasPeer:
@@ -294,6 +297,11 @@ func (x *Locator) place(loc *Location) {
 			loc.Candidates = append(loc.Candidates, p)
 		}
 	}
+	classify(loc)
+}
+
+// classify resolves the observations into an endpoint location.
+func classify(loc *Location) {
 	slices.SortStableFunc(loc.Path, func(a, b Port) int { return cmp.Compare(b.MACs, a.MACs) })
 	switch {
 	case len(loc.Access) > 1:

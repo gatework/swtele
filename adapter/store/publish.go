@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/evidence"
 	nstore "github.com/gatework/netops/store"
@@ -98,6 +100,11 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 		changed[host] = true
 	}
 	m.Devices = slices.Sorted(maps.Keys(changed))
+	for i, rc := range m.Receipts {
+		if rc.Source == cache.SourceCollected {
+			m.Receipts[i].Stored = changed[rc.Device.Mgmt.String()]
+		}
+	}
 	if m.Refreshed != nil {
 		m.Refreshed = &ledger.Refreshed{Hosts: slices.Clone(m.Devices), Dims: sortedUnique(m.Refreshed.Dims), Failed: sortedUnique(m.Failed)}
 	}
@@ -118,6 +125,19 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 	}
 	if err := s.installInputs(ctx, m.Batch, inputs); err != nil {
 		return err
+	}
+	if len(m.Receipts) > 0 {
+		body, err := json.Marshal(m.Receipts)
+		if err != nil {
+			return fmt.Errorf("store: encode receipts: %w", err)
+		}
+		if len(body) > deviceLimit {
+			return errors.New("store: collection receipts exceed the batch limit")
+		}
+		if _, err := b.Write(ctx, "receipts.json", body); err != nil {
+			return err
+		}
+		m.ReceiptDigest = evidence.DigestOf(body)
 	}
 	_, err := b.WriteJSON(ctx, "manifest.json", m)
 	return err

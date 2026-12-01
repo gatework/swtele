@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"time"
@@ -12,9 +13,12 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
+	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/event"
 	"github.com/gatework/netops/job"
 	"github.com/gatework/netops/store/runs"
+	"github.com/gatework/netops/term"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/bootstrap"
@@ -22,11 +26,16 @@ import (
 )
 
 // configs opens the backup directory of the flag, else of the
-// configuration; ok is false when neither names one.
+// configuration, defaulting to the collection's configs directory if present.
 func (a *app) configs(ctx context.Context, r *bootstrap.Resources, flag string) (cfg workflow.Configs, ok bool, err error) {
 	dir := cmp.Or(flag, r.ConfigsDir)
 	if dir == "" {
-		return nil, false, nil
+		dir = filepath.Join(r.Data, "configs")
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		} else if err != nil {
+			return nil, false, err
+		}
 	}
 	c, err := bootstrap.Configs(ctx, dir)
 	if err != nil {
@@ -36,50 +45,107 @@ func (a *app) configs(ctx context.Context, r *bootstrap.Resources, flag string) 
 }
 
 // collectOnce collects, imports and summarizes one run.
-func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, selectors []string, configs string) (workflow.CollectResult, workflow.ImportResult, error) {
+func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, sel device.Selector, configs string, events workflow.CollectionEvents) (workflow.CollectResult, workflow.ImportResult, error) {
 	cfg, _, err := a.configs(ctx, r, configs)
 	if err != nil {
 		return workflow.CollectResult{}, workflow.ImportResult{}, err
 	}
-	cr, ir, err := r.App.Collect(ctx, selectors, cfg)
+	cr, ir, err := r.App.Collect(ctx, sel, cfg, events)
 	if errors.Is(err, bootstrap.ErrNoCredentials) {
 		return cr, ir, invalid("缺少设备凭据：请在 ~/.gatework/.env 中设置 NC_DEVICE_USERNAME 与 NC_DEVICE_PASSWORD（或按平台的 NC_<平台>_USERNAME/PASSWORD），未连接任何设备")
 	}
 	if errors.Is(err, workflow.ErrNoCollector) {
-		return cr, ir, errors.New("未配置在线采集：请在 ~/.gatework/swtele.yml 中设置 inventory（设备清单），并在 ~/.gatework/.env 中提供 NC_DEVICE_USERNAME/NC_DEVICE_PASSWORD")
+		return cr, ir, invalid("请在 ~/.gatework/swtele.yml 配置 inventory 设备清单和设备凭据")
 	}
 	return cr, ir, err
 }
 
 func (a *app) collectCmd() *cobra.Command {
 	var configs string
+	var maxAge time.Duration
 	cmd := &cobra.Command{
 		Use: "collect [选择器...]", Aliases: []string{"采集"}, Short: shortCollect,
-		Example: "  swtele collect                 # 采集清单中全部 H3C 与 NX-OS 设备\n  swtele collect site=hq role=access",
+		Example: "  swtele collect --select site=hq,role=access\n  swtele collect --json --quiet",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if a.batch != "" {
+				return invalid("collect 创建新批次，不能同时指定 --batch")
+			}
+			if err := ncli.ValidateCollection(true, maxAge); err != nil {
+				return err
+			}
+			sel, err := deviceSelection(cmd, args)
+			if err != nil {
+				return err
+			}
+			if !a.quiet {
+				fmt.Fprintln(cmd.ErrOrStderr(), "正在读取采集目标与台账…")
+			}
 			r, err := a.load(cmd.Context())
 			if err != nil {
 				return err
 			}
-			cr, ir, err := a.collectOnce(cmd.Context(), r, args, configs)
-			if a.json {
-				if writeErr := a.invocation.WriteResult(map[string]any{"collect": cr, "import": ir}, nil); writeErr != nil {
-					return writeErr
+			if maxAge > 0 {
+				v, err := r.App.CollectionBase(cmd.Context(), false)
+				if err != nil {
+					return err
 				}
-			} else if cr.Devices > 0 {
-				fmt.Fprintf(a.out(), "采集 %d 台，成功 %d 台，失败 %d 台\n", cr.Devices, cr.Collected, len(cr.Failed))
-				for _, h := range cr.Failed {
-					fmt.Fprintf(a.out(), "  失败：%s\n", h)
+				v, err = a.acquire(cmd, &session{v: v, r: r}, &refreshSpec{on: true, maxAge: maxAge, configs: configs}, sel)
+				if err != nil {
+					return err
 				}
-				if ir.Manifest.Batch != "" {
-					fmt.Fprintf(a.out(), "批次 %s：解析 %d 台，终端 %d 个，迁移 %d 个\n", ir.Manifest.Batch, ir.Decoded, ir.Endpoints, len(ir.Moves))
+				if a.json {
+					return a.invocation.WriteResult(map[string]any{"path": r.Data, "batch": v.Manifest.Batch}, a.evidence)
 				}
+				_, err = fmt.Fprintln(a.out(), term.SingleLine(r.Data))
+				return err
 			}
-			return err
+			return a.collectAll(cmd, r, sel, configs)
 		},
 	}
+	ncli.CollectionFlags(cmd.Flags(), nil, &maxAge)
+	cmd.Flags().StringArray("select", nil, "包含匹配设备，可重复")
 	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
 	return cmd
+}
+
+func (a *app) collectAll(cmd *cobra.Command, r *bootstrap.Resources, sel device.Selector, configs string) error {
+	events, finish := a.collectionProgress(cmd, a.quiet || a.json)
+	cr, ir, err := a.collectOnce(cmd.Context(), r, sel, configs, events)
+	finish()
+	if cmd.Context().Err() != nil {
+		return cmd.Context().Err()
+	}
+	a.incomplete = len(cr.Failed) > 0 || len(cr.Partial) > 0 || len(ir.Unsupported) > 0
+	if a.json {
+		if writeErr := a.invocation.WriteResult(map[string]any{"selected": cr.Devices, "collected": cr.Collected, "failed": cr.Failed, "partial": cr.Partial, "batch": ir.Manifest.Batch, "path": r.Data, "endpoints": ir.Endpoints, "moves": len(ir.Moves)}, cr.Receipts); writeErr != nil {
+			return writeErr
+		}
+	} else if cr.Devices > 0 {
+		diag := cmd.ErrOrStderr()
+		if len(cr.Partial) > 0 {
+			fmt.Fprintf(diag, "本次证据不完整 %d 台\n", len(cr.Partial))
+		}
+		for _, h := range cr.Failed {
+			fmt.Fprintf(diag, "采集失败：%s\n", term.SingleLine(h))
+		}
+		if ir.Manifest.Batch != "" {
+			if !a.quiet {
+				fmt.Fprintf(diag, "批次 %s：解析 %d 台，终端 %d 个，迁移 %d 个\n", ir.Manifest.Batch, ir.Decoded, ir.Endpoints, len(ir.Moves))
+			}
+			if _, writeErr := fmt.Fprintln(a.out(), term.SingleLine(r.Data)); writeErr != nil {
+				return writeErr
+			}
+		}
+	}
+	return err
+}
+
+func (a *app) collectionProgress(cmd *cobra.Command, quiet bool) (workflow.CollectionEvents, func()) {
+	if quiet {
+		return workflow.CollectionEvents{}, func() {}
+	}
+	p := term.NewBatchProgress(cmd.Context(), cmd.ErrOrStderr(), a.env.Environ["TERM"] == "dumb")
+	return workflow.CollectionEvents{Targets: func(n int) { p.Begin("采集设备回显", n) }, Started: p.Start, Finished: p.Finish}, p.Close
 }
 
 func (a *app) watchCmd() *cobra.Command {
@@ -89,6 +155,10 @@ func (a *app) watchCmd() *cobra.Command {
 		Use: "watch [选择器...]", Aliases: []string{"巡检"}, Short: shortWatch,
 		Example: "  swtele watch --every @every 4h\n  swtele watch --every '0 */2 * * *' role=core",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			sel, err := deviceSelection(cmd, args)
+			if err != nil {
+				return err
+			}
 			r, err := a.load(cmd.Context())
 			if err != nil {
 				return err
@@ -113,7 +183,7 @@ func (a *app) watchCmd() *cobra.Command {
 				return err
 			}
 			j := job.Job{Name: "swtele.watch", Spec: spec, Timeout: 6 * time.Hour,
-				Run: func(ctx context.Context) (string, error) { return a.watchRun(ctx, r, bus, args) }}
+				Run: func(ctx context.Context) (string, error) { return a.watchRun(ctx, r, bus, sel) }}
 			s, err := job.NewScheduler([]job.Job{j}, job.Options{History: hist, Events: bus, Source: "swtele"})
 			if err != nil {
 				return err
@@ -135,6 +205,7 @@ func (a *app) watchCmd() *cobra.Command {
 			return err
 		},
 	}
+	cmd.Flags().StringArray("select", nil, "包含匹配设备，可重复")
 	cmd.Flags().StringVar(&every, "every", "", flagEvery)
 	cmd.Flags().BoolVar(&once, "once", false, flagOnce)
 	return cmd
@@ -170,8 +241,8 @@ func (a *app) bus(r *bootstrap.Resources) (*event.Bus, error) {
 
 // watchRun is one scheduled run: collect, import, assess, and publish the
 // high findings and endpoint moves.
-func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.Bus, selectors []string) (string, error) {
-	cr, ir, err := a.collectOnce(ctx, r, selectors, "")
+func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.Bus, sel device.Selector) (string, error) {
+	cr, ir, err := a.collectOnce(ctx, r, sel, "", workflow.CollectionEvents{})
 	if err != nil {
 		return "", err
 	}
@@ -206,6 +277,9 @@ func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.B
 	}
 	if err := bus.Publish(ctx, events...); err != nil {
 		return "", err
+	}
+	if len(cr.Failed) > 0 || len(cr.Partial) > 0 {
+		return "", fmt.Errorf("采集 %d/%d 台，失败 %d 台，部分采集 %d 台", cr.Collected, cr.Devices, len(cr.Failed), len(cr.Partial))
 	}
 	return fmt.Sprintf("采集 %d/%d 台，批次 %s，高危发现 %d，终端迁移 %d", cr.Collected, cr.Devices, ir.Manifest.Batch, high, len(ir.Moves)), nil
 }

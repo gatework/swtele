@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/gatework/net-connector/connector"
@@ -14,6 +15,7 @@ import (
 	ncvendors "github.com/gatework/net-connector/vendors"
 
 	"github.com/gatework/netops/batch"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/credential"
 	"github.com/gatework/netops/device"
@@ -21,8 +23,10 @@ import (
 	"github.com/gatework/netops/ops"
 	nsnap "github.com/gatework/netops/store/snapshot"
 
+	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/snapshot"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/vendors"
 )
 
@@ -91,44 +95,49 @@ func newCollector(cfg Config, env map[string]string, devices []device.Device, da
 		timeout: duration(cfg.DeviceTimeout, 15*time.Minute), extra: cfg.ExtraCommands}, nil
 }
 
-// probes maps the per-command dimensions "c00", "c01"... to the commands
-// of each device's platform: one swtele dimension is fed by several
-// commands, so collection addresses commands directly.
-type probes struct {
-	commands func(platform string) []string
-}
-
-func dimension(n int) evidence.Dimension { return evidence.Dimension(fmt.Sprintf("c%02d", n)) }
-
-func (p probes) Command(d device.Device, dim evidence.Dimension) (string, bool) {
-	cmds := p.commands(d.Platform)
-	for n, c := range cmds {
-		if dimension(n) == dim {
-			return c, true
-		}
-	}
-	return "", false
-}
-
-func (c *collector) Collect(ctx context.Context, selectors []string) (workflow.CollectResult, error) {
-	targets, err := c.targets(selectors)
+func (c *collector) Collect(ctx context.Context, selection device.Selector, parent *ledger.Ledger, events workflow.CollectionEvents) (workflow.CollectResult, error) {
+	targets, err := c.Targets(selection, parent)
 	if err != nil {
 		return workflow.CollectResult{}, err
 	}
-	return c.collect(ctx, targets, func(platform string) []string { return vendors.Profile(platform, c.extra) })
+	if len(targets) == 0 {
+		return workflow.CollectResult{}, workflow.ErrNoCaptures
+	}
+	return c.collect(ctx, targets, nil, events)
+}
+
+// Targets returns the inventory devices of a supported platform matching
+// the selectors (all when none).
+func (c *collector) Targets(selection device.Selector, parent *ledger.Ledger) ([]device.Device, error) {
+	inv, _ := device.New(c.inv)
+	var out []device.Device
+	for _, d := range inv.All() {
+		if !selection.MayMatchAddress(d.Mgmt) || len(vendors.Profile(d.Platform, false)) == 0 {
+			continue
+		}
+		var old *swtele.Device
+		if parent != nil {
+			old = parent.AddressOwner(d.Mgmt)
+		}
+		if old.Matches(selection, d) {
+			out = append(out, d)
+		}
+	}
+	return out, nil
 }
 
 // Refresh collects, from hosts, the profile commands feeding dims only;
 // each returned capture contains only replies from this invocation.
 // Hosts the inventory does not name cannot be dialed and are reported
 // failed.
-func (c *collector) Refresh(ctx context.Context, hosts []netip.Addr, dims []evidence.Dimension) (workflow.CollectResult, error) {
+func (c *collector) Refresh(ctx context.Context, hosts []netip.Addr, dims []evidence.Dimension, events workflow.CollectionEvents) (workflow.CollectResult, error) {
 	want := map[netip.Addr]bool{}
 	for _, h := range hosts {
 		want[h] = true
 	}
+	inv, _ := device.New(c.inv)
 	var targets []device.Device
-	for _, d := range c.inv {
+	for _, d := range inv.All() {
 		if want[d.Mgmt] && len(vendors.CommandsFor(d.Platform, dims, c.extra)) > 0 {
 			targets = append(targets, d)
 			delete(want, d.Mgmt)
@@ -142,7 +151,7 @@ func (c *collector) Refresh(ctx context.Context, hosts []netip.Addr, dims []evid
 		return workflow.CollectResult{Devices: len(hosts), Failed: missing},
 			fmt.Errorf("%w: none of the devices is in the inventory with a supported platform", ErrCollect)
 	}
-	res, err := c.collect(ctx, targets, func(platform string) []string { return vendors.CommandsFor(platform, dims, c.extra) })
+	res, err := c.collect(ctx, targets, dims, events)
 	res.Devices += len(missing)
 	res.Failed = append(res.Failed, missing...)
 	return res, err
@@ -173,8 +182,19 @@ func (roundSnapshots) Merge(_ context.Context, fresh capture.Capture) (capture.C
 	return fresh, nil
 }
 
+// Raw inputs are committed by the ledger publisher. An attempted transfer must
+// not claim persistence before that atomic publication succeeds.
+func (s roundSnapshots) SetStatus(ctx context.Context, h netip.Addr, st cache.Status) error {
+	if st.Receipt != nil {
+		receipt := *st.Receipt
+		receipt.Stored = false
+		st.Receipt = &receipt
+	}
+	return s.Store.SetStatus(ctx, h, st)
+}
+
 // collect runs the selected probes and returns only successful sessions.
-func (c *collector) collect(ctx context.Context, targets []device.Device, commands func(string) []string) (workflow.CollectResult, error) {
+func (c *collector) collect(ctx context.Context, targets []device.Device, dims []evidence.Dimension, events workflow.CollectionEvents) (workflow.CollectResult, error) {
 	// Refuse before dialing anything when a platform has no credentials:
 	// every device would fail authentication, and be contacted for it.
 	for _, d := range targets {
@@ -186,23 +206,39 @@ func (c *collector) collect(ctx context.Context, targets []device.Device, comman
 	if err != nil {
 		return workflow.CollectResult{}, fmt.Errorf("%w: %w", ErrCollect, err)
 	}
-	most := 0
-	for _, d := range targets {
-		most = max(most, len(commands(d.Platform)))
+	if len(dims) == 0 {
+		for _, d := range targets {
+			dims = append(dims, c.Dimensions(d.Platform)...)
+		}
+		slices.Sort(dims)
+		dims = slices.Compact(dims)
 	}
-	dims := make([]evidence.Dimension, most)
-	for n := range dims {
-		dims[n] = dimension(n)
-	}
-	rep, err := ops.Collect(ctx, ops.CollectRequest{
-		Devices: targets, Dimensions: dims, Probes: probes{commands: commands},
-		Dialer: dialer, Snapshots: roundSnapshots{c.raw}, Workers: c.workers, Timeout: c.timeout,
+	probes := ops.ProbeCommands(func(d device.Device, dim evidence.Dimension) []string {
+		return vendors.CommandsFor(d.Platform, []evidence.Dimension{dim}, c.extra)
 	})
+	var updates batch.Events[capture.Capture]
+	if events.Targets != nil {
+		events.Targets(len(targets))
+	}
+	if events.Started != nil {
+		updates.Started = func(d device.Device) { events.Started(d.Mgmt) }
+	}
+	if events.Finished != nil {
+		updates.Finished = func(r batch.Result[capture.Capture]) { events.Finished(r.Device.Mgmt, r.State == batch.StateSucceeded) }
+	}
 	res := workflow.CollectResult{Devices: len(targets)}
+	rep, err := ops.Collect(ctx, ops.CollectRequest{
+		OnReceipt: func(rc cache.Receipt) { rc.Stored = false; res.Receipts = append(res.Receipts, rc) },
+		Devices:   targets, Dimensions: dims, Probes: probes,
+		Dialer: dialer, Snapshots: roundSnapshots{c.raw}, Workers: c.workers, Timeout: c.timeout, Events: updates,
+	})
 	for _, r := range rep.Results {
-		if r.State == batch.StateSucceeded && answered(r.Value, commands(r.Device.Platform)) {
+		if slices.ContainsFunc(r.Value.Outputs, capture.Output.OK) {
 			res.Collected++
 			res.Captures = append(res.Captures, r.Value)
+			if r.State != batch.StateSucceeded {
+				res.Partial = append(res.Partial, r.Device.Mgmt.String())
+			}
 		} else {
 			res.Failed = append(res.Failed, r.Device.Mgmt.String())
 		}
@@ -211,20 +247,6 @@ func (c *collector) collect(ctx context.Context, targets []device.Device, comman
 		return res, fmt.Errorf("%w: %w", ErrCollect, err)
 	}
 	return res, nil
-}
-
-// answered requires a result for every attempted command. A session may
-// report explicit command failures alongside usable answers.
-func answered(c capture.Capture, commands []string) bool {
-	usable := false
-	for _, command := range commands {
-		o, ok := c.Output(command)
-		if !ok {
-			return false
-		}
-		usable = usable || o.OK()
-	}
-	return usable
 }
 
 func or[T comparable](v, def T) T {
@@ -240,28 +262,4 @@ func duration(s string, def time.Duration) time.Duration {
 		return d
 	}
 	return def
-}
-
-// targets returns the inventory devices of a supported platform matching
-// the selectors (all when none).
-func (c *collector) targets(selectors []string) ([]device.Device, error) {
-	inv, _ := device.New(c.inv)
-	all := inv.All()
-	if len(selectors) > 0 {
-		sel, err := device.ParseSelector(selectors...)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrCollect, err)
-		}
-		all = inv.Select(sel)
-	}
-	var out []device.Device
-	for _, d := range all {
-		if len(vendors.Profile(d.Platform, false)) > 0 {
-			out = append(out, d)
-		}
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("%w: no device of a supported platform in the inventory matches", ErrCollect)
-	}
-	return out, nil
 }

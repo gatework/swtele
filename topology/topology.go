@@ -26,6 +26,8 @@ const (
 	OneWay State = "one_way"
 	// Unmanaged links end at a device outside the ledger.
 	Unmanaged State = "unmanaged"
+	// Unobserved is a known managed neighbor without evidence in this query.
+	Unobserved State = "unobserved"
 	// Shared links are seen on a port with several neighbors: a hub or an
 	// unmanaged switch forwards LLDP between them, so no end is adjacent.
 	Shared State = "shared"
@@ -33,7 +35,8 @@ const (
 
 // End is one side of a link.
 type End struct {
-	Device *swtele.Device
+	Unobserved bool `json:"unobserved,omitempty"`
+	Device     *swtele.Device
 	// Name is the remote system name when Device is nil.
 	Name string
 	Port string
@@ -147,6 +150,18 @@ func sharedSegments(l *ledger.Ledger, d *swtele.Device) func(swtele.Neighbor) bo
 			return false
 		}
 		return len(cdp[k]) > 1 || len(lldp[k]) > 0 && !lldp[k][remoteID(l, n)]
+	}
+}
+
+// MarkUnobserved marks links toward a known managed device outside the evidence
+// set. Its identity establishes scope, never a reciprocal advertisement or port state.
+func (g *Graph) MarkUnobserved(known func(swtele.Neighbor) bool) {
+	for i := range g.Links {
+		link := &g.Links[i]
+		if link.State == Unmanaged && known(link.Neighbor) {
+			link.State, link.B.Unobserved = Unobserved, true
+			g.mark(link.A.Device, link.A.Port, RoleInfra)
+		}
 	}
 }
 

@@ -43,7 +43,7 @@ type Link = func(LinkRow) bool
 
 // LinkState matches one-way, shared, unmanaged or confirmed links.
 func LinkState(s string) Link {
-	want := map[string]topology.State{"one-way": topology.OneWay, "shared": topology.Shared, "unmanaged": topology.Unmanaged, "confirmed": topology.Confirmed}[s]
+	want := map[string]topology.State{"unobserved": topology.Unobserved, "one-way": topology.OneWay, "shared": topology.Shared, "unmanaged": topology.Unmanaged, "confirmed": topology.Confirmed}[s]
 	return func(r LinkRow) bool { return r.Link.State == want }
 }
 

@@ -1,15 +1,20 @@
 package cli
 
 import (
+	"bytes"
 	"cmp"
+	"context"
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/store/disk"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/bootstrap"
@@ -21,8 +26,12 @@ func (a *app) importCmd() *cobra.Command {
 	var configs string
 	cmd := &cobra.Command{
 		Use: "import <快照目录>", Aliases: []string{"导入"}, Short: shortImport, Args: cobra.ExactArgs(1),
-		Example: "  swtele import ~/Documents/Snapshots/devices --configs ~/Documents/2026-10-14",
+		Example: "  swtele ledger import ~/Documents/Snapshots/devices --configs ~/Documents/2026-10-14",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			sel, err := ncli.DeviceSelector(cmd)
+			if err != nil {
+				return err
+			}
 			r, err := a.load(cmd.Context())
 			if err != nil {
 				return err
@@ -35,10 +44,11 @@ func (a *app) importCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := r.App.Import(cmd.Context(), src, cfg)
+			res, err := r.App.Import(cmd.Context(), src, cfg, sel)
 			if err != nil {
 				return err
 			}
+			a.incomplete = len(res.Failed) > 0 || len(res.Unsupported) > 0
 			if a.json {
 				return a.invocation.WriteResult(res, nil)
 			}
@@ -58,6 +68,7 @@ func (a *app) importCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringArray("select", nil, "包含匹配设备，可重复")
 	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
 	return cmd
 }
@@ -67,6 +78,10 @@ func (a *app) rebuildCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "rebuild", Aliases: []string{"重建"}, Short: shortRebuild, Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			sel, err := ncli.DeviceSelector(cmd)
+			if err != nil {
+				return err
+			}
 			v, r, err := a.view(cmd.Context(), false)
 			if err != nil {
 				return err
@@ -82,10 +97,11 @@ func (a *app) rebuildCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := r.App.Rebuild(cmd.Context(), v, cache, cfg)
+			res, err := r.App.Rebuild(cmd.Context(), v, cache, cfg, sel)
 			if err != nil {
 				return err
 			}
+			a.incomplete = len(res.Failed) > 0 || len(res.Unsupported) > 0
 			if a.json {
 				return a.invocation.WriteResult(res, nil)
 			}
@@ -93,15 +109,20 @@ func (a *app) rebuildCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringArray("select", nil, "包含匹配设备，可重复")
 	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
 	return cmd
 }
 
 func (a *app) reportCmd() *cobra.Command {
-	var format, sev string
+	var format, sev, export string
 	cmd := &cobra.Command{
 		Use: "report [选择器...]", Aliases: []string{"报表"}, Short: shortReport,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			ext := strings.ToLower(filepath.Ext(export))
+			if export != "" && ext != ".md" && ext != ".json" && ext != ".txt" {
+				return invalid("--export 支持 .md、.json、.txt 文件")
+			}
 			floor, err := parseSeverity(cmp.Or(sev, "medium"))
 			if err != nil {
 				return err
@@ -114,12 +135,25 @@ func (a *app) reportCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			threshold, err := parseSeverity(a.failOn)
+			if err != nil {
+				return err
+			}
+			a.thresholdHit = threshold != assess.SeverityUnset && len(filter(res, threshold, "")) > 0
 			doc := summary(s, res, floor)
+			if export != "" {
+				if err := exportReport(cmd.Context(), export, ext, doc, a.evidence); err != nil {
+					return err
+				}
+				if !a.quiet && !a.json {
+					fmt.Fprintf(cmd.ErrOrStderr(), "报表文件：%s\n", export)
+				}
+			}
 			switch a.outputFormat(format) {
 			case "markdown", "md":
 				return report.Markdown(a.out(), doc)
 			case "json":
-				return a.invocation.WriteResult(doc, nil)
+				return a.invocation.WriteResult(doc, a.evidence)
 			case "text", "table":
 				return report.Text(a.out(), doc)
 			default:
@@ -127,9 +161,29 @@ func (a *app) reportCmd() *cobra.Command {
 			}
 		},
 	}
+	cmd.Flags().StringVar(&export, "export", "", "同时导出报表（.txt、.md、.json）")
+	cmd.Flags().StringVar(&a.failOn, "fail-on", "", "存在达到该严重级的发现时返回 3")
 	cmd.Flags().StringVar(&format, "format", "text", "报告格式：text、json、markdown")
 	cmd.Flags().StringVar(&sev, "severity", "", flagSev)
 	return cmd
+}
+
+func exportReport(ctx context.Context, path, ext string, doc report.Document, freshness any) error {
+	var b bytes.Buffer
+	var err error
+	switch ext {
+	case ".md":
+		err = report.Markdown(&b, doc)
+	case ".json":
+		err = ncli.WriteResult(&b, "swtele.report.v1", doc, freshness)
+	default:
+		err = report.Text(&b, doc)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = disk.WriteFile(ctx, path, b.Bytes())
+	return err
 }
 
 func summary(s *session, res []workflow.DeviceAssessment, floor assess.Severity) report.Document {
@@ -167,7 +221,7 @@ func summary(s *session, res []workflow.DeviceAssessment, floor assess.Severity)
 			{Key: "设备", Value: strconv.Itoa(len(s.devs))},
 			{Key: "物理端口", Value: fmt.Sprintf("%d（up %d，利用率 %.0f%%）", phys, up, float64(up)*100/float64(max(phys, 1)))},
 			{Key: "光模块", Value: strconv.Itoa(optics)},
-			{Key: "互联链路", Value: fmt.Sprintf("双向 %d，单向 %d，共享网段 %d，非受管邻居 %d", stats[topology.Confirmed], stats[topology.OneWay], stats[topology.Shared], stats[topology.Unmanaged])},
+			{Key: "互联链路", Value: fmt.Sprintf("双向 %d，单向 %d，共享网段 %d，非受管邻居 %d，对端未观测 %d", stats[topology.Confirmed], stats[topology.OneWay], stats[topology.Shared], stats[topology.Unmanaged], stats[topology.Unobserved])},
 			{Key: "ARP / MAC", Value: fmt.Sprintf("%d / %d", arp, macs)},
 			{Key: "风险发现（" + severityText[floor] + "级及以上）", Value: strconv.Itoa(len(fs))},
 			{Key: "数据", Value: s.dataNote()},

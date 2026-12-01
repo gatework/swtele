@@ -89,7 +89,17 @@ func TestCollect(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Inventory: inventoryIndex{sw.Mgmt: sw}, Collector: c}
-	cr, ir, err := app.Collect(t.Context(), nil, nil)
+	var selected int
+	var started, finished netip.Addr
+	var ok bool
+	events := workflow.CollectionEvents{
+		Targets: func(n int) { selected = n }, Started: func(addr netip.Addr) { started = addr },
+		Finished: func(addr netip.Addr, success bool) { finished, ok = addr, success },
+	}
+	cr, ir, err := app.Collect(t.Context(), device.Selector{}, nil, events)
+	if selected != 1 || started != sw.Mgmt || finished != sw.Mgmt || !ok {
+		t.Fatalf("progress targets=%d, started=%s, finished=%s success=%t", selected, started, finished, ok)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +124,7 @@ func TestCollectWithoutCredentials(t *testing.T) {
 	fd := &fakeDialer{}
 	sw := device.Device{ID: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}
 	c := &collector{creds: credential.Env{Environ: map[string]string{}}, inv: []device.Device{sw}, liveDialer: func() (ops.Dialer, error) { return fd, nil }}
-	if _, err := c.Collect(t.Context(), nil); !errors.Is(err, ErrNoCredentials) || len(fd.asked) != 0 {
+	if _, err := c.Collect(t.Context(), device.Selector{}, nil, workflow.CollectionEvents{}); !errors.Is(err, ErrNoCredentials) || len(fd.asked) != 0 {
 		t.Fatalf("err %v, asked %d commands", err, len(fd.asked))
 	}
 }
@@ -183,7 +193,7 @@ func TestRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.Import(t.Context(), seed, nil); err != nil {
+	if _, err := app.Import(t.Context(), seed, nil, device.Selector{}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := app.Open(t.Context(), "", false)

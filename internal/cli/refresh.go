@@ -3,32 +3,29 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"slices"
+	"io"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/term"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
-	"github.com/gatework/swtele/locate"
-	"github.com/gatework/swtele/query"
 )
 
-// maxRefresh bounds a refresh from an analysis command; a whole-fleet
-// collection is swtele collect.
-const maxRefresh = 50
-
-// refreshSpec is what an analysis command collects again on --refresh:
-// the dimensions it reads, and the devices beyond the selection its
-// answer depends on.
+// refreshSpec binds a query to the dimensions it consumes.
 type refreshSpec struct {
 	dims    []evidence.Dimension
-	related func(s *session, args []string) []*swtele.Device
 	on      bool
-	maxAge  string
+	maxAge  time.Duration
+	verbose bool
+	configs string
 }
 
 // Dimension sets of the analyses.
@@ -43,11 +40,14 @@ var (
 	dimsHealth   = []evidence.Dimension{swtele.DimSystem, swtele.DimCPU, swtele.DimMemory, swtele.DimEnvironment, swtele.DimStack, swtele.DimMAD, swtele.DimAggregates, swtele.DimOSPF, swtele.DimBGP, swtele.DimSTP}
 )
 
-// refreshable adds --refresh and --max-age to cmd.
-func (a *app) refreshable(cmd *cobra.Command, dims []evidence.Dimension, related func(*session, []string) []*swtele.Device) *cobra.Command {
-	sp := &refreshSpec{dims: dims, related: related}
-	cmd.Flags().BoolVar(&sp.on, "refresh", false, flagRefresh)
-	cmd.Flags().StringVar(&sp.maxAge, "max-age", "", flagMaxAge)
+// refreshable binds the shared acquisition contract only to commands backed by observations.
+func (a *app) refreshable(cmd *cobra.Command, dims []evidence.Dimension) *cobra.Command {
+	sp := &refreshSpec{dims: dims}
+	f := cmd.Flags()
+	ncli.CollectionFlags(f, &sp.on, &sp.maxAge)
+	f.StringArray("select", nil, "包含匹配设备，可重复")
+	f.StringVar(&a.snapshot, "snapshot", "", "只读分析指定快照目录")
+	f.BoolVar(&sp.verbose, "verbose", false, flagRefreshVerbose)
 	if a.refresh == nil {
 		a.refresh = map[*cobra.Command]*refreshSpec{}
 	}
@@ -55,109 +55,101 @@ func (a *app) refreshable(cmd *cobra.Command, dims []evidence.Dimension, related
 	return cmd
 }
 
-// neighbors is the related set of topology views: the managed one-hop
-// neighbors of the selection.
-func neighbors(s *session, _ []string) []*swtele.Device { return expand(s, 1) }
-
-// endpointDevices is the related set of locate and path: the gateways,
-// ARP holders and switches the current batch places the queries on.
-func endpointDevices(s *session, args []string) []*swtele.Device {
-	x := locate.New(s.v.Ledger, s.v.Graph, locate.Options{TrunkLimit: s.r.Config.TrunkLimit})
-	var out []*swtele.Device
-	add := func(mgmt string) {
-		if d := s.v.Ledger.Device(mgmt); d != nil && !slices.Contains(out, d) {
-			out = append(out, d)
-		}
+// acquire uses only the inventory selection. Related topology devices can never expand it.
+func (a *app) acquire(cmd *cobra.Command, s *session, sp *refreshSpec, sel device.Selector) (*workflow.View, error) {
+	if s.r.App.Refresher == nil {
+		return nil, invalid("采集需要 inventory 设备清单和设备凭据")
 	}
-	for _, q := range args {
-		l := x.Locate(q)
-		for _, g := range append(append([]locate.Gateway(nil), l.Gateways...), l.Seen...) {
-			add(g.Mgmt)
-		}
-		for _, ports := range [][]locate.Port{l.Access, l.Candidates, l.Path} {
-			for _, p := range ports {
-				add(p.Mgmt)
-			}
-		}
-		if l.Device != "" {
-			add(l.Device)
-		}
-	}
-	return out
-}
-
-// applyRefresh collects the command's dimensions of the session's
-// devices again when --refresh or --max-age asks, and moves the session
-// to the new batch.
-func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error {
-	sp := a.refresh[cmd]
-	if sp == nil || !sp.on && sp.maxAge == "" {
-		return nil
-	}
-	maxAge, err := parseAge(sp.maxAge)
+	ids, err := s.r.App.Refresher.Targets(sel, s.v.Ledger)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	sp.on, sp.maxAge = false, "" // once per run
-	var targets []*swtele.Device
-	if s.selected {
-		targets = slices.Clone(s.devs)
+	if cmd.Name() == "device" && !a.json && len(ids) > 5 {
+		return nil, invalid("选择器匹配 %d 台设备；设备 360 一次最多显示 5 台，列表请用 swtele devices", len(ids))
 	}
-	if sp.related != nil {
-		for _, d := range sp.related(s, args) {
-			if !slices.Contains(targets, d) {
-				targets = append(targets, d)
-			}
+	targets := make([]*swtele.Device, 0, len(ids))
+	for _, id := range ids {
+		d := s.v.Ledger.Device(id.Mgmt.String())
+		if d == nil {
+			d = swtele.New(id, time.Time{})
 		}
+		targets = append(targets, d)
 	}
-	switch {
-	case len(targets) == 0:
-		return invalid("刷新需要用选择器指定设备；全网采集请用 swtele collect")
-	case len(targets) > maxRefresh:
-		return invalid("将刷新 %d 台设备，超过 %d 台上限；请缩小选择范围，或用 swtele collect 全量采集", len(targets), maxRefresh)
+	if len(targets) == 0 {
+		return nil, a.noCollectionTargets()
 	}
-	cfg, _, err := a.configs(cmd.Context(), s.r, "")
+	cfg, _, err := a.configs(cmd.Context(), s.r, sp.configs)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	res, nv, err := s.r.App.Refresh(cmd.Context(), s.v, workflow.RefreshRequest{Devices: targets, Dims: sp.dims, MaxAge: maxAge, Configs: cfg})
+	req := workflow.RefreshRequest{Devices: targets, Dims: sp.dims, MaxAge: sp.maxAge, Configs: cfg, Inventory: true}
+	quiet := a.quiet || a.json
+	events, finish := a.collectionProgress(cmd, quiet)
+	req.Events = events
+	res, v, err := s.r.App.Refresh(cmd.Context(), s.v, req)
+	finish()
+	a.evidence = &res
+	a.incomplete = len(res.Failed) > 0 || len(res.Partial) > 0
 	switch {
-	case errors.Is(err, workflow.ErrNoSource):
-		return fmt.Errorf("无法核验父批次回显，%d 台设备沿用原批次：%w", len(res.Failed), err)
-	case errors.Is(err, workflow.ErrNoRefresher):
-		return invalid("刷新需要在线采集：请在配置中设置 inventory，并在 ~/.gatework/.env 提供设备凭据")
+	case cmd.Context().Err() != nil:
+		return nil, cmd.Context().Err()
 	case errors.Is(err, bootstrap.ErrNoCredentials):
-		return invalid("缺少设备凭据，未连接任何设备：%w", err)
+		return nil, invalid("缺少设备凭据：%w", err)
+	case err != nil && len(res.Current) > 0:
+		a.incomplete = true
+		fmt.Fprintf(cmd.ErrOrStderr(), "采集未完成，已获得的观测仍可用于分析：%s\n", term.SingleLine(err.Error()))
+		if res.Batch == "" && len(res.Refreshed) > 0 {
+			v = s.v.Transient(res.Current)
+		}
 	case err != nil:
-		return fmt.Errorf("刷新失败：%w", err)
+		if a.json {
+			if writeErr := a.invocation.WriteResult(nil, &res); writeErr != nil {
+				return nil, writeErr
+			}
+		}
+		return nil, fmt.Errorf("采集失败：%w", err)
 	}
-	a.refreshNote(res, maxAge > 0)
-	if nv == s.v {
-		return nil
+	refreshNote(cmd.ErrOrStderr(), res, quiet, sp.verbose)
+	inventory := ids
+	if !sel.Empty() {
+		inventory, err = s.r.App.Refresher.Targets(device.Selector{}, nil)
+		if err != nil {
+			return nil, err
+		}
 	}
-	keep := map[string]bool{}
-	for _, d := range s.devs {
-		keep[d.Identity.Mgmt.String()] = true
-	}
-	s.v, s.q = nv, query.Context{Ledger: nv.Ledger, Graph: nv.Graph, Prev: nv.Prev}
-	s.devs = slices.DeleteFunc(nv.Ledger.Devices(), func(d *swtele.Device) bool { return !keep[d.Identity.Mgmt.String()] })
-	return nil
+	return v.ForDevices(res.Current, inventory), nil
 }
 
-// refreshNote tells on stderr what was collected, so that table output
-// on stdout stays clean.
-func (a *app) refreshNote(res workflow.RefreshResult, maxAge bool) {
-	w := a.env.Stderr
-	if res.Batch == "" {
-		fmt.Fprintf(w, "数据均在 --max-age 内，未刷新（%d 台）\n", len(res.Fresh))
-		return
+func (a *app) noCollectionTargets() error {
+	a.incomplete = true
+	a.evidence = &workflow.RefreshResult{}
+	if a.json {
+		if err := a.invocation.WriteResult([]device.Device{}, a.evidence); err != nil {
+			return err
+		}
 	}
-	line := fmt.Sprintf("已刷新 %d 台（%s），生成批次 %s", len(res.Refreshed), strings.Join(res.Refreshed, "、"), res.Batch)
-	if maxAge && len(res.Fresh) > 0 {
-		line += fmt.Sprintf("；%d 台在 --max-age 内沿用", len(res.Fresh))
+	return errors.New("设备清单没有匹配的采集目标")
+}
+
+// refreshNote identifies the acquisition result and any missing observations.
+func refreshNote(w io.Writer, res workflow.RefreshResult, quiet, verbose bool) {
+	if !quiet && res.Batch != "" {
+		line := fmt.Sprintf(msgRefreshBatch, len(res.Refreshed), term.SingleLine(res.Batch))
+		if len(res.Fresh) > 0 {
+			line += fmt.Sprintf(msgRefreshReused, len(res.Fresh))
+		}
+		fmt.Fprintln(w, line)
+		if verbose && len(res.Refreshed) > 0 {
+			fmt.Fprintf(w, msgRefreshTargets, term.SingleLine(strings.Join(res.Refreshed, "、")))
+		}
+	}
+	if !quiet && res.Batch == "" && len(res.Fresh) > 0 {
+		fmt.Fprintf(w, "复用有效期内的观测 %d 台\n", len(res.Fresh))
+	}
+	if len(res.Partial) > 0 && !quiet {
+		fmt.Fprintf(w, "本次证据不完整 %d 台\n", len(res.Partial))
 	}
 	if len(res.Failed) > 0 {
-		line += fmt.Sprintf("；%d 台失败沿用旧数据（%s）", len(res.Failed), strings.Join(res.Failed, "、"))
+		fmt.Fprintf(w, msgRefreshFailed, len(res.Failed), term.SingleLine(strings.Join(res.Failed, "、")))
 	}
-	fmt.Fprintln(w, line)
 }

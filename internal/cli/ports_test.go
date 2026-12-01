@@ -5,11 +5,11 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 
@@ -53,7 +53,7 @@ func portDevice(at, sample time.Time, renewed bool) *swtele.Device {
 func TestPortReportsUseTheSameSamples(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
-	s, err := store.Open(nboot.Env{App: "swtele", Home: home}.DataDir())
+	s, err := store.Open(filepath.Join(home, ".local", "share", "gatework", "swtele", "latest"))
 	if err != nil {
 		t.Fatal(err)
 	}

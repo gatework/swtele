@@ -1,6 +1,11 @@
 # Shared gates come from the published go-standards; see standard.mk.
 include standard.mk
 
+# Use the sibling netops checkout when a local Go workspace is present.
+ifneq ($(wildcard go.work),)
+export GOWORK := $(CURDIR)/go.work
+endif
+
 CHECK_EXTRA := modverify
 
 .PHONY: modverify build corpus fuzz

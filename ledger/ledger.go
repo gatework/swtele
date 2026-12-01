@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 
@@ -36,13 +37,17 @@ type Manifest struct {
 	Source string    `json:"source,omitempty"`
 	// Parent is the batch a refresh derived this one from, and Refreshed
 	// what the refresh collected again.
-	Parent    string     `json:"parent,omitempty"`
-	Refreshed *Refreshed `json:"refreshed,omitempty"`
-	Devices   []string   `json:"devices"`
+	SourceHosts []string   `json:"source_hosts,omitempty"` // exact input addresses of a scoped offline import
+	Parent      string     `json:"parent,omitempty"`
+	Refreshed   *Refreshed `json:"refreshed,omitempty"`
+	Devices     []string   `json:"devices"`
 	// ReplayedFrom is the online fleet whose exact inputs were decoded again.
 	ReplayedFrom string `json:"replayed_from,omitempty"`
 	// Inputs identifies each device's decoder input without retaining device text.
 	Inputs map[string]evidence.Digest `json:"inputs,omitempty"`
+	// Receipts record this batch's device observations, including partial collection.
+	Receipts      []cache.Receipt `json:"-"`
+	ReceiptDigest evidence.Digest `json:"receipt_sha256,omitempty"`
 	// Failed lists unresolved collection or decode failures.
 	Failed []string `json:"failed,omitempty"`
 }
@@ -235,17 +240,8 @@ func (l *Ledger) Select(sel device.Selector) []*swtele.Device {
 	}
 	var out []*swtele.Device
 	for _, d := range l.devices {
-		id := d.Identity
-		if id.ID == "" {
-			id.ID = id.Mgmt.String()
-		}
-		names := []string{id.Name, d.System.Hostname}
-		for _, n := range names {
-			id.Name = n
-			if sel.Match(id) {
-				out = append(out, d)
-				break
-			}
+		if d.Matches(sel, d.Identity) {
+			out = append(out, d)
 		}
 	}
 	return out

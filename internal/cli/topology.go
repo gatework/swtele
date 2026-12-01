@@ -36,8 +36,8 @@ func (a *app) topologyCmd() *cobra.Command {
 			devs := expand(s, hops)
 			var ps []query.Link
 			if state != "" {
-				if !slices.Contains([]string{"one-way", "shared", "unmanaged", "confirmed"}, state) {
-					return invalid("无效的链路状态 %q（可选 confirmed、one-way、shared、unmanaged）", state)
+				if !slices.Contains([]string{"one-way", "shared", "unmanaged", "confirmed", "unobserved"}, state) {
+					return invalid("无效的链路状态 %q（可选 confirmed、one-way、shared、unmanaged、unobserved）", state)
 				}
 				ps = append(ps, query.LinkState(state))
 			}
@@ -69,8 +69,8 @@ func (a *app) topologyCmd() *cobra.Command {
 				t.Add(r.Link.A.Device.Name(), r.Link.A.Port, peerName(r.Link.B), dash(r.Link.B.Port), linkText[r.Link.State], sp, dash(strings.Join(diff, "、")))
 			}
 			return a.emit(&o, "拓扑", t, rows,
-				fmt.Sprintf("%s：双向确认 %d，单向 %d，共享网段 %d，非受管邻居 %d", matched(len(rows), len(all), "条链路"),
-					stats[topology.Confirmed], stats[topology.OneWay], stats[topology.Shared], stats[topology.Unmanaged]), s.dataNote())
+				fmt.Sprintf("%s：双向确认 %d，单向 %d，共享网段 %d，非受管邻居 %d，对端未观测 %d", matched(len(rows), len(all), "条链路"),
+					stats[topology.Confirmed], stats[topology.OneWay], stats[topology.Shared], stats[topology.Unmanaged], stats[topology.Unobserved]), s.dataNote())
 		},
 	}
 	cmd.Flags().IntVar(&hops, "hops", 0, flagHops)
@@ -130,7 +130,7 @@ func mermaid(rows []query.LinkRow) string {
 		switch r.Link.State {
 		case topology.Confirmed:
 			style, direction = "---", "↔"
-		case topology.OneWay:
+		case topology.OneWay, topology.Unobserved:
 			style, direction = "-.->", "→"
 		case topology.Shared, topology.Unmanaged:
 			style, direction = "-.-", "–"

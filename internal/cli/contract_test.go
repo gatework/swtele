@@ -1,0 +1,253 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/adapter/store"
+	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
+)
+
+func TestCollectionVocabulary(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+		code int
+	}{
+		{[]string{"health", "--refresh"}, "--collect", 2},
+		{[]string{"health", "--online"}, "--collect", 2},
+		{[]string{"health", "--max-age", "5m"}, "--collect", 2},
+		{[]string{"import", "/unused"}, "ledger import", 2},
+		{[]string{"health", "--collect"}, "inventory", 2},
+		{[]string{"collection", "status"}, "swtele collect", 1},
+	} {
+		var out, diag bytes.Buffer
+		code := Run(t.Context(), append([]string{"--no-settings"}, tc.args...), Env{Home: t.TempDir(), Stdout: &out, Stderr: &diag})
+		if code != tc.code || !strings.Contains(diag.String(), tc.want) {
+			t.Errorf("%v: code %d, stdout %q, stderr %q", tc.args, code, &out, &diag)
+		}
+	}
+}
+
+// queryFleet records the actual requested hosts independently of the selector presented by Cobra.
+type queryFleet struct {
+	oneHostRound
+	ids    []device.Device
+	dialed []netip.Addr
+	failed netip.Addr
+}
+
+func (f *queryFleet) Targets(s device.Selector, _ *ledger.Ledger) ([]device.Device, error) {
+	var ids []device.Device
+	for _, d := range f.ids {
+		if s.Match(d) {
+			ids = append(ids, d)
+		}
+	}
+	return ids, nil
+}
+
+func (f *queryFleet) Refresh(_ context.Context, hosts []netip.Addr, _ []evidence.Dimension, _ workflow.CollectionEvents) (workflow.CollectResult, error) {
+	r := workflow.CollectResult{Devices: len(hosts)}
+	f.dialed = append(f.dialed, hosts...)
+	for _, h := range hosts {
+		if h == f.failed {
+			r.Failed = append(r.Failed, h.String())
+			continue
+		}
+		c := f.input
+		c.Host = h
+		r.Captures = append(r.Captures, c)
+		r.Collected++
+	}
+	return r, nil
+}
+
+func TestQueryContactsOnlyInventorySelectionAndRendersCurrentEvidence(t *testing.T) {
+	h := t.TempDir()
+	var out, diag bytes.Buffer
+	a := &app{env: Env{Home: h, Now: time.Now, Stdout: &out, Stderr: &diag}}
+	r, err := a.load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &queryFleet{oneHostRound: refreshInputs(t, time.Now().Add(-24*time.Hour))}
+	for i := range 55 {
+		addr := netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)})
+		f.ids = append(f.ids, device.Device{Mgmt: addr, Name: fmt.Sprintf("switch-%d", i+1), Platform: "h3c"})
+	}
+	r.App.Refresher = f
+	run := func(args ...string) string {
+		t.Helper()
+		a.incomplete, a.thresholdHit = false, false
+		out.Reset()
+		diag.Reset()
+		c := a.root()
+		a.invocation = ncli.Configure(c)
+		c.SetOut(&out)
+		c.SetErr(&diag)
+		c.SetArgs(append([]string{"--json", "--quiet"}, args...))
+		if err := c.ExecuteContext(t.Context()); err != nil {
+			t.Fatalf("%v: %v %s", args, err, &diag)
+		}
+		return out.String()
+	}
+	run("devices", "--collect")
+	if len(f.dialed) != 55 {
+		t.Fatalf("first collection scheduled %d inventory hosts", len(f.dialed))
+	}
+	f.dialed = nil
+	run("devices", "--select", "192.0.2.1")
+	if len(f.dialed) != 0 {
+		t.Fatal("stored query opened a session")
+	}
+	f.failed = f.ids[1].Mgmt
+	got := run("device", "--collect", "--select", "192.0.2.1", "--select", "192.0.2.2")
+	if !slices.Equal(f.dialed, []netip.Addr{f.ids[0].Mgmt, f.failed}) ||
+		!a.incomplete {
+		t.Fatalf("dialed %v incomplete=%v", f.dialed, a.incomplete)
+	}
+	var result struct {
+		Result    []swtele.Device
+		Freshness struct{ Failed []string }
+	}
+	if err := json.Unmarshal([]byte(got), &result); err != nil || len(result.Result) != 1 ||
+		result.Result[0].Identity.Mgmt != f.ids[0].Mgmt || !slices.Equal(result.Freshness.Failed, []string{f.failed.String()}) {
+		t.Fatalf("current evidence: %v, %d rows, failures %v", err, len(result.Result), result.Freshness.Failed)
+	}
+}
+
+func TestReadOnlySnapshotAndReportExport(t *testing.T) {
+	home := t.TempDir()
+	at := time.Now().Add(-time.Hour)
+	source := refreshInputs(t, at).source.Name()
+	filename := filepath.Join(t.TempDir(), "report.json")
+	var out, diag bytes.Buffer
+	env := Env{Home: home, Stdout: &out, Stderr: &diag}
+	code := Run(t.Context(), []string{"--no-settings", "report", "--snapshot", source, "--export", filename}, env)
+	if code != ExitError || !strings.Contains(out.String(), "网络运行态台账报告") {
+		t.Fatalf("snapshot report: %d %s %s", code, &out, &diag)
+	}
+	body, err := os.ReadFile(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Schema    string
+		Freshness struct {
+			Source   string
+			Receipts []cache.Receipt
+		}
+	}
+	if err = json.Unmarshal(body, &doc); err != nil || doc.Schema != "swtele.report.v1" || doc.Freshness.Source != source || len(doc.Freshness.Receipts) != 2 {
+		t.Fatalf("export: %v %+v", err, doc)
+	}
+	out.Reset()
+	diag.Reset()
+	if code = Run(t.Context(), []string{"--no-settings", "collection", "status"}, env); code != ExitError || !strings.Contains(diag.String(), "swtele collect") {
+		t.Fatalf("snapshot published a ledger: %d %s", code, &out)
+	}
+}
+
+func TestFindingsExitThresholdAndEvidencePrecedence(t *testing.T) {
+	home := t.TempDir()
+	s, err := store.Open(filepath.Join(home, ".local", "share", "gatework", "swtele", "latest"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+	d.Observe(swtele.DimCPU, evidence.StatusComplete)
+	d.Collect(swtele.DimCPU, at)
+	d.System.CPU = []swtele.CPULoad{{Min5: swtele.Some(95.)}}
+	save := func(failed []string) {
+		t.Helper()
+		if _, err := s.Save(t.Context(), at, "fixture", []*swtele.Device{d}, failed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want int, flags ...string) {
+		t.Helper()
+		var out, diag bytes.Buffer
+		code := Run(t.Context(), append([]string{"--no-settings", "health", "--json"}, flags...), Env{Home: home, Stdout: &out, Stderr: &diag})
+		if code != want || !strings.Contains(out.String(), "health.cpu") {
+			t.Fatalf("%v code=%d, stderr=%s", flags, code, &diag)
+		}
+	}
+	save(nil)
+	check(0)
+	check(3, "--fail-on", "high")
+	check(0, "--fail-on", "critical")
+	save([]string{"192.0.2.2"})
+	check(1, "--fail-on", "high")
+}
+
+func TestScopedImportRebuildAndQueryMatchObservedDeviceIdentity(t *testing.T) {
+	t.Parallel()
+	home, root := t.TempDir(), t.TempDir()
+	at := time.Now().Truncate(time.Second)
+	for _, tc := range []struct{ ip, name, model string }{{"192.0.2.1", "core-a", "S5130"}, {"192.0.2.2", "lab-a", "S5130"}, {"192.0.2.3", "core-b", "S6520"}} {
+		addr := netip.MustParseAddr(tc.ip)
+		c := capture.Capture{Host: addr, Prompt: "<" + tc.name + ">", Outputs: []capture.Output{
+			{Command: "display interface brief", Raw: "Brief information on interfaces in bridge mode:\n", RecordedAt: at},
+			{Command: "display version", Raw: "H3C Comware Software, Version 7.1, Release 1000\nH3C " + tc.model + " uptime is 1 week\n", RecordedAt: at},
+		}}
+		if err := snapshot.WriteDir(t.Context(), filepath.Join(root, tc.ip), c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(code int, args ...string) []byte {
+		t.Helper()
+		var out, diag bytes.Buffer
+		got := Run(t.Context(), append([]string{"--no-settings", "--quiet", "--json"}, args...), Env{Home: home, Stdout: &out, Stderr: &diag})
+		if got != code {
+			t.Fatalf("%v: exit %d, stdout %s stderr %s", args, got, &out, &diag)
+		}
+		return out.Bytes()
+	}
+	sel := []string{"--select", "vendor=h3c model=S51* ip=192.0.2.1-3", "--exclude", "hostname=LAB-*"}
+	var imported struct{ Result workflow.ImportResult }
+	if err := json.Unmarshal(run(0, append([]string{"ledger", "import", root}, sel...)...), &imported); err != nil ||
+		!slices.Equal(imported.Result.Manifest.SourceHosts, []string{"192.0.2.1"}) || imported.Result.Decoded != 1 {
+		t.Fatalf("scoped import: %+v %v", imported, err)
+	}
+	if err := json.Unmarshal(run(0, "ledger", "rebuild"), &imported); err != nil || imported.Result.Decoded != 1 {
+		t.Fatalf("rebuilt a different fleet: %+v %v", imported, err)
+	}
+	var status struct{ Result []deviceStatus }
+	if err := json.Unmarshal(run(0, "collection", "status", "--select", "model=S51*", "--exclude", "hostname=LAB-*"), &status); err != nil || len(status.Result) != 1 || status.Result[0].Device.Name != "core-a" {
+		t.Fatalf("status: %+v %v", status, err)
+	}
+	run(1, "ledger", "import", root, "--exclude", "ip=192.0.2.0/24")
+}
+
+func TestExclusionOfAnyObservedHostnameWins(t *testing.T) {
+	t.Parallel()
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1"), Name: "inventory-name", Vendor: "Cisco"}, time.Now())
+	d.System.Hostname = "observed-name"
+	d.System.Model = "C9300"
+	l := ledger.New("old", d.Observed, []*swtele.Device{d})
+	for _, exclude := range []string{"hostname=inventory-name", "hostname=observed-name", "model=C93*"} {
+		sel, err := device.ParseSelection([]string{"vendor=cisco"}, []string{exclude})
+		if err != nil || len(l.Select(sel)) != 0 {
+			t.Fatalf("exclusion %s failed, err=%v", exclude, err)
+		}
+	}
+}
