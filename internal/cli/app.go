@@ -95,7 +95,7 @@ func (a *app) root() *cobra.Command {
 			return nil
 		}
 		sp := a.refresh[cmd]
-		if cmd.Name() == "collect" || cmd.Name() == "watch" || sp != nil && (sp.on || sp.maxAge != "") {
+		if cmd.Name() == "collect" || cmd.Name() == "watch" || sp != nil && (sp.live || sp.on || sp.maxAge != "") {
 			return invalid("在线采集与 --offline 或 --batch 冲突")
 		}
 		return nil

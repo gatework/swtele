@@ -27,6 +27,7 @@ const maxRefresh = 50
 type refreshSpec struct {
 	dims    []evidence.Dimension
 	related func(s *session, args []string) []*swtele.Device
+	live    bool
 	on      bool
 	maxAge  string
 }
@@ -46,8 +47,11 @@ var (
 // refreshable adds --refresh and --max-age to cmd.
 func (a *app) refreshable(cmd *cobra.Command, dims []evidence.Dimension, related func(*session, []string) []*swtele.Device) *cobra.Command {
 	sp := &refreshSpec{dims: dims, related: related}
+	cmd.Flags().BoolVar(&sp.live, "live", false, "仅使用本次联机采集的运行数据")
 	cmd.Flags().BoolVar(&sp.on, "refresh", false, flagRefresh)
 	cmd.Flags().StringVar(&sp.maxAge, "max-age", "", flagMaxAge)
+	cmd.MarkFlagsMutuallyExclusive("live", "refresh")
+	cmd.MarkFlagsMutuallyExclusive("live", "max-age")
 	if a.refresh == nil {
 		a.refresh = map[*cobra.Command]*refreshSpec{}
 	}
@@ -91,7 +95,7 @@ func endpointDevices(s *session, args []string) []*swtele.Device {
 // to the new batch.
 func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error {
 	sp := a.refresh[cmd]
-	if sp == nil || !sp.on && sp.maxAge == "" {
+	if sp == nil || !sp.live && !sp.on && sp.maxAge == "" {
 		return nil
 	}
 	maxAge, err := parseAge(sp.maxAge)
@@ -116,6 +120,14 @@ func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error 
 	case len(targets) > maxRefresh:
 		return invalid("将刷新 %d 台设备，超过 %d 台上限；请缩小选择范围，或用 swtele collect 全量采集", len(targets), maxRefresh)
 	}
+	if sp.live {
+		v, err := s.r.App.Live(cmd.Context(), targets, sp.dims)
+		if err != nil {
+			return err
+		}
+		s.replaceView(v)
+		return nil
+	}
 	cfg, _, err := a.configs(cmd.Context(), s.r, "")
 	if err != nil {
 		return err
@@ -135,13 +147,17 @@ func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error 
 	if nv == s.v {
 		return nil
 	}
+	s.replaceView(nv)
+	return nil
+}
+
+func (s *session) replaceView(nv *workflow.View) {
 	keep := map[string]bool{}
 	for _, d := range s.devs {
 		keep[d.Identity.Mgmt.String()] = true
 	}
 	s.v, s.q = nv, query.Context{Ledger: nv.Ledger, Graph: nv.Graph, Prev: nv.Prev}
 	s.devs = slices.DeleteFunc(nv.Ledger.Devices(), func(d *swtele.Device) bool { return !keep[d.Identity.Mgmt.String()] })
-	return nil
 }
 
 // refreshNote tells on stderr what was collected, so that table output

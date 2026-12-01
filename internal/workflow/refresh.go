@@ -66,6 +66,55 @@ func freshEnough(d *swtele.Device, dims []evidence.Dimension, maxAge time.Durati
 	return true
 }
 
+// Live builds a query view exclusively from this invocation. Historical batches
+// and configuration overlays cannot supply missing runtime observations.
+func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidence.Dimension) (*View, error) {
+	if a.Refresher == nil {
+		return nil, ErrNoRefresher
+	}
+	hosts := make([]netip.Addr, 0, len(devices))
+	pending := make(map[netip.Addr]*swtele.Device, len(devices))
+	for _, d := range devices {
+		h := d.Identity.Mgmt
+		hosts = append(hosts, h)
+		pending[h] = d
+	}
+	cr, err := a.Refresher.Refresh(ctx, hosts, dims)
+	if err != nil {
+		return nil, err
+	}
+	if len(cr.Failed) > 0 {
+		return nil, fmt.Errorf("workflow: live collection failed for %v", cr.Failed)
+	}
+	current := make([]*swtele.Device, 0, len(hosts))
+	for _, c := range cr.Captures {
+		target := pending[c.Host]
+		if target == nil {
+			return nil, fmt.Errorf("workflow: unexpected live capture for %s", c.Host)
+		}
+		r := a.decodeCapture(ctx, onlineInput(capture.Capture{}, c), nil, &swtele.Device{Identity: target.Identity})
+		if r.err != nil {
+			return nil, fmt.Errorf("workflow: live capture %s: %w", c.Host, r.err)
+		}
+		required := a.Refresher.Dimensions(target.Identity.Platform)
+		var applicable []evidence.Dimension
+		for _, dim := range required {
+			if dim != swtele.DimConfig && (len(dims) == 0 || slices.Contains(dims, dim)) {
+				applicable = append(applicable, dim)
+			}
+		}
+		if len(applicable) == 0 || !r.dev.Coverage.Complete(applicable...) {
+			return nil, fmt.Errorf("workflow: incomplete live coverage for %s", c.Host)
+		}
+		delete(pending, c.Host)
+		current = append(current, r.dev)
+	}
+	if len(pending) > 0 || len(current) == 0 {
+		return nil, fmt.Errorf("workflow: missing live captures: %w", ErrNoCaptures)
+	}
+	return publishedView(ledger.Manifest{Batch: "live", At: a.now()}, nil, current), nil
+}
+
 // Refresh collects req.Dims of the stale req.Devices again and saves the
 // view's batch with those devices replaced as a new batch derived from
 // it. It returns the new view (v itself when nothing was stale).
