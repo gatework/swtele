@@ -138,6 +138,7 @@ func scoreText(score int) string {
 func observed[T any](v T, ok bool) swtele.Opt[T] { return swtele.Opt[T]{V: v, OK: ok} }
 
 type deviceSummary struct {
+	DeviceID    string              `json:"device_id"`
 	Device      string              `json:"device"`
 	Mgmt        netip.Addr          `json:"mgmt"`
 	Platform    string              `json:"platform"`
@@ -155,7 +156,7 @@ type deviceSummary struct {
 func summarizeDevice(r query.DeviceRow) deviceSummary {
 	d := r.Device
 	s := deviceSummary{
-		Device: d.Name(), Mgmt: d.Identity.Mgmt, Platform: d.Identity.Platform,
+		DeviceID: d.Identity.ID, Device: d.Name(), Mgmt: d.Identity.Mgmt, Platform: d.Identity.Platform,
 		Model: d.System.Model, Version: d.System.Version,
 		CPU: observed(query.CPU(d)), Memory: observed(query.Memory(d)), Temperature: observed(query.Temperature(d)),
 		Score: observed(r.Score, r.Score >= 0), Findings: r.Findings,
