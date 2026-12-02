@@ -157,7 +157,7 @@ func (a *app) showInventoryCmd() *cobra.Command {
 		}
 		return a.emit(&o, "清单设备", t, row, "管理地址 "+row.Mgmt.String()+"，"+state)
 	}}
-	cmd.Flags().StringVar(&o.format, "format", "table", flagFormat)
+	addFormats(cmd, &o.format, "table", "table", "json", "csv", "markdown")
 	return cmd
 }
 

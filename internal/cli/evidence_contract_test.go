@@ -321,6 +321,22 @@ func TestCommandBoundary(t *testing.T) {
 	t.Parallel()
 	f := cliFixture{env: cli.Env{Home: t.TempDir()}}
 	f.run(t, 2, "network", "scope", "typo", "--help")
+	for _, tc := range []struct {
+		args []string
+		flag string
+	}{
+		{[]string{"report", "--format", "csv", "--export", filepath.Join(f.env.Home, "output.md")}, "--format"},
+		{[]string{"devices", "--collect", "--cpu-above", "101"}, "--cpu-above"},
+		{[]string{"optics", "--collect", "--abnormal-margin", "NaN"}, "--abnormal-margin"},
+		{[]string{"ledger", "list", "--batch", ""}, "--batch"},
+	} {
+		if body := f.run(t, 2, tc.args...); len(body) != 0 || !strings.Contains(f.diag.String(), tc.flag) {
+			t.Fatalf("%v returned %s, %s", tc.args, body, &f.diag)
+		}
+	}
+	if files, err := os.ReadDir(f.env.Home); err != nil || len(files) > 0 {
+		t.Fatalf("invalid query created files: %v, %v", files, err)
+	}
 	env := cli.Env{Home: f.env.Home, Stdout: failedWriter{}, Stderr: io.Discard}
 	for _, args := range [][]string{{"--help"}, {"ledger", "list"}, {"settings", "validate", "--json"}} {
 		if code := cli.Run(t.Context(), args, env); code != 1 {

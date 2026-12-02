@@ -17,7 +17,6 @@ const (
 	flagBatch   = "使用指定的历史台账批次"
 	flagJSON    = "以 JSON 输出"
 	flagLimit   = "最多显示的行数（0 不限）"
-	flagFormat  = "输出格式：table、json、csv、markdown（topology 另有 mermaid、dot，discover 另有 yaml）"
 	flagSev     = "只显示不低于该级别的发现：info、low、medium、high、critical"
 	flagRule    = "只显示规则 ID 以该前缀开头的发现（可重复）"
 	flagWhy     = "同时显示定位经过的互联端口"

@@ -116,7 +116,16 @@ func (a *app) root() *cobra.Command {
 	}
 	root.PersistentFlags().IntVar(&a.parallel, "parallel", 0, "在线采集并发设备数")
 	root.PersistentFlags().BoolVar(&a.offline, "offline", false, "只读取本地证据")
-	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if err := validateQuery(cmd, args); err != nil {
+			return err
+		}
+		if err := validateOutputFormat(cmd); err != nil {
+			return err
+		}
+		if cmd.Flags().Changed("batch") && strings.TrimSpace(a.batch) == "" {
+			return invalid("--batch 需要指定批次 ID，请用 ledger list 查看")
+		}
 		if cmd.Flags().Changed("parallel") && a.parallel <= 0 {
 			return invalid("--parallel 必须大于 0")
 		}

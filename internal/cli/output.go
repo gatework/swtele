@@ -27,9 +27,34 @@ type outFlags struct {
 	limit   int
 }
 
-func (o *outFlags) add(cmd *cobra.Command, limit int) {
+func addFormats(cmd *cobra.Command, target *string, defaultFormat string, formats ...string) {
+	cmd.Flags().StringVar(target, "format", defaultFormat, "输出格式："+strings.Join(formats, "、"))
+	cmd.Flags().Lookup("format").Annotations = map[string][]string{"formats": formats}
+}
+
+func validateOutputFormat(cmd *cobra.Command) error {
+	if flag := cmd.Flags().Lookup("format"); flag != nil && flag.Changed && len(flag.Annotations["formats"]) > 0 {
+		formats := flag.Annotations["formats"]
+		value := flag.Value.String()
+		if value == "md" {
+			value = "markdown"
+		}
+		if value == "text" && slices.Contains(formats, "table") {
+			value = "table"
+		}
+		if value == "table" && slices.Contains(formats, "text") {
+			value = "text"
+		}
+		if !slices.Contains(formats, value) {
+			return invalid("--format %q 无效，可选 %s", flag.Value.String(), strings.Join(formats, "、"))
+		}
+	}
+	return nil
+}
+
+func (o *outFlags) add(cmd *cobra.Command, limit int, extra ...string) {
 	o.command = cmd
-	cmd.Flags().StringVar(&o.format, "format", "table", flagFormat)
+	addFormats(cmd, &o.format, "table", append([]string{"table", "json", "csv", "markdown"}, extra...)...)
 	cmd.Flags().StringVar(&o.sort, "sort", "", flagSort)
 	cmd.Flags().BoolVar(&o.desc, "desc-order", false, flagDescOrder)
 	cmd.Flags().IntVar(&o.limit, "limit", limit, flagLimit)
