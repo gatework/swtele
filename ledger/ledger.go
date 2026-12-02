@@ -7,6 +7,7 @@ package ledger
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -22,9 +23,10 @@ import (
 
 // Refreshed records the devices and dimensions a refresh renewed.
 type Refreshed struct {
-	Hosts  []string             `json:"hosts"`
-	Failed []string             `json:"failed,omitempty"`
-	Dims   []evidence.Dimension `json:"dims,omitempty"`
+	Retired []string             `json:"retired,omitempty"`
+	Hosts   []string             `json:"hosts"`
+	Failed  []string             `json:"failed,omitempty"`
+	Dims    []evidence.Dimension `json:"dims,omitempty"`
 }
 
 // ErrNoBatch reports a ledger without the requested batch.
@@ -63,6 +65,8 @@ type Manifest struct {
 	Unsupported      []string               `json:"unsupported,omitempty"`
 	// Unavailable retains the selection identity of members without a decoded observation.
 	Unavailable map[string]device.Device `json:"unavailable,omitempty"`
+	// ForwardingDigests bind each normalized routing table to this publication.
+	ForwardingDigests map[string]evidence.Digest `json:"forwarding_sha256,omitempty"`
 	// Inputs identifies each device's decoder input without retaining device text.
 	Inputs map[string]evidence.Digest `json:"inputs,omitempty"`
 	// Receipts record this batch's device observations, including partial collection.
@@ -471,4 +475,28 @@ func (l *Ledger) indexTables(d *swtele.Device) {
 			l.ports[portKey{d, key.port}]++
 		}
 	}
+}
+
+// ForwardingDigest fingerprints the normalized tables and their original observation times.
+func ForwardingDigest(d *swtele.Device) (evidence.Digest, error) {
+	body, err := json.Marshal(d.L3.Forwarding)
+	if err != nil {
+		return "", fmt.Errorf("ledger: encode forwarding tables: %w", err)
+	}
+	return evidence.DigestOf(body), nil
+}
+
+// VerifyForwarding checks the device against its frozen routing-table receipt, when present.
+func (m Manifest) VerifyForwarding(d *swtele.Device) error {
+	host := d.Identity.Mgmt.String()
+	if want := m.ForwardingDigests[host]; want != "" {
+		got, err := ForwardingDigest(d)
+		if err != nil {
+			return err
+		}
+		if got != want {
+			return fmt.Errorf("ledger: forwarding digest mismatch for %s in %s", host, m.Batch)
+		}
+	}
+	return nil
 }

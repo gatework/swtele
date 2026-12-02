@@ -53,8 +53,9 @@ type Config struct {
 	// fixed offset in hours (default 8).
 	Timezone *int `yaml:"timezone"`
 	// Inventory is a netops inventory file naming devices by address.
-	Inventory string                    `yaml:"inventory"`
-	Netdisco  *inventory.NetdiscoConfig `yaml:"netdisco,omitempty"`
+	Inventory             string                    `yaml:"inventory"`
+	InventorySyncInterval time.Duration             `yaml:"inventory_sync_interval,omitempty"`
+	Netdisco              *inventory.NetdiscoConfig `yaml:"netdisco,omitempty"`
 	// TrunkLimit is how many MACs a trunk port without neighbor may learn
 	// before locate treats it as an uplink.
 	TrunkLimit int `yaml:"trunk_limit"`
@@ -343,6 +344,7 @@ func wireInventory(ctx context.Context, r *Resources, inventoryPath string, cred
 		return fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 	}
 	r.Inventory, r.App.Inventory = inv, inv
+	r.runtime, r.App.Collector, r.App.Refresher = nil, nil, nil
 	var snapshots ops.Snapshots
 	if r.Environment != nil {
 		snapshots = nsnap.NewFleet(r.Environment.CacheDir, inv)

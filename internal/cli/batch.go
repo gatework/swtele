@@ -33,9 +33,12 @@ func (a *app) publishedError(err error, result, freshness any) error {
 }
 
 func (a *app) buildCmd() *cobra.Command {
-	var snapshotID, configs string
+	var snapshotID, configs, forwarding string
 	cmd := &cobra.Command{Use: "build --snapshot ID", Short: "从环境的固定运行态快照生成台账批次",
 		Args: cobra.MatchAll(cobra.NoArgs, func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("forwarding") && forwarding == "" {
+				return invalid("--forwarding 需要转发表文件路径")
+			}
 			return a.validateLedgerSources(snapshotID, configs, cmd.Flags().Changed("config-snapshot"))
 		}),
 		Example: "  swtele ledger build --snapshot ID --select site=hq",
@@ -51,7 +54,7 @@ func (a *app) buildCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := r.BuildLedger(cmd.Context(), snapshotID, configs, sel)
+			res, err := r.BuildLedger(cmd.Context(), snapshotID, configs, forwarding, sel)
 			result := struct {
 				SnapshotID       string          `json:"snapshot_id"`
 				ConfigSnapshotID string          `json:"config_snapshot_id,omitempty"`
@@ -99,6 +102,7 @@ func (a *app) buildCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&snapshotID, "snapshot", "", "环境中的运行态快照 ID")
 	cmd.Flags().StringVar(&configs, "config-snapshot", "", "用于叠加配置的固定配置快照 ID")
+	cmd.Flags().StringVar(&forwarding, "forwarding", "", "可选的 IPv4 运行转发表 JSON 文件，随批次冻结")
 	return selectable(cmd)
 }
 

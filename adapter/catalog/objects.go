@@ -24,6 +24,7 @@ type Object struct {
 const objectColumns = "object_type,id,kind,name,scope,mgmt,provider,account,region,vpc,vrf,cidr,from_node,from_port,to_node,to_port,site,fabric,gateway,node,iface,cloud_id,vlan,vni"
 
 type querier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 

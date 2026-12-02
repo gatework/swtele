@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.14.0（2026-12-03）
+
+- `ledger build --snapshot ID --forwarding FILE` 可同时冻结 IPv4 FIB 或已选 RIB。按批次重放时核对逐设备摘要，保留 VRF、覆盖状态、原采样时间与等价下一跳。
+- 管理地址换绑后，采集和刷新会为新设备建立独立基线。趋势按设备 ID 和采样时间分段；路由邻居告警核对相应协议的覆盖和采样时间。
+- `watch` 每轮重读清单，已配置的 Netdisco 来源可按 `inventory_sync_interval` 同步。部分成功的单轮巡检保留批次号，并返回失败设备计数与原因。`settings validate` 同时检查保留期、SSH、调度及通知配置。
+
 ## v0.13.1（2026-12-03）
 
 - 设备查询、清单和采集范围支持同一平台的不同名称。例如，`platform=palo_alto` 可选中记录为 `panos` 的设备。共享解码器的 IOS 与 IOS XE 仍可分别筛选。

@@ -295,6 +295,9 @@ func (s *Store) loadBatch(ctx context.Context, batch string, sel *ledger.Selecti
 		if d.Identity.Mgmt.String() != f {
 			return nil, ledger.Manifest{}, fmt.Errorf("store: device identity mismatch in %s/%s", batch, f)
 		}
+		if err := m.VerifyForwarding(d); err != nil {
+			return nil, ledger.Manifest{}, err
+		}
 		devs = append(devs, d)
 	}
 	if sel != nil {

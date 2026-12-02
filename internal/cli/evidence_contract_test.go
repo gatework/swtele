@@ -25,6 +25,7 @@ import (
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
 	"github.com/gatework/swtele/catalog"
+	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/cli"
 	"github.com/gatework/swtele/ledger"
 )
@@ -246,6 +247,21 @@ func TestInventorySyncCommitsOnlyCompleteNetdiscoResponses(t *testing.T) {
 	payload(t, f.run(t, 0, "inventory", "list", "--offline", "--json"), &after)
 	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("failed sync changed inventory from %+v to %+v", before, after)
+	}
+	r, err := bootstrap.LoadSettings(t.Context(), nboot.Env{Home: home, Environ: f.env.Environ}, bootstrap.Settings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := hits.Load()
+	now := time.Now()
+	if warning, err := r.PrepareWatch(t.Context(), now); warning != nil || err != nil || hits.Load() != requests {
+		t.Fatalf("fresh inventory resynchronized: %v, %v, requests %d", warning, err, hits.Load())
+	}
+	if warning, err := r.PrepareWatch(t.Context(), now.Add(25*time.Hour)); warning == nil || err != nil || hits.Load() <= requests {
+		t.Fatalf("overdue failed sync: %v, %v, requests %d", warning, err, hits.Load())
+	}
+	if d, ok := r.Inventory.ByAddr(netip.MustParseAddr("192.0.2.2")); !ok || d.Name != "fetched" {
+		t.Fatal("failed watch sync lost the last complete source")
 	}
 }
 

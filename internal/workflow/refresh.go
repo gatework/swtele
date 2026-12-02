@@ -235,7 +235,7 @@ func (a *App) staleDevices(v *View, req RefreshRequest, res *RefreshResult) []*s
 	}
 	for _, d := range req.Devices {
 		dims := a.QueryDimensions(d, req.Dims)
-		if !unresolved[d.Identity.Mgmt.String()] && freshEnough(d, dims, req.MaxAge, now) && verifiedDimensions(previousReceipts[d.Identity.Mgmt], dims) {
+		if !a.superseded(d) && !unresolved[d.Identity.Mgmt.String()] && freshEnough(d, dims, req.MaxAge, now) && verifiedDimensions(previousReceipts[d.Identity.Mgmt], dims) {
 			res.Fresh = append(res.Fresh, d.Name())
 			res.Current = append(res.Current, d)
 			res.Receipts = append(res.Receipts, StoredReceipt(d, cache.SourceReused, dims))
@@ -257,6 +257,10 @@ func (a *App) decodeRound(ctx context.Context, v *View, req RefreshRequest, base
 			continue
 		}
 		parent := v.Ledger.ByMgmt(h)
+		if a.superseded(parent) {
+			parent = nil
+			base = capture.Capture{}
+		}
 		rc := rcByHost[h]
 		full, current, c := a.decodeRefresh(ctx, parent, base, fresh, req, rc)
 		if full.err != nil {
@@ -289,7 +293,7 @@ func (a *App) refreshInputs(ctx context.Context, v *View, stale []*swtele.Device
 	bases := map[netip.Addr]capture.Capture{}
 	for _, d := range stale {
 		h := d.Identity.Mgmt
-		if v.Ledger.ByMgmt(h) == nil {
+		if parent := v.Ledger.ByMgmt(h); parent == nil || a.superseded(parent) || !parent.SameInventoryDevice(d.Identity) {
 			bases[h] = capture.Capture{}
 			hosts = append(hosts, h)
 		} else if c, ok := a.parentInput(ctx, d, v.Manifest.Inputs[h.String()], sources); ok {

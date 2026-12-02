@@ -77,8 +77,9 @@ func TestTrendObservationTimesAndExactGrowth(t *testing.T) {
 		return metrics.From(batch, observed, []*swtele.Device{d})
 	}
 	snaps := []metrics.Snapshot{build("a", 0, 0, start), build("b", 1, 0, start), build("c", 2, 2, start+1)}
+	snaps = []metrics.Snapshot{snaps[2], snaps[0], snaps[1]}
 	crc := metrics.Trend(snaps, metrics.CRC, nil, nil)
-	if len(crc) != 1 || len(crc[0].Points) != 2 || crc[0].Growth() != 1 || crc[0].Change() != 1 || crc[0].Points[1].PerHour.V != 0.5 {
+	if len(crc) != 1 || len(crc[0].Points) != 2 || crc[0].Points[0].Batch != "a" || crc[0].Growth() != 1 || crc[0].Change() != 1 || crc[0].Points[1].PerHour.V != 0.5 {
 		t.Errorf("counter samples or exact growth = %+v", crc)
 	}
 	if cpu := metrics.Trend(snaps, metrics.CPU, nil, nil); len(cpu) != 1 || len(cpu[0].Points) != 3 {
@@ -86,5 +87,25 @@ func TestTrendObservationTimesAndExactGrowth(t *testing.T) {
 	}
 	if u := metrics.Trend(snaps, metrics.Util, nil, nil); len(u) != 0 {
 		t.Errorf("utilization without rates = %+v", u)
+	}
+}
+
+func TestTrendSeparatesReassignedAddress(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	old := snap("a", at, 12, -5, 20)
+	fresh := snap("b", at.Add(time.Hour), 92, -5, 30)
+	for host, d := range fresh.Devices {
+		d.ID = "replacement"
+		fresh.Devices[host] = d
+	}
+	rows := metrics.Trend([]metrics.Snapshot{old, fresh}, metrics.CRC, nil, nil)
+	if len(rows) != 2 || rows[0].DeviceID == rows[1].DeviceID {
+		t.Fatalf("identities = %+v", rows)
+	}
+	for _, row := range rows {
+		if len(row.Points) != 1 || row.Points[0].Delta.OK || row.Points[0].Reset {
+			t.Fatalf("incorrect baseline: %+v", row)
+		}
 	}
 }

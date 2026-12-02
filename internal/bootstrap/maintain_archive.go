@@ -22,9 +22,13 @@ import (
 
 // ArchiveRetention resolves independent retention periods.
 func (r *Resources) ArchiveRetention() workflow.Retention {
-	p := r.Config.HistoryRetention
+	return r.Config.retention()
+}
+
+func (cfg Config) retention() workflow.Retention {
+	p := cfg.HistoryRetention
 	d := workflow.DefaultRetention()
-	return workflow.Retention{DetailDays: cmp.Or(p.DetailDays, d.DetailDays), SampleDays: cmp.Or(p.SampleDays, d.SampleDays), DailyDays: cmp.Or(p.DailyDays, d.DailyDays), EndpointDays: cmp.Or(p.EndpointDays, d.EndpointDays)}
+	return workflow.Retention{DetailDays: cmp.Or(p.DetailDays, d.DetailDays), SampleDays: cmp.Or(p.SampleDays, d.SampleDays), DailyDays: cmp.Or(p.DailyDays, d.DailyDays), EndpointDays: cmp.Or(p.EndpointDays, cfg.HistoryDays, d.EndpointDays)}
 }
 
 // BackfillHistory indexes unprojected retained publications in chronological order.
@@ -153,10 +157,6 @@ func (r *Resources) repairArchive(ctx context.Context, h *sqlite.History, byID m
 }
 
 func (r *Resources) configureArchive(readOnly bool) error {
-	p := r.ArchiveRetention()
-	if p.DetailDays < 1 || p.SampleDays < 1 || p.DailyDays < p.SampleDays || p.EndpointDays < 1 {
-		return errors.New("history_retention: invalid retention periods")
-	}
 	if readOnly {
 		return nil
 	}

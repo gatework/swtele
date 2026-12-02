@@ -73,6 +73,10 @@ func TestArchiveTimeWindows(t *testing.T) {
 	if len(currentTrend) != 1 || len(currentTrend[0].Points) != 1 || currentTrend[0].Points[0].Batch != batches[4] || currentTrend[0].DeviceID != "" {
 		t.Fatal(currentTrend)
 	}
+	l.run(t, 0, &currentTrend, "trend", "current", "--batch", batches[4], "--batches", "5", "--port", port)
+	if len(currentTrend) != 1 || len(currentTrend[0].Points) != 1 || currentTrend[0].Points[0].Batch != batches[4] || currentTrend[0].Points[0].Delta.OK {
+		t.Fatalf("replacement inherited retired counter history: %+v", currentTrend)
+	}
 	var series []metrics.Series
 	l.run(t, 0, &series, "trend", "former", "--select", "site=west", "--metric", "crc", "--port", port, "--from", at, "--to", to, "--offline")
 	if len(series) != 2 {

@@ -32,7 +32,15 @@ func (r *Resources) effectiveInventory(ctx context.Context, path string) (*devic
 		yaml = inv.All()
 		r.yamlDevices, r.inventoryPath = yaml, path
 	}
-	rows, err := r.catalogInventory(ctx, yaml, false)
+	var rows []InventoryDevice
+	err := r.readInventory(ctx, func(st *store.Store) error {
+		var err error
+		rows, err = st.Preview(ctx, yaml, false)
+		if err == nil && r.App != nil {
+			r.App.ManagedAddresses, err = st.KnownAddresses(ctx)
+		}
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -166,4 +174,26 @@ func CacheMembers(ctx context.Context, env nboot.Env, opts Settings) (*nboot.Env
 	r := Resources{Config: cfg, Environment: profile, Data: dataDirectory(env, cfg, profile, filepath.Dir(document.Path))}
 	inv, err := r.effectiveInventory(ctx, profile.Inventory)
 	return profile, inv, err
+}
+
+// PrepareWatch refreshes the effective inventory before freezing one scheduled collection.
+func (r *Resources) PrepareWatch(ctx context.Context, now time.Time) (syncErr, loadErr error) {
+	if r.Config.Netdisco != nil {
+		var last time.Time
+		syncErr = r.readInventory(ctx, func(st *store.Store) error {
+			var err error
+			last, err = st.LastSync(ctx, "netdisco")
+			return err
+		})
+		if syncErr == nil && (last.IsZero() || now.Sub(last) >= cmp.Or(r.Config.InventorySyncInterval, 24*time.Hour)) {
+			_, syncErr = r.SyncInventory(ctx)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return syncErr, err
+	}
+	if r.inventoryPath == "" && r.Config.Netdisco == nil && r.runtime == nil && r.App.Collector != nil {
+		return syncErr, nil
+	}
+	return syncErr, wireInventory(ctx, r, r.inventoryPath, r.credentials, false, false)
 }

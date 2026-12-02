@@ -11,17 +11,19 @@ import (
 	"github.com/gatework/netops/device"
 	nsnap "github.com/gatework/netops/store/snapshot"
 
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/adapter/snapshot"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
 )
 
 // BuildLedger decodes immutable evidence using the identities admitted at import.
-func (r *Resources) BuildLedger(ctx context.Context, id, configID string, sel device.Selector) (workflow.ImportResult, error) {
+func (r *Resources) BuildLedger(ctx context.Context, id, configID, forwardingFile string, sel device.Selector) (workflow.ImportResult, error) {
 	set, err := r.openSet(ctx, id, "runtime")
 	if err != nil {
 		return workflow.ImportResult{}, err
 	}
-	runtime := &runtimeSet{set: set}
+	runtime := &runtimeSet{set: set, forwardingFile: forwardingFile}
 	var identities []device.Device
 	for _, m := range set.Manifest.Members {
 		identities = append(identities, m.Device)
@@ -58,7 +60,17 @@ func (r *Resources) openSet(ctx context.Context, id, kind string) (*nsnap.Set, e
 	return set, nil
 }
 
-type runtimeSet struct{ set *nsnap.Set }
+type runtimeSet struct {
+	set            *nsnap.Set
+	forwardingFile string
+}
+
+func (s *runtimeSet) Forwarding(ctx context.Context) (map[netip.Addr][]swtele.ForwardingTable, error) {
+	if s.forwardingFile == "" {
+		return map[netip.Addr][]swtele.ForwardingTable{}, nil
+	}
+	return snapshot.ReadForwarding(ctx, s.forwardingFile)
+}
 
 func (s *runtimeSet) Name() string { return s.set.RuntimeDir() }
 func (s *runtimeSet) Hosts(ctx context.Context) ([]netip.Addr, error) {

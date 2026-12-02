@@ -23,7 +23,7 @@ func Open(ctx context.Context, db *sql.DB, write bool) (*Store, error) {
 		return &Store{}, nil
 	}
 	var ready bool
-	if err := db.QueryRowContext(ctx, "SELECT count(*)=2 FROM sqlite_schema WHERE type='table' AND name IN ('catalog_objects','inventory_source_devices')").Scan(&ready); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT count(*)=3 FROM sqlite_schema WHERE name IN ('catalog_objects','inventory_source_devices','inventory_known_address')").Scan(&ready); err != nil {
 		return nil, fmt.Errorf("catalog: inspect schema: %w", err)
 	}
 	if ready {

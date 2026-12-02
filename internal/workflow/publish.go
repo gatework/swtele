@@ -161,7 +161,7 @@ func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, r
 	if err := a.preparePublication(ctx, expected, &m); err != nil {
 		return out, err
 	}
-	parent, err := a.completePublicationBase(ctx, parent)
+	parent, err := a.publicationParent(ctx, &m, parent)
 	if err != nil {
 		return out, err
 	}
@@ -233,7 +233,9 @@ func (a *App) prune(ctx context.Context) (int, error) {
 func publishedView(m ledger.Manifest, parent *View, devs []*swtele.Device) *View {
 	if parent != nil {
 		for _, d := range parent.Ledger.Devices() {
-			if _, replaced := slices.BinarySearch(m.Refreshed.Hosts, d.Identity.Mgmt.String()); replaced {
+			host := d.Identity.Mgmt.String()
+			_, retired := slices.BinarySearch(m.Refreshed.Retired, host)
+			if _, replaced := slices.BinarySearch(m.Refreshed.Hosts, host); replaced || retired {
 				continue
 			}
 			devs = append(devs, d)
@@ -271,4 +273,18 @@ func observed(d *swtele.Device, dims []evidence.Dimension) bool {
 	return slices.ContainsFunc(dims, func(dim evidence.Dimension) bool {
 		return dim != swtele.DimConfig && d.Coverage.Status(dim).Usable()
 	})
+}
+
+func (a *App) publicationParent(ctx context.Context, m *ledger.Manifest, parent *View) (*View, error) {
+	parent, err := a.completePublicationBase(ctx, parent)
+	if err != nil || parent == nil || m.Refreshed == nil {
+		return parent, err
+	}
+	for _, old := range parent.Ledger.Devices() {
+		if a.superseded(old) {
+			m.Refreshed.Retired = append(m.Refreshed.Retired, old.Identity.Mgmt.String())
+		}
+	}
+	slices.Sort(m.Refreshed.Retired)
+	return parent, nil
 }

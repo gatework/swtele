@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -270,5 +271,61 @@ func TestIndexedReadOpensOnlySelectedHostsAndDirectPeers(t *testing.T) {
 	}
 	if _, _, err = s.Load(ctx, m.Batch); err == nil {
 		t.Fatal("fleet load ignored corruption")
+	}
+}
+
+func TestLegacyTrendIdentityFromManifest(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	s, err := store.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := "192.0.2.7"
+	at := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	d := swtele.New(device.Device{ID: "recorded-id", Mgmt: netip.MustParseAddr(host)}, at)
+	d.Collect(swtele.DimCPU, at)
+	m, err := s.Save(t.Context(), at, "", []*swtele.Device{d}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "ledger", m.Batch, "metrics.json")
+	legacy := fmt.Sprintf(`{"schema":2,"batch":%q,"at":%q,"devices":{%q:{"name":"former","collected":{"cpu":%q},"ports":{}}}}`, m.Batch, at.Format(time.RFC3339), host, at.Format(time.RFC3339))
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.OpenReadOnly(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, selection := range []map[string]bool{nil, {host: true}} {
+		snap, err := reader.MetricsFor(t.Context(), m.Batch, selection)
+		if err != nil || snap.Devices[host].ID != "recorded-id" || snap.Devices[host].Name != "former" {
+			t.Fatalf("legacy metrics: %+v, %v", snap, err)
+		}
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != legacy {
+		t.Fatal("read changed legacy metrics", err)
+	}
+}
+
+func TestOversizedManifestPreservesLatest(t *testing.T) {
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	first, err := s.Save(t.Context(), at, "test", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Save(t.Context(), at.Add(time.Minute), strings.Repeat("x", 16<<20), nil, nil); err == nil {
+		t.Fatal("published a manifest beyond the read limit")
+	}
+	if _, m, err := s.Load(t.Context(), ""); err != nil || m.Batch != first.Batch {
+		t.Fatalf("latest after failed publication: %s, %v", m.Batch, err)
+	}
+	if all, err := s.Batches(); err != nil || len(all) != 1 || all[0] != first.Batch {
+		t.Fatalf("published batches: %v, %v", all, err)
 	}
 }

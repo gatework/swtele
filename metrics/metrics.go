@@ -15,7 +15,7 @@ import (
 )
 
 // Schema versions the snapshot file.
-const Schema = 2
+const Schema = 3
 
 // Port is one port's numbers.
 type Port struct {
@@ -29,6 +29,7 @@ type Port struct {
 
 // Device is one device's numbers.
 type Device struct {
+	ID        string                           `json:"id,omitempty"`
 	Name      string                           `json:"name"`
 	Collected map[evidence.Dimension]time.Time `json:"collected"`
 	CPU       swtele.Opt[float64]              `json:"cpu,omitzero"`
@@ -49,7 +50,7 @@ type Snapshot struct {
 func From(batch string, at time.Time, devs []*swtele.Device) Snapshot {
 	s := Snapshot{Schema: Schema, Batch: batch, At: at.UTC(), Devices: make(map[string]Device, len(devs))}
 	for _, d := range devs {
-		m := Device{Name: d.Name(), Collected: map[evidence.Dimension]time.Time{}, Ports: map[string]Port{}}
+		m := Device{ID: d.Identity.Normalize().ID, Name: d.Name(), Collected: map[evidence.Dimension]time.Time{}, Ports: map[string]Port{}}
 		for _, dim := range []evidence.Dimension{swtele.DimCounters, swtele.DimRates, swtele.DimOptics, swtele.DimCPU, swtele.DimMemory, swtele.DimEnvironment} {
 			if sample := d.CollectedAt(dim); !sample.IsZero() {
 				m.Collected[dim] = sample.UTC()

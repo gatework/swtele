@@ -11,9 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/batch"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/job"
+	"github.com/gatework/netops/notify"
 
 	"github.com/gatework/swtele/adapter/observations"
 	"github.com/gatework/swtele/adapter/sqlite"
@@ -43,6 +46,9 @@ func validateSettings(cfg *Config) error {
 	if cfg.Parallel < 0 || cfg.Parallel > batch.MaxWorkers {
 		return errors.Join(nboot.ErrConfig, nboot.FieldError("parallel"))
 	}
+	if err := validateOperations(cfg); err != nil {
+		return errors.Join(nboot.ErrConfig, err)
+	}
 	for _, setting := range []struct {
 		field nboot.FieldError
 		value string
@@ -67,6 +73,50 @@ func validateSettings(cfg *Config) error {
 			return errors.Join(nboot.ErrConfig, nboot.FieldError("observation_sources"))
 		}
 		seen[src.Name] = true
+	}
+	return nil
+}
+
+// Validate operators' settings before opening a store or resolving any secrets.
+func validateOperations(cfg *Config) error {
+	p := cfg.retention()
+	switch {
+	case cfg.InventorySyncInterval < 0:
+		return nboot.FieldError("inventory_sync_interval")
+	case cfg.HistoryDays < 0:
+		return nboot.FieldError("history_days")
+	case cfg.RetentionBatches != nil && *cfg.RetentionBatches < 0:
+		return nboot.FieldError("retention_batches")
+	case cfg.TrunkLimit < 0:
+		return nboot.FieldError("trunk_limit")
+	case cfg.Timezone != nil && (*cfg.Timezone < -12 || *cfg.Timezone > 14):
+		return nboot.FieldError("timezone")
+	case p.DetailDays < 1 || p.SampleDays < 1 || p.DailyDays < p.SampleDays || p.EndpointDays < 1:
+		return nboot.FieldError("history_retention")
+	case cfg.SSH.Port < 0 || cfg.SSH.Port > 65535:
+		return nboot.FieldError("ssh.port")
+	case cfg.SSH.ConnectRetries < 0:
+		return nboot.FieldError("ssh.connect_retries")
+	}
+	switch cfg.SSH.HostKeyPolicy {
+	case "", "strict", "accept-new", "replace":
+	default:
+		return nboot.FieldError("ssh.host_key_policy")
+	}
+	if cfg.Schedule != "" {
+		if _, err := job.ParseSpec(cfg.Schedule, time.UTC); err != nil {
+			return nboot.FieldError("schedule")
+		}
+	}
+	if w := cfg.Webhook; w != nil && w.URL != "" {
+		if _, err := notify.NewWebhook(notify.WebhookOptions{URL: w.URL}); err != nil {
+			return nboot.FieldError("webhook.url")
+		}
+		if w.MinSeverity != "" {
+			if _, err := assess.ParseSeverity(w.MinSeverity); err != nil {
+				return nboot.FieldError("webhook.min_severity")
+			}
+		}
 	}
 	return nil
 }

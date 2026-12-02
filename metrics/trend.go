@@ -176,30 +176,45 @@ func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) b
 	if !ok {
 		return nil
 	}
+	type observation struct {
+		batch, mgmt string
+		device      Device
+		at          time.Time
+	}
+	var samples []observation
 	for _, s := range snaps {
 		for mgmt, d := range s.Devices {
 			at := d.Collected[def.dimension]
 			if at.IsZero() || keep != nil && !keep[mgmt] {
 				continue
 			}
-			sample := Point{Batch: s.Batch, At: at}
-			if def.deviceGauge != nil {
-				addPoint(by, seriesKey{mgmt: mgmt}, d.Name, m, sample, swtele.Opt[uint64]{}, def.deviceGauge(d))
+			samples = append(samples, observation{batch: s.Batch, mgmt: mgmt, device: d, at: at})
+		}
+	}
+	if len(snaps) > 1 {
+		// An imported batch can contain older observations. Preserve publication
+		// order only for ties, so replaying a sample keeps the original batch.
+		slices.SortStableFunc(samples, func(a, b observation) int { return a.at.Compare(b.at) })
+	}
+	for _, obs := range samples {
+		d, mgmt := obs.device, obs.mgmt
+		sample := Point{Batch: obs.batch, At: obs.at}
+		if def.deviceGauge != nil {
+			addPoint(by, seriesKey{mgmt: mgmt, id: cmp.Or(d.ID, mgmt)}, d.Name, m, sample, swtele.Opt[uint64]{}, def.deviceGauge(d))
+			continue
+		}
+		for name, p := range d.Ports {
+			if port != nil && !port(name) {
 				continue
 			}
-			for name, p := range d.Ports {
-				if port != nil && !port(name) {
-					continue
-				}
-				var counter swtele.Opt[uint64]
-				var gauge swtele.Opt[float64]
-				if def.counter != nil {
-					counter = def.counter(p)
-				} else {
-					gauge = def.portGauge(p)
-				}
-				addPoint(by, seriesKey{mgmt, name}, d.Name, m, sample, counter, gauge)
+			var counter swtele.Opt[uint64]
+			var gauge swtele.Opt[float64]
+			if def.counter != nil {
+				counter = def.counter(p)
+			} else {
+				gauge = def.portGauge(p)
 			}
+			addPoint(by, seriesKey{mgmt: mgmt, port: name, id: cmp.Or(d.ID, mgmt)}, d.Name, m, sample, counter, gauge)
 		}
 	}
 	out := make([]Series, 0, len(by))
@@ -207,12 +222,12 @@ func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) b
 		out = append(out, history.series)
 	}
 	slices.SortFunc(out, func(a, b Series) int {
-		return cmp.Or(cmp.Compare(a.Device, b.Device), cmp.Compare(a.Mgmt, b.Mgmt), cmp.Compare(a.Port, b.Port))
+		return cmp.Or(cmp.Compare(a.Device, b.Device), cmp.Compare(a.Mgmt, b.Mgmt), cmp.Compare(a.DeviceID, b.DeviceID), cmp.Compare(a.Port, b.Port))
 	})
 	return out
 }
 
-type seriesKey struct{ mgmt, port string }
+type seriesKey struct{ mgmt, port, id string }
 
 type observations struct {
 	series Series
@@ -227,7 +242,7 @@ func addPoint(by map[seriesKey]*observations, key seriesKey, device string, metr
 	key.port = swtele.InterfaceKey(portName)
 	h := by[key]
 	if h == nil {
-		h = &observations{series: Series{Mgmt: key.mgmt, Device: device, Port: portName, Metric: metric}}
+		h = &observations{series: Series{DeviceID: key.id, Mgmt: key.mgmt, Device: device, Port: portName, Metric: metric}}
 		by[key] = h
 	}
 	var elapsed time.Duration

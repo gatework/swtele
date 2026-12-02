@@ -47,10 +47,7 @@ func (a *app) trendCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			keep := map[string]bool{}
-			for _, d := range s.devs {
-				keep[d.Identity.Mgmt.String()] = true
-			}
+			keep, identities := trendMembers(s)
 			var selected map[string]bool
 			if s.selected {
 				selected = keep
@@ -65,6 +62,11 @@ func (a *app) trendCmd() *cobra.Command {
 				pick = func(p string) bool { return swtele.InterfaceKey(p) == k }
 			}
 			all := metrics.Trend(snaps, m, keep, pick)
+			all = slices.DeleteFunc(all, func(x metrics.Series) bool { return identities[x.Mgmt] != x.DeviceID })
+			for i := range all {
+				// Batch-mode v1 identifies rows by the selected batch and management address.
+				all[i].DeviceID = ""
+			}
 			rows := slices.DeleteFunc(slices.Clone(all), func(x metrics.Series) bool {
 				// A counter that never grew is no trend; neither is a
 				// series that did not worsen every time, with --sustained.
@@ -175,4 +177,15 @@ func signed(v float64) string {
 		return "+" + num(v)
 	}
 	return strings.TrimSpace(num(v))
+}
+
+func trendMembers(s *session) (map[string]bool, map[string]string) {
+	hosts := make(map[string]bool, len(s.devs))
+	ids := make(map[string]string, len(s.devs))
+	for _, d := range s.devs {
+		host := d.Identity.Mgmt.String()
+		hosts[host] = true
+		ids[host] = d.Identity.Normalize().ID
+	}
+	return hosts, ids
 }

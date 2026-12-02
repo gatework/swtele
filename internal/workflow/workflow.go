@@ -181,6 +181,8 @@ var ErrNoCollector = errors.New("workflow: online collection is not configured")
 
 // App wires the ports.
 type App struct {
+	// ManagedAddresses distinguishes retired inventory members from standalone observations.
+	ManagedAddresses map[netip.Addr]bool
 	// FreezeExternal stages external observations before the batch becomes visible.
 	FreezeExternal func(context.Context, *ledger.Manifest) error
 	// PublishedPolicy freezes the effective risk policy alongside the ledger evidence.
@@ -231,7 +233,10 @@ func (a *App) Build(ctx context.Context, src Source, cfg Configs, sel device.Sel
 		return ImportResult{}, err
 	}
 	m.Source = src.Name()
-	results := a.decodeSelected(ctx, src, cfg, hosts, sel)
+	results, err := a.decodeSnapshot(ctx, src, cfg, hosts, sel)
+	if err != nil {
+		return ImportResult{}, err
+	}
 	for _, r := range results {
 		m.SourceHosts = append(m.SourceHosts, r.host.String())
 		if r.partial {
@@ -454,7 +459,10 @@ func (v *View) Assess(ctx context.Context, policy assess.Policy, keep func(*swte
 		}
 		t := &check.Target{Ledger: v.Ledger, Graph: v.Graph, Device: d, Selected: keep, Observed: current.complete}
 		if v.Prev != nil && !previous.unavailable[d.Identity.Mgmt.String()] {
-			t.Prev = v.Prev.ByMgmt(d.Identity.Mgmt)
+			prior := v.Prev.ByMgmt(d.Identity.Mgmt)
+			if prior.SameInventoryDevice(d.Identity) {
+				t.Prev = prior
+			}
 			if t.Prev != nil && previous.receipts[d.Identity.Mgmt] != nil {
 				p := *t.Prev
 				p.Coverage = previous.coverage(&p)
@@ -660,7 +668,10 @@ func (a *App) decodeCapture(ctx context.Context, c capture.Capture, cfg Configs,
 			r.partial = true
 		}
 	}
-	if !r.partial && r.dev.Config == nil && parent != nil && parent.Config != nil {
+	if parent != nil && r.dev.SameInventoryDevice(parent.Identity) && len(r.dev.L3.Forwarding) == 0 {
+		r.dev.L3.Forwarding = parent.L3.Forwarding
+	}
+	if !r.partial && r.dev.Config == nil && parent != nil && r.dev.SameInventoryDevice(parent.Identity) && parent.Config != nil {
 		inheritConfig(r.dev, parent)
 	}
 	return r

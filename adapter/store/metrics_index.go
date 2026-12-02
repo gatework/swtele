@@ -38,8 +38,8 @@ type metricsHeader struct {
 	At     time.Time `json:"at"`
 }
 
-func metricsPrefix(batch string, at time.Time) ([]byte, error) {
-	b, err := json.Marshal(metricsHeader{metrics.Schema, batch, at})
+func metricsPrefix(schema int, batch string, at time.Time) ([]byte, error) {
+	b, err := json.Marshal(metricsHeader{schema, batch, at})
 	if err != nil {
 		return nil, fmt.Errorf("store: encode metrics header: %w", err)
 	}
@@ -49,7 +49,7 @@ func metricsPrefix(batch string, at time.Time) ([]byte, error) {
 // writeMetricFiles retains the released metrics document. Its optional offset index
 // is published under the same lock. Readers of older schema-3 batches need no migration.
 func writeMetricFiles(ctx context.Context, st *nstore.Store, prefix string, m metrics.Snapshot) error {
-	head, err := metricsPrefix(m.Batch, m.At)
+	head, err := metricsPrefix(m.Schema, m.Batch, m.At)
 	if err != nil {
 		return err
 	}
@@ -161,12 +161,22 @@ func (s *Store) indexedMetrics(ctx context.Context, prefix string, idx metricInd
 	if !st.Mode().IsRegular() || st.Size() != idx.Bytes || st.Size() > metricsLimit {
 		return empty, false, nil
 	}
-	head, err := metricsPrefix(mf.Batch, mf.At)
+	head, err := metricsPrefix(metrics.Schema, mf.Batch, mf.At)
 	if err != nil {
 		return empty, false, err
 	}
 	prefixBytes := make([]byte, len(head))
-	if _, err := f.ReadAt(prefixBytes, 0); err != nil || !bytes.Equal(prefixBytes, head) {
+	if _, err := f.ReadAt(prefixBytes, 0); err != nil {
+		return empty, false, nil
+	}
+	legacy := !bytes.Equal(prefixBytes, head)
+	if legacy {
+		head, err = metricsPrefix(2, mf.Batch, mf.At)
+		if err != nil {
+			return empty, false, err
+		}
+	}
+	if !bytes.Equal(prefixBytes, head) {
 		return empty, false, nil
 	}
 	m := metrics.Snapshot{Schema: metrics.Schema, Batch: mf.Batch, At: mf.At, Devices: map[string]metrics.Device{}}
@@ -184,6 +194,9 @@ func (s *Store) indexedMetrics(ctx context.Context, prefix string, idx metricInd
 		d, valid, err := readMetricRange(f, host, row, idx.Bytes)
 		if err != nil || !valid {
 			return empty, false, err
+		}
+		if legacy {
+			d.ID = mf.Index[host].Identity.Normalize().ID
 		}
 		m.Devices[host] = d
 	}

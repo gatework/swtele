@@ -364,3 +364,48 @@ func TestAcquisitionExcludesInventoryAndObservedIdentitiesBeforeOpeningSessions(
 		t.Fatalf("empty scope: %d %v", cr.Devices, err)
 	}
 }
+
+func TestReassignedAddressIsNeverARefreshSeed(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	ctx := t.Context()
+	ds := f.parent.Ledger.Devices()
+	if len(ds) < 2 {
+		t.Fatal("missing parent devices")
+	}
+	inv := f.c.inv.All()
+	for i, d := range ds {
+		next := d.Identity
+		if i < 2 {
+			next.ID = "new-" + next.Mgmt.String()
+		}
+		inv[i] = next
+	}
+	f.c.inv = fixtureInventory(t, inv...)
+	f.app.Inventory = f.c.inv.Inventory
+	res, v, err := f.app.Refresh(ctx, f.parent, workflow.RefreshRequest{Devices: ds[:1], Dims: []evidence.Dimension{swtele.DimCPU}, MaxAge: 72 * time.Hour, Inventory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Fresh) > 0 || len(res.Refreshed) != 1 {
+		t.Fatalf("reused old identity: %+v", res)
+	}
+	got := v.Ledger.Device(ds[0].Identity.Mgmt.String())
+	if got == nil || got.Identity.ID != inv[0].ID || got.Interfaces.Get("GE1/0/1") != nil {
+		t.Fatalf("old interface evidence reused: %+v", got)
+	}
+	stored, err := f.app.Open(ctx, res.Batch, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Ledger.Device(ds[1].Identity.Mgmt.String()) != nil {
+		t.Fatal("carried a reassigned identity forward")
+	}
+	snap, err := f.app.Ledgers.Metrics(ctx, res.Batch)
+	if _, ok := snap.Devices[ds[1].Identity.Mgmt.String()]; err != nil || ok {
+		t.Fatalf("retired identity in derived metrics: %v, %v", ok, err)
+	}
+	if stored.Prev.Device(ds[1].Identity.Mgmt.String()) == nil {
+		t.Fatal("source history disappeared")
+	}
+}

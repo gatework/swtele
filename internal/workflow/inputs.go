@@ -1,11 +1,14 @@
 package workflow
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/gatework/netops/device"
 
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/evidence"
@@ -102,4 +105,24 @@ func (a *App) parentInput(ctx context.Context, old *swtele.Device, digest eviden
 		}
 	}
 	return capture.Capture{}, false
+}
+
+// superseded distinguishes a retired or reassigned member from an unmanaged snapshot device.
+func (a *App) superseded(old *swtele.Device) bool {
+	if old == nil || a.Inventory == nil {
+		return false
+	}
+	if current, ok := a.Inventory.ByAddr(old.Identity.Mgmt); ok {
+		return !old.SameInventoryDevice(current)
+	}
+	if a.ManagedAddresses[old.Identity.Mgmt] {
+		return true
+	}
+	if ids, ok := a.Inventory.(interface {
+		Lookup(id string) (device.Device, bool)
+	}); ok {
+		moved, found := ids.Lookup(cmp.Or(old.Identity.ID, old.Identity.Mgmt.String()))
+		return found && moved.Mgmt != old.Identity.Mgmt
+	}
+	return false
 }

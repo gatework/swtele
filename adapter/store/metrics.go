@@ -16,6 +16,7 @@ import (
 
 	"github.com/gatework/swtele"
 
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/metrics"
 )
 
@@ -112,13 +113,24 @@ func (s *Store) readMetrics(ctx context.Context, batch string) (metrics.Snapshot
 		return m, fmt.Errorf("store: metrics batch %q does not match %q", header.Batch, batch)
 	case header.At.IsZero() || header.Devices == nil:
 		return m, fmt.Errorf("store: incomplete metrics envelope in %s", batch)
-	case header.Schema != metrics.Schema:
+	case header.Schema != 2 && header.Schema != metrics.Schema:
 		return m, fmt.Errorf("store: unsupported metrics schema %d in %s", header.Schema, batch)
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&m); err != nil {
 		return m, fmt.Errorf("store: decode metrics of %s: %w", batch, err)
+	}
+	if m.Schema == 2 {
+		mf, err := s.readManifest(ctx, batch)
+		if err != nil {
+			return m, err
+		}
+		for host, d := range m.Devices {
+			d.ID = mf.Index[host].Identity.Normalize().ID
+			m.Devices[host] = d
+		}
+		m.Schema = metrics.Schema
 	}
 	return m, validateMetrics(m)
 }
@@ -172,7 +184,7 @@ func (s *Store) writeMetrics(ctx context.Context, m metrics.Snapshot) error {
 
 // derivedMetrics runs inside publication. A parent with an old cache can
 // be read from its ledger without writing into the parent's directory.
-func (s *Store) derivedMetrics(ctx context.Context, parent, name string, at time.Time, fresh []*swtele.Device) (metrics.Snapshot, error) {
+func (s *Store) derivedMetrics(ctx context.Context, parent, name string, at time.Time, fresh []*swtele.Device, refresh *ledger.Refreshed) (metrics.Snapshot, error) {
 	base, err := s.readMetrics(ctx, parent)
 	if errors.Is(err, ErrNoMetrics) {
 		base, err = s.rebuildMetrics(ctx, parent)
@@ -181,6 +193,11 @@ func (s *Store) derivedMetrics(ctx context.Context, parent, name string, at time
 		return metrics.Snapshot{}, err
 	}
 	updated := metrics.From(name, at, fresh)
+	if refresh != nil {
+		for _, host := range refresh.Retired {
+			delete(base.Devices, host)
+		}
+	}
 	maps.Copy(base.Devices, updated.Devices)
 	base.Batch, base.At = name, at.UTC()
 	return base, nil

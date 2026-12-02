@@ -280,3 +280,27 @@ func TestStackEvidence(t *testing.T) {
 		t.Fatalf("compared an incomplete stack: %v", got)
 	}
 }
+
+func TestPeerEvidence(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(1000, 0)
+	now, prev := dev(at), dev(at.Add(-time.Hour))
+	now.Observe(swtele.DimOSPF, evidence.StatusComplete)
+	now.Observe(swtele.DimBGP, evidence.StatusPartial)
+	prev.Observe(swtele.DimOSPF, evidence.StatusComplete)
+	now.Collect(swtele.DimOSPF, now.Observed)
+	prev.Collect(swtele.DimOSPF, prev.Observed)
+	now.L3.Peers = []swtele.Peer{
+		{Proto: swtele.ProtoOSPF, Address: netip.MustParseAddr("192.0.2.2"), State: "Full", Established: true, Up: swtele.Some(time.Minute)},
+		{Proto: swtele.ProtoBGP, Address: netip.MustParseAddr("192.0.2.3"), State: "Idle"},
+	}
+	prev.L3.Peers = []swtele.Peer{{Proto: swtele.ProtoOSPF, Address: netip.MustParseAddr("192.0.2.4")}}
+	got := run(t, now, prev)
+	if got["routing.peer_recent"] != 1 || got["routing.peer_down"] != 0 || got["routing.peer_lost"] != 1 {
+		t.Fatalf("per-protocol coverage = %v", got)
+	}
+	now.Collect(swtele.DimOSPF, prev.Observed)
+	if got := run(t, now, prev); got["routing.peer_lost"] != 0 {
+		t.Fatalf("peer reported lost without a later observation: %v", got)
+	}
+}

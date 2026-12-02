@@ -50,3 +50,10 @@ CREATE TABLE IF NOT EXISTS catalog_objects (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS catalog_objects_current ON catalog_objects(object_type,id) WHERE valid_to IS NULL;
 CREATE INDEX IF NOT EXISTS catalog_objects_interval ON catalog_objects(object_type,id,valid_from,valid_to);
+
+CREATE TABLE IF NOT EXISTS catalog_managed_addresses (mgmt TEXT PRIMARY KEY);
+INSERT OR IGNORE INTO catalog_managed_addresses(mgmt) SELECT mgmt FROM inventory_source_devices;
+CREATE TRIGGER IF NOT EXISTS inventory_known_address AFTER INSERT ON inventory_source_devices
+BEGIN
+    INSERT OR IGNORE INTO catalog_managed_addresses(mgmt) VALUES(NEW.mgmt);
+END;

@@ -24,6 +24,7 @@ import (
 
 // oneHostRound supplies only the selected device's new answers.
 type oneHostRound struct {
+	failed []string
 	source workflow.Source
 	input  capture.Capture
 }
@@ -35,7 +36,7 @@ func (o oneHostRound) Collect(_ context.Context, _ device.Selector, _ *ledger.Le
 		events.Started(o.input.Host)
 		events.Finished(o.input.Host, true)
 	}
-	return workflow.CollectResult{Devices: 1, Collected: 1, Captures: []capture.Capture{o.input}}, nil
+	return workflow.CollectResult{Devices: 1 + len(o.failed), Failed: o.failed, Collected: 1, Captures: []capture.Capture{o.input}}, nil
 }
 func (o oneHostRound) Refresh(ctx context.Context, _ []netip.Addr, _ []evidence.Dimension, events workflow.CollectionEvents) (workflow.CollectResult, error) {
 	return o.Collect(ctx, device.Selector{}, nil, events)
@@ -153,4 +154,42 @@ func (o oneHostRound) Targets(sel device.Selector, _ *ledger.Ledger) ([]device.D
 		return []device.Device{id}, nil
 	}
 	return nil, nil
+}
+
+func TestWatchReportsPublishedPartialBatch(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	a := &app{env: Env{Home: t.TempDir(), Now: time.Now, Stdout: &out, Stderr: &out}}
+	r, err := a.load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	online := refreshInputs(t, time.Now().Add(-time.Hour))
+	online.failed = []string{"192.0.2.2"}
+	r.App.Collector, r.App.Refresher = online, online
+	cmd := a.root()
+	a.invocation = ncli.Configure(cmd)
+	cmd.SetArgs([]string{"watch", "--once", "--json"})
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	err = cmd.ExecuteContext(t.Context())
+	if err == nil {
+		t.Fatalf("partial exit: %v", err)
+	}
+	var doc struct {
+		Result struct{ Status, Summary, Reason string }
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.App.Open(t.Context(), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := doc.Result
+	for _, part := range []string{v.Manifest.Batch, "采集 1/2 台", "失败 1 台"} {
+		if rec.Status != "failed" || !strings.Contains(rec.Summary, part) || !strings.Contains(rec.Reason, "采集失败") {
+			t.Fatalf("published batch missing from partial watch: %+v", rec)
+		}
+	}
 }

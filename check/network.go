@@ -141,22 +141,12 @@ func routingRules() []rule {
 		}, peerDown),
 		assess.Check(assess.Meta{
 			ID: "routing.peer_recent", Title: "路由邻居近期重建", Severity: assess.SeverityMedium, Category: assess.CategoryRuntime,
-			Requires: dims(swtele.DimBGP),
-			Params:   []assess.Param{assess.Integer("hours", 24)},
+			Params: []assess.Param{assess.Integer("hours", 24)},
 		}, peerRecent),
 		assess.Check(assess.Meta{
 			ID: "routing.peer_lost", Title: "路由邻居消失", Severity: assess.SeverityHigh, Category: assess.CategoryDrift,
 		}, peerLost),
 	}
-}
-
-// observed reports whether the peers of proto were decoded completely.
-func observed(d *swtele.Device, proto swtele.Protocol) bool {
-	dim := swtele.DimOSPF
-	if proto == swtele.ProtoBGP {
-		dim = swtele.DimBGP
-	}
-	return d.Coverage.Status(dim).Complete()
 }
 
 func peerKey(p swtele.Peer) string {
@@ -172,7 +162,7 @@ func peerDown(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	var out []assess.Finding
 	for _, p := range t.Device.L3.Peers {
-		if !p.Established {
+		if p.State != "" && !p.Established && t.complete(t.Device, p.Dimension()) {
 			out = append(out, peerFinding(t, p, "路由邻居未建立", fmt.Sprintf("%s %s 状态 %s", p.Proto, p.Address, p.State)))
 		}
 	}
@@ -184,7 +174,7 @@ func peerRecent(in assess.Input[*Target]) []assess.Finding {
 	window := time.Duration(in.Params.Integer("hours")) * time.Hour
 	var out []assess.Finding
 	for _, p := range t.Device.L3.Peers {
-		if up, ok := p.Up.Get(); ok && p.Established && up < window {
+		if up, ok := p.Up.Get(); ok && p.Established && up >= 0 && up < window && t.complete(t.Device, p.Dimension()) {
 			out = append(out, peerFinding(t, p, "路由邻居近期重建", fmt.Sprintf("%s %s 已建立 %s", p.Proto, p.Address, up.Round(time.Minute))))
 		}
 	}
@@ -203,7 +193,8 @@ func peerLost(in assess.Input[*Target]) []assess.Finding {
 	var out []assess.Finding
 	for _, p := range t.Prev.L3.Peers {
 		// Only a protocol observed completely both times can lose a peer.
-		if !observed(t.Device, p.Proto) || !observed(t.Prev, p.Proto) {
+		dim := p.Dimension()
+		if !t.complete(t.Device, dim) || !t.Prev.Coverage.Complete(dim) || t.Device.SampleInterval(t.Prev, dim) == 0 {
 			continue
 		}
 		if !now[peerKey(p)] {

@@ -330,6 +330,16 @@ func validateInventory(ctx context.Context, tx *sql.Tx) error {
 
 // LastSync returns the last successful reconciliation for a source.
 func (s *Store) LastSync(ctx context.Context, source string) (time.Time, error) {
+	if s.db == nil {
+		return time.Time{}, nil
+	}
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog_sources')").Scan(&exists); err != nil {
+		return time.Time{}, fmt.Errorf("catalog: inspect synchronization state: %w", err)
+	}
+	if !exists {
+		return time.Time{}, nil
+	}
 	var ns sql.NullInt64
 	if err := s.db.QueryRowContext(ctx, "SELECT MAX(synced_ns) FROM catalog_sources WHERE source=?", source).Scan(&ns); err != nil {
 		return time.Time{}, fmt.Errorf("catalog: %w", err)
@@ -458,27 +468,8 @@ func (s *Store) InventorySnapshot(ctx context.Context) (devices []DeviceEntry, k
 		if devices, err = effective(rows, false); err != nil {
 			return err
 		}
-		r, err := tx.QueryContext(ctx, "SELECT mgmt FROM catalog_managed_addresses")
-		if err != nil {
-			return fmt.Errorf("catalog: list managed addresses: %w", err)
-		}
-		defer func() { _ = r.Close() }()
-		known = map[netip.Addr]bool{}
-		for r.Next() {
-			var raw string
-			if err := r.Scan(&raw); err != nil {
-				return fmt.Errorf("catalog: managed address: %w", err)
-			}
-			addr, err := netip.ParseAddr(raw)
-			if err != nil {
-				return fmt.Errorf("catalog: managed address: %w", err)
-			}
-			known[addr] = true
-		}
-		if err := r.Err(); err != nil {
-			return fmt.Errorf("catalog: managed addresses: %w", err)
-		}
-		return nil
+		known, err = knownAddresses(ctx, tx)
+		return err
 	})
 	return devices, known, err
 }
@@ -533,4 +524,48 @@ func (s *Store) previewRows(ctx context.Context, yaml []device.Device, address n
 		})
 	}
 	return rows, nil
+}
+
+// KnownAddresses includes retired catalog members without initializing a legacy database.
+func (s *Store) KnownAddresses(ctx context.Context) (map[netip.Addr]bool, error) {
+	if s.db == nil {
+		return map[netip.Addr]bool{}, nil
+	}
+	return knownAddresses(ctx, s.db)
+}
+
+func knownAddresses(ctx context.Context, q querier) (map[netip.Addr]bool, error) {
+	var table string
+	err := q.QueryRowContext(ctx, "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('inventory_source_devices','catalog_managed_addresses') ORDER BY name LIMIT 1").Scan(&table)
+	if errors.Is(err, sql.ErrNoRows) {
+		return map[netip.Addr]bool{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("catalog: managed address schema: %w", err)
+	}
+	query := "SELECT DISTINCT mgmt FROM inventory_source_devices"
+	if table == "catalog_managed_addresses" {
+		query = "SELECT mgmt FROM catalog_managed_addresses"
+	}
+	r, err := q.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("catalog: list managed addresses: %w", err)
+	}
+	defer func() { _ = r.Close() }()
+	known := map[netip.Addr]bool{}
+	for r.Next() {
+		var raw string
+		if err := r.Scan(&raw); err != nil {
+			return nil, fmt.Errorf("catalog: managed address: %w", err)
+		}
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			return nil, fmt.Errorf("catalog: managed address: %w", err)
+		}
+		known[addr] = true
+	}
+	if err := r.Err(); err != nil {
+		return nil, fmt.Errorf("catalog: managed addresses: %w", err)
+	}
+	return known, nil
 }

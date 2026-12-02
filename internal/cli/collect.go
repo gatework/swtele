@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 	"time"
@@ -148,17 +149,13 @@ func (a *app) watchCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			selectors, err := collectionSelectors(cmd, args, r.Inventory)
-			if err != nil {
+			if a.offline {
+				return invalid("watch 需要在线采集，与 --offline 冲突")
+			}
+			if _, err := selectDevices(cmd, args); err != nil {
 				return err
 			}
-			expr := every
-			if expr == "" {
-				expr = r.Config.Schedule
-			}
-			if expr == "" {
-				expr = "@every 4h"
-			}
+			expr := cmp.Or(every, r.Config.Schedule, "@every 4h")
 			spec, err := job.ParseSpec(expr, time.Local)
 			if err != nil {
 				return invalid("无效的计划 %q：%w", expr, err)
@@ -171,14 +168,24 @@ func (a *app) watchCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			var cause error
 			j := job.Job{Name: "swtele.watch", Spec: spec, Timeout: 6 * time.Hour,
-				Run: func(ctx context.Context) (string, error) { return a.watchRun(ctx, r, bus, selectors) }}
+				Run: func(ctx context.Context) (string, error) {
+					summary, err := a.scheduledCollection(ctx, r, cmd, args, bus)
+					if once {
+						cause = err
+					} else {
+						logWatch(cmd.ErrOrStderr(), summary, err)
+					}
+					return summary, err
+				}}
 			s, err := job.NewScheduler([]job.Job{j}, job.Options{History: hist, Events: bus, Source: "swtele"})
 			if err != nil {
 				return err
 			}
 			if once {
-				return a.writeWatchResult(s.RunNow(cmd.Context(), j))
+				run := s.RunNow(cmd.Context(), j)
+				return a.writeWatchResult(run, cause)
 			}
 			out := a.out()
 			if a.json {
@@ -200,10 +207,17 @@ func (a *app) watchCmd() *cobra.Command {
 }
 
 // writeWatchResult reports a single run and maps its status to the command result.
-func (a *app) writeWatchResult(run job.Run) error {
+func (a *app) writeWatchResult(run job.Run, cause error) error {
 	var err error
 	if a.json {
-		err = a.invocation.WriteResult(run, nil)
+		var reason string
+		if cause != nil {
+			reason = term.SingleLine(cause.Error())
+		}
+		err = a.invocation.WriteResult(struct {
+			job.Run
+			Reason string `json:"reason,omitempty"`
+		}{run, reason}, nil)
 	} else {
 		_, err = fmt.Fprintf(a.out(), "%s：%s %v\n", run.Status, run.Summary, run.Codes)
 	}
@@ -216,6 +230,9 @@ func (a *app) writeWatchResult(run job.Run) error {
 	case job.StatusCancelled:
 		return context.Canceled
 	case job.StatusFailed:
+		if cause != nil {
+			return cause
+		}
 		return fmt.Errorf("巡检失败：%v", run.Codes)
 	default:
 		return fmt.Errorf("未知巡检状态：%q", run.Status)
@@ -232,6 +249,9 @@ func (a *app) bus(r *bootstrap.Resources) (*event.Bus, error) {
 func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.Bus, selectors device.Selector) (string, error) {
 	cr, ir, err := a.collectOnce(ctx, r, selectors, "", workflow.CollectionEvents{})
 	if err != nil {
+		if ir.Manifest.Batch != "" {
+			return "已发布批次 " + ir.Manifest.Batch, err
+		}
 		return "", err
 	}
 	s := &session{v: cr.View, r: r}
@@ -265,5 +285,33 @@ func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.B
 	if err := bus.Publish(ctx, events...); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("采集 %d/%d 台，批次 %s，高危发现 %d，终端迁移 %d", cr.Collected, cr.Devices, ir.Manifest.Batch, high, len(ir.Moves)), partialCollection(cr)
+	summary := fmt.Sprintf("采集 %d/%d 台，批次 %s，高危发现 %d，终端迁移 %d", cr.Collected, cr.Devices, ir.Manifest.Batch, high, len(ir.Moves))
+	if err := partialCollection(cr); err != nil {
+		return fmt.Sprintf("%s，失败 %d 台，部分 %d 台", summary, len(cr.Failed), len(cr.Partial)), err
+	}
+	return summary, nil
+}
+
+func (a *app) scheduledCollection(ctx context.Context, r *bootstrap.Resources, cmd *cobra.Command, args []string, bus *event.Bus) (string, error) {
+	warning, err := r.PrepareWatch(ctx, a.env.Now())
+	if err != nil {
+		return "", err
+	}
+	if warning != nil {
+		fmt.Fprintln(cmd.ErrOrStderr(), "清单同步失败，使用已有清单："+term.SingleLine(warning.Error()))
+	}
+	selectors, err := collectionSelectors(cmd, args, r.Inventory)
+	if err != nil {
+		return "", err
+	}
+	return a.watchRun(ctx, r, bus, selectors)
+}
+
+func logWatch(w io.Writer, summary string, cause error) {
+	if summary != "" {
+		fmt.Fprintln(w, term.SingleLine(summary))
+	}
+	if cause != nil && !errors.Is(cause, context.Canceled) {
+		fmt.Fprintln(w, errText(cause))
+	}
 }

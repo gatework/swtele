@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,8 @@ import (
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 	nsnap "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/ledger"
 
 	"github.com/gatework/swtele/internal/cli"
@@ -322,4 +325,63 @@ func checkFrozenCollection(t *testing.T, home, batch, snapshot string) {
 	if len(assets) != 2 || assets[0].Device.ID != "a" || !strings.Contains(assets[0].Version, "HISTORY") || assets[1].Device.ID != "b" || assets[1].Status != "failed" {
 		t.Fatalf("pinned asset evidence: %+v", assets)
 	}
+}
+
+func TestLedgerBuildFreezesForwarding(t *testing.T) {
+	t.Parallel()
+	home, source := t.TempDir(), t.TempDir()
+	writeEnvironment(t, home, "devices:\n  - {id: leaf, mgmt: 192.0.2.1, platform: h3c}\n")
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	versionSnapshot(t, source, "192.0.2.1", "R1", at)
+	id := importSnapshot(t, home, source, "")
+	routes := filepath.Join(source, "forwarding.json")
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(routes, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	table := `[{"vrf":"default","family":"ipv4","observed_at":"2026-01-02T11:04:05+08:00","coverage":"complete","entries":[{"prefix":"203.0.113.0/24","installed":true,"next_hops":[{"action":"discard"}]}]}]`
+	write(`{"192.0.2.99":` + table + "}")
+	runDocument(t, home, 1, "ledger", "build", "--snapshot", id, "--forwarding", routes)
+	write(`{"192.0.2.1":` + table + "}")
+	doc := runDocument(t, home, 0, "ledger", "build", "--snapshot", id, "--forwarding", routes)
+	var result struct{ Batch struct{ Batch string } }
+	if err := json.Unmarshal(doc.Result, &result); err != nil || result.Batch.Batch == "" {
+		t.Fatalf("missing batch: %s (%v)", doc.Result, err)
+	}
+	batch := result.Batch.Batch
+	write("{}")
+	doc = runDocument(t, home, 0, "device", "192.0.2.1", "--batch", batch, "--offline")
+	var devices []swtele.Device
+	if err := json.Unmarshal(doc.Result, &devices); err != nil || len(devices) != 1 {
+		t.Fatalf("device replay: %v, %d devices", err, len(devices))
+	}
+	tables := devices[0].L3.Forwarding
+	if len(tables) != 1 || tables[0].VRF != "" || !tables[0].ObservedAt.Equal(at) || len(tables[0].Entries) != 1 || tables[0].Entries[0].NextHops[0].Action != "discard" {
+		t.Fatalf("frozen forwarding = %+v", tables)
+	}
+	root := (nboot.Env{Home: home, App: "swtele"}).ToolDir("test")
+	points, err := sqlite.BatchPoints(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, manifest, err := sqlite.LoadBatch(t.Context(), root, points[batch])
+	if err != nil || !manifest.ForwardingDigests["192.0.2.1"].Valid() {
+		t.Fatalf("archived receipt: %v, %v", manifest.ForwardingDigests, err)
+	}
+	archived := archive.ByMgmt(netip.MustParseAddr("192.0.2.1"))
+	if archived == nil || !reflect.DeepEqual(archived.L3.Forwarding, tables) {
+		t.Fatal("SQLite replay changed frozen routes")
+	}
+	name := filepath.Join(root, "ledger", batch, "devices", "192.0.2.1.json")
+	body, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = bytes.Replace(body, []byte("203.0.113.0/24"), []byte("198.51.100.0/24"), 1)
+	if err := os.WriteFile(name, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	runDocument(t, home, 1, "device", "192.0.2.1", "--batch", batch, "--offline")
 }

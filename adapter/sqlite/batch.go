@@ -123,6 +123,9 @@ func loadBatch(ctx context.Context, root string, p BatchPoint, targets []string)
 		}
 		devices := make([]*swtele.Device, 0, len(devs))
 		for _, h := range m.Devices {
+			if err := m.VerifyForwarding(devs[h]); err != nil {
+				return err
+			}
 			devices = append(devices, devs[h])
 		}
 		if counts != nil {

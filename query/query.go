@@ -50,7 +50,11 @@ func (c Context) prev(d *swtele.Device) *swtele.Device {
 	if c.Prev == nil {
 		return nil
 	}
-	return c.Prev.ByMgmt(d.Identity.Mgmt)
+	prev := c.Prev.ByMgmt(d.Identity.Mgmt)
+	if !prev.SameInventoryDevice(d.Identity) {
+		return nil
+	}
+	return prev
 }
 
 // sortDevices orders rows by device address.

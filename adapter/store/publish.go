@@ -101,6 +101,12 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 	if m.Index == nil {
 		m.Index = make(map[string]ledger.DeviceIndex, len(devs))
 	}
+	if m.Refreshed != nil {
+		for _, host := range m.Refreshed.Retired {
+			delete(m.Index, host)
+		}
+	}
+	m.ForwardingDigests = make(map[string]evidence.Digest)
 	changed := make(map[string]bool, len(devs))
 	for _, d := range devs {
 		host := d.Identity.Mgmt.String()
@@ -108,7 +114,7 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 			return fmt.Errorf("store: invalid or duplicate device address %q", host)
 		}
 		m.Index[host] = ledger.IndexDevice(d)
-		if _, err := b.WriteJSON(ctx, "devices/"+host+".json", d); err != nil {
+		if err := writeDevice(ctx, b, d, m.ForwardingDigests); err != nil {
 			return err
 		}
 		changed[host] = true
@@ -121,7 +127,12 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 		}
 	}
 	if m.Refreshed != nil {
-		m.Refreshed = &ledger.Refreshed{Hosts: slices.Clone(m.Devices), Dims: sortedUnique(m.Refreshed.Dims), Failed: sortedUnique(m.Failed)}
+		m.Refreshed = &ledger.Refreshed{Hosts: slices.Clone(m.Devices), Retired: sortedUnique(m.Refreshed.Retired), Dims: sortedUnique(m.Refreshed.Dims), Failed: sortedUnique(m.Failed)}
+	}
+	if m.Refreshed != nil {
+		for _, host := range m.Refreshed.Retired {
+			changed[host] = true
+		}
 	}
 	if err := s.inherit(ctx, b, m, parent, changed); err != nil {
 		return err
@@ -131,7 +142,7 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 	var snap metrics.Snapshot
 	if parent.Batch != "" {
 		var err error
-		if snap, err = s.derivedMetrics(ctx, parent.Batch, m.Batch, m.At, devs); err != nil {
+		if snap, err = s.derivedMetrics(ctx, parent.Batch, m.Batch, m.At, devs, m.Refreshed); err != nil {
 			return err
 		}
 	} else {
@@ -206,12 +217,15 @@ func (s *Store) inherit(ctx context.Context, b *nstore.Store, m *ledger.Manifest
 			return err
 		}
 		m.Devices = append(m.Devices, host)
+		if digest := parent.ForwardingDigests[host]; digest != "" {
+			m.ForwardingDigests[host] = digest
+		}
 		if digest := parent.Inputs[host]; digest != "" {
 			m.Inputs[host] = digest
 		}
 	}
 	slices.Sort(m.Devices)
-	if len(m.Devices) > len(changed) {
+	if len(m.Devices) > 0 && parent.Batch != "" {
 		return disk.SyncDir(filepath.Join(b.Root(), "devices"))
 	}
 	return nil
@@ -233,4 +247,24 @@ func sortedUnique[T ~string](values []T) []T {
 	out := slices.Clone(values)
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+func writeDevice(ctx context.Context, b *nstore.Store, d *swtele.Device, digests map[string]evidence.Digest) error {
+	host := d.Identity.Mgmt.String()
+	if len(d.L3.Forwarding) > 0 {
+		digest, err := ledger.ForwardingDigest(d)
+		if err != nil {
+			return err
+		}
+		digests[host] = digest
+	}
+	body, err := json.Marshal(d)
+	if err != nil {
+		return fmt.Errorf("store: encode device %s: %w", host, err)
+	}
+	if len(body) > deviceLimit {
+		return fmt.Errorf("store: device %s exceeds the batch device size limit", host)
+	}
+	_, err = b.Write(ctx, "devices/"+host+".json", body)
+	return err
 }

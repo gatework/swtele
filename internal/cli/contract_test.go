@@ -175,6 +175,13 @@ func TestSettingsRejectInvalidCollectionLimits(t *testing.T) {
 	for _, tc := range []struct{ body, field string }{
 		{"parallel: -1", "parallel"},
 		{"parallel: 501", "parallel"},
+		{"inventory_sync_interval: -1s", "inventory_sync_interval"},
+		{"ssh: {port: 65536}", "ssh.port"},
+		{"ssh: {host_key_policy: private-invalid}", "ssh.host_key_policy"},
+		{"history_retention: {daily_days: 3, sample_days: 4}", "history_retention"},
+		{"timezone: 15", "timezone"},
+		{"schedule: private-invalid", "schedule"},
+		{"webhook: {url: private-invalid}", "webhook.url"},
 		{"device_timeout: private-invalid", "device_timeout"},
 		{"ssh: {login_timeout: -1s}", "ssh.login_timeout"},
 		{"ssh: {command_timeout: 0s}", "ssh.command_timeout"},
