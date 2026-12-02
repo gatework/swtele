@@ -24,7 +24,7 @@ func (a *app) assetsCmd() *cobra.Command {
 			"  swtele assets software site=hq        # 软件版本分布（配置 lifecycle 后含合规）\n" +
 			"  swtele assets hardware --format csv   # 型号分布",
 	}
-	cmd.AddCommand(a.refreshable(a.assetOpticsCmd(), dimsOptics, nil),
+	cmd.AddCommand(a.assetHistoryCmd(), a.refreshable(a.assetOpticsCmd(), dimsOptics, nil),
 		a.refreshable(a.assetSoftwareCmd(), dimsSystem, nil),
 		a.refreshable(a.assetHardwareCmd(), []evidence.Dimension{swtele.DimSystem, swtele.DimNeighbors}, nil))
 	return cmd
@@ -54,6 +54,29 @@ func (t *tally[T]) sorted() []string {
 	return slices.SortedStableFunc(slices.Values(t.order), func(x, y string) int {
 		return cmp.Or(cmp.Compare(len(t.rows[y]), len(t.rows[x])), strings.Compare(x, y))
 	})
+}
+
+// emit preserves each command's released JSON shape. Limits apply to the visible groups.
+func (t *tally[T]) emit(a *app, o *outFlags, title string, table *report.Table, data any, notes ...string) error {
+	if a.outputFormat(o.format) != "json" || o.sort == "" && !o.command.Flags().Changed("limit") {
+		return a.emit(o, title, table, data, notes...)
+	}
+	keys, err := selectedRows(o, table, t.sorted())
+	if err != nil {
+		return err
+	}
+	if _, flat := data.([]T); flat {
+		var rows []T
+		for _, key := range keys {
+			rows = append(rows, t.rows[key]...)
+		}
+		return a.writeQuery(rows)
+	}
+	groups := make(map[string][]T, len(keys))
+	for _, key := range keys {
+		groups[key] = t.rows[key]
+	}
+	return a.writeQuery(groups)
 }
 
 func (a *app) assetOpticsCmd() *cobra.Command {
@@ -92,7 +115,7 @@ func (a *app) assetOpticsCmd() *cobra.Command {
 				nonOrig, noDOM = nonOrig+no, noDOM+nd
 				t.Add(key[0], key[1], key[2], key[3], strconv.Itoa(len(rs)), strconv.Itoa(up), strconv.Itoa(no), strconv.Itoa(nd), strconv.Itoa(len(devs)))
 			}
-			return a.emit(&o, "光模块资产", t, rows,
+			return tl.emit(a, &o, "光模块资产", t, rows,
 				fmt.Sprintf("共 %d 个模块、%d 种规格；非原厂 %d，无诊断 %d", len(rows), len(tl.order), nonOrig, noDOM), s.dataNote())
 		},
 	}
@@ -141,7 +164,7 @@ func (a *app) assetSoftwareCmd() *cobra.Command {
 			if s.r.Lifecycle == nil {
 				notes = append(notes, "未配置 lifecycle 策略文件，合规列为空")
 			}
-			return a.emit(&o, "软件版本", t, tl.rows, append(notes, s.dataNote())...)
+			return tl.emit(a, &o, "软件版本", t, tl.rows, append(notes, s.dataNote())...)
 		},
 	}
 	cmd.Flags().BoolVar(&nonCompliant, "non-compliant", false, flagNonCompliant)
@@ -171,7 +194,7 @@ func (a *app) assetHardwareCmd() *cobra.Command {
 				}
 				t.Add(key[0], key[1], strconv.Itoa(len(ds)), strconv.Itoa(len(vers)), examples(ds))
 			}
-			return a.emit(&o, "硬件型号", t, tl.rows, fmt.Sprintf("共 %d 台设备、%d 种型号", len(s.devs), len(tl.order)), s.dataNote())
+			return tl.emit(a, &o, "硬件型号", t, tl.rows, fmt.Sprintf("共 %d 台设备、%d 种型号", len(s.devs), len(tl.order)), s.dataNote())
 		},
 	}
 	o.add(cmd, 200)

@@ -2,12 +2,15 @@ package cli
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
+	"math"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	ncli "github.com/gatework/netops/cli"
 
 	"github.com/spf13/cobra"
 
@@ -17,26 +20,66 @@ import (
 
 // outFlags are the output options every listing command takes.
 type outFlags struct {
-	format string
-	sort   string
-	desc   bool
-	limit  int
+	command *cobra.Command
+	format  string
+	sort    string
+	desc    bool
+	limit   int
 }
 
 func (o *outFlags) add(cmd *cobra.Command, limit int) {
+	o.command = cmd
 	cmd.Flags().StringVar(&o.format, "format", "table", flagFormat)
 	cmd.Flags().StringVar(&o.sort, "sort", "", flagSort)
 	cmd.Flags().BoolVar(&o.desc, "desc-order", false, flagDescOrder)
 	cmd.Flags().IntVar(&o.limit, "limit", limit, flagLimit)
 }
 
-var errFormat = errors.New("cli: unknown format")
+var errFormat = fmt.Errorf("%w: 未知输出格式", ncli.ErrUsage)
 
 func (a *app) outputFormat(format string) string {
 	if a.json {
 		return "json"
 	}
 	return format
+}
+
+// emitRows preserves the released JSON row type and applies the visible table order.
+func emitRows[T any](a *app, o *outFlags, title string, t *report.Table, rows []T, notes ...string) error {
+	if a.outputFormat(o.format) != "json" {
+		return a.emit(o, title, t, nil, notes...)
+	}
+	shown, err := selectedRows(o, t, rows)
+	if err != nil {
+		return err
+	}
+	return a.writeQuery(shown)
+}
+
+func selectedRows[T any](o *outFlags, t *report.Table, rows []T) ([]T, error) {
+	if len(rows) != len(t.Rows) {
+		return nil, fmt.Errorf("输出行数不一致：%d/%d", len(t.Rows), len(rows))
+	}
+	if o.sort != "" {
+		compare, err := rowCompare(t, o.sort, o.desc)
+		if err != nil {
+			return nil, err
+		}
+		order := make([]int, len(rows))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortStableFunc(order, func(i, j int) int { return compare(t.Rows[i], t.Rows[j]) })
+		ordered := make([]T, len(rows))
+		for i, n := range order {
+			ordered[i] = rows[n]
+		}
+		rows = ordered
+	}
+	if o.limit > 0 && o.command != nil && o.command.Flags().Changed("limit") {
+		rows = rows[:min(o.limit, len(rows))]
+	}
+	return rows, nil
 }
 
 // emit renders t in the chosen format. data is what JSON prints (rows of
@@ -86,35 +129,81 @@ func (a *app) emit(o *outFlags, title string, t *report.Table, data any, notes .
 	return fmt.Errorf("%w: %s（可选 table、json、csv、markdown）", errFormat, format)
 }
 
-// sortTable orders rows by the named column, numerically when the cells
-// are numbers ("12.5%", "3 天前" sort by their leading number).
 func sortTable(t *report.Table, column string, desc bool) error {
+	compare, err := rowCompare(t, column, desc)
+	if err != nil {
+		return err
+	}
+	slices.SortStableFunc(t.Rows, compare)
+	return nil
+}
+
+func rowCompare(t *report.Table, column string, desc bool) (func([]string, []string) int, error) {
 	col := slices.Index(t.Columns, column)
 	if col < 0 {
-		return invalid("没有名为 %q 的列（可选：%s）", column, strings.Join(t.Columns, "、"))
+		return nil, invalid("没有名为 %q 的列（可选：%s）", column, strings.Join(t.Columns, "、"))
 	}
-	num := func(s string) (float64, bool) {
-		end := 0
-		for end < len(s) && (s[end] >= '0' && s[end] <= '9' || s[end] == '.' || s[end] == '-' && end == 0) {
-			end++
-		}
-		v, err := strconv.ParseFloat(s[:end], 64)
-		return v, err == nil
-	}
-	slices.SortStableFunc(t.Rows, func(x, y []string) int {
+	return func(x, y []string) int {
 		a, b := cell(x, col), cell(y, col)
-		r := cmp.Compare(a, b)
-		if na, ok := num(a); ok {
-			if nb, ok := num(b); ok {
-				r = cmp.Compare(na, nb)
+		emptyA, emptyB := a == "" || a == "-", b == "" || b == "-"
+		if emptyA != emptyB {
+			if emptyA {
+				return 1
 			}
+			return -1
 		}
+		r := compareCells(a, b)
 		if desc {
 			return -r
 		}
 		return r
-	})
-	return nil
+	}, nil
+}
+
+func compareCells(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if ia, e := netip.ParseAddr(a); e == nil {
+		if ib, e := netip.ParseAddr(b); e == nil {
+			return ia.Compare(ib)
+		}
+	}
+	// Keep large packet counters exact, even above the float64 integer range.
+	if x, e := strconv.ParseUint(a, 10, 64); e == nil {
+		if y, e := strconv.ParseUint(b, 10, 64); e == nil {
+			return cmp.Compare(x, y)
+		}
+	}
+	x, ok := displayNumber(a)
+	y, other := displayNumber(b)
+	if ok && other {
+		return cmp.Compare(x, y)
+	}
+	if ok != other {
+		if ok {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+func displayNumber(s string) (float64, bool) {
+	scale := 1.0
+	switch {
+	case strings.HasSuffix(s, "%"):
+		s = strings.TrimSuffix(s, "%")
+	case strings.HasSuffix(s, "G"):
+		scale = 1e9
+		s = strings.TrimSuffix(s, "G")
+	case strings.HasSuffix(s, "M"):
+		scale = 1e6
+		s = strings.TrimSuffix(s, "M")
+	case strings.HasSuffix(s, " 天前"):
+		s = strings.TrimSuffix(s, " 天前")
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	return v * scale, err == nil && !math.IsNaN(v)
 }
 
 func cell(row []string, i int) string {

@@ -153,7 +153,7 @@ func (a *app) opticsCmd() *cobra.Command {
 				t.Add(r.Device.Name(), r.Port.Name, stateText(r.Port, r.Device.Config.Port(r.Port.Name)), dash(x.Inventory.Vendor), dash(x.Inventory.Type), dash(x.Inventory.Serial),
 					temp, rx, tx, margin, opticLevel(r))
 			}
-			return a.emit(&o, "光模块", t, rows, opticSummary(all, rows), s.dataNote())
+			return emitRows(a, &o, "光模块", t, rows, opticSummary(all, rows), s.dataNote())
 		},
 	}
 	f.add(cmd)

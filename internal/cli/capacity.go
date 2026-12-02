@@ -47,7 +47,7 @@ func (a *app) capacityCmd() *cobra.Command {
 					strconv.Itoa(len(c.Idle)), strconv.Itoa(len(c.Hot)), percent(float64(c.Up)*100/float64(max(c.Physical, 1))))
 				phys, up, idle = phys+c.Physical, up+c.Up, idle+len(c.Idle)
 			}
-			return a.emit(&o, "端口容量", t, rows, matched(len(rows), len(all), "台设备"),
+			return emitRows(a, &o, "端口容量", t, rows, matched(len(rows), len(all), "台设备"),
 				fmt.Sprintf("合计：物理口 %d，up %d（%s），可回收闲置口 %d（管理关闭的端口不计入）", phys, up, percent(float64(up)*100/float64(max(phys, 1))), idle),
 				s.dataNote())
 		},
@@ -74,5 +74,5 @@ func (a *app) capacityDetail(o *outFlags, s *session, rows []capacity.Summary, d
 			t.Add(c.Device, h.Port, "热点", fmt.Sprintf("利用率 %s（%s）", percent(h.Percent), speed(swtele.Some(h.Speed))), dash(h.Desc))
 		}
 	}
-	return a.emit(o, "端口容量明细", t, rows, fmt.Sprintf("闲置：down 超过 %d 天或从未 up 的启用端口", days), s.dataNote())
+	return emitRows(a, o, "端口容量明细", t, rows, fmt.Sprintf("闲置：down 超过 %d 天或从未 up 的启用端口", days), s.dataNote())
 }

@@ -224,13 +224,26 @@ func (a *app) findingsCmd(use, alias, short string, fixed []string, example stri
 					fmt.Fprintf(a.out(), "不可比较　%s　%s　%s　%s　%s\n", g.Batch, g.Subject, g.Lane, g.Rule, gapText(g.Reason))
 				}
 			}
-			if f.detail {
+			if a.json && !f.detail && (o.sort == "数量" || o.sort == "涉及设备") {
+				// The JSON rows are findings. Give each the totals from its displayed rule group.
+				groups := ruleSummary(fs)
+				byRule := make(map[[2]string][]string, len(groups.Rows))
+				for _, row := range groups.Rows {
+					byRule[[2]string{row[0], row[4]}] = row
+				}
+				t := &report.Table{Columns: groups.Columns}
+				for _, x := range fs {
+					t.Add(byRule[[2]string{severityText[x.Severity], string(x.Rule)}]...)
+				}
+				return emitRows(a, &o, "风险发现", t, fs)
+			}
+			if f.detail || a.json {
 				t := &report.Table{Columns: []string{"级别", "设备", "对象", "问题", "说明", "规则"}}
 				for _, x := range fs {
 					dev := x.Subject.Parts()[0].Key
 					t.Add(severityText[x.Severity], dev, subjectText(x.Subject, true), x.Title, x.Detail, string(x.Rule))
 				}
-				return a.emit(&o, "风险明细", t, fs, fmt.Sprintf("共 %d 条发现", len(fs)), s.dataNote())
+				return emitRows(a, &o, "风险明细", t, fs, fmt.Sprintf("共 %d 条发现", len(fs)), s.dataNote())
 			}
 			return a.emit(&o, "风险汇总", ruleSummary(fs), fs,
 				fmt.Sprintf("共 %d 条发现；--detail 查看明细，--rule 规则前缀 限定范围", len(fs)), s.dataNote())

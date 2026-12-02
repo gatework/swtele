@@ -17,6 +17,7 @@ import (
 
 	"github.com/gatework/netops/assess"
 	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/device"
 
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
@@ -42,6 +43,7 @@ type Env struct {
 }
 
 type app struct {
+	command      *cobra.Command
 	parallel     int
 	failOn       string
 	thresholdHit bool
@@ -70,12 +72,18 @@ func Run(ctx context.Context, args []string, env Env) int {
 	a := &app{env: env}
 	root := a.root() //nolint:contextcheck // cobra hands ctx to every command through cmd.Context()
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return fmt.Errorf("%w: %w", ncli.ErrUsage, err) })
-	(ncli.Groups{Inspect: []string{"capacity", "errors", "flap", "health", "optics", "report", "risk", "trend"}}).Apply(root)
+	ncli.ApplySections(root,
+		ncli.Section{ID: "data", Title: "证据与采集", Commands: []string{"cache", "snapshot", "ledger", "collect", "watch"}},
+		ncli.Section{ID: "network", Title: "网络与设备", Commands: []string{"inventory", "network", "assets", "devices", "device", "port", "locate", "history", "endpoints", "discover", "path", "topology"}},
+		ncli.Section{ID: "inspection", Title: "运行检查", Commands: []string{"capacity", "errors", "flap", "health", "optics", "report", "risk", "trend"}},
+		ncli.Section{ID: "settings", Title: "工具设置", Commands: []string{"settings"}},
+	)
 	a.invocation = ncli.Configure(root)
+	a.command = root
 	root.SetArgs(args)
 	root.SetOut(env.Stdout)
 	root.SetErr(env.Stderr)
-	err := root.ExecuteContext(ctx)
+	_, err := ncli.Execute(ctx, root)
 	if a.readErr != nil {
 		if err == nil || errors.Is(err, errFindings) {
 			err = a.readErr
@@ -84,21 +92,20 @@ func Run(ctx context.Context, args []string, env Env) int {
 		}
 	}
 	switch {
+	case err == nil && a.thresholdHit:
+		return ExitFindings
 	case err == nil:
-		return ncli.Outcome(false, a.thresholdHit)
+		return ncli.ExitCode(nil)
 	case errors.Is(err, context.Canceled):
 		if _, committed := errors.AsType[*workflow.BatchCommittedError](err); committed {
 			fmt.Fprintln(env.Stderr, errText(err))
 		}
-		return 130
+		return ncli.ExitCode(err)
 	case errors.Is(err, errFindings):
 		return ExitFindings
-	case errors.Is(err, ncli.ErrUsage), errors.Is(err, nboot.ErrConfig), errors.Is(err, errFormat):
-		fmt.Fprintln(env.Stderr, errText(err))
-		return ExitUsage
 	default:
 		fmt.Fprintln(env.Stderr, errText(err))
-		return ExitError
+		return ncli.ExitCode(err)
 	}
 }
 
@@ -142,7 +149,7 @@ func (a *app) root() *cobra.Command {
 	ledger := &cobra.Command{Use: "ledger", Short: "管理设备台账批次"}
 	ledger.AddCommand(a.buildCmd(), a.batchesCmd(), a.diffCmd())
 	root.AddCommand(settings.Command(nboot.Env{App: "swtele", Environ: a.env.Environ, Home: a.env.Home}, bootstrap.ValidateSettings))
-	root.AddCommand(a.cacheCommand(cachecmd.Command), a.cacheCommand(cachecmd.Snapshots), ledger,
+	root.AddCommand(a.cacheCommand(cachecmd.Command), a.cacheCommand(cachecmd.Snapshots), ledger, a.inventoryCmd(), a.networkCmd(),
 		rf(a.devicesCmd(), dimsAll, nil), rf(a.deviceCmd(), dimsAll, nil),
 		rf(a.portCmd(), dimsPorts, nil), rf(a.errorsCmd(), dimsErrors, nil), rf(a.opticsCmd(), dimsOptics, nil),
 		rf(a.locateCmd(), dimsLocate, endpointDevices), rf(a.endpointsCmd(), dimsLocate, nil), rf(a.pathCmd(), dimsPath, endpointDevices),
@@ -160,7 +167,7 @@ func (a *app) cacheCommand(group cachecmd.Factory) *cobra.Command {
 		if a.batch != "" {
 			return cachecmd.Scope{}, invalid("--batch 指定历史台账，环境缓存操作不能与其同时使用")
 		}
-		profile, err := bootstrap.CacheEnvironment(cmd.Context(), nboot.Env{Home: a.env.Home, Environ: a.env.Environ}, bootstrap.Settings{Path: a.config, Environment: a.environment, Disabled: a.noSettings})
+		profile, members, err := bootstrap.CacheMembers(cmd.Context(), nboot.Env{Home: a.env.Home, Environ: a.env.Environ}, bootstrap.Settings{Path: a.config, Environment: a.environment, Disabled: a.noSettings})
 		if err != nil {
 			return cachecmd.Scope{}, err
 		}
@@ -169,11 +176,25 @@ func (a *app) cacheCommand(group cachecmd.Factory) *cobra.Command {
 		}
 		sel, err := ncli.DeviceSelector(cmd)
 		if err != nil {
-			return cachecmd.Scope{}, invalid("无效的设备选择器：%w", err)
+			return cachecmd.Scope{}, err
 		}
-		return cachecmd.Open(cmd.Context(), *profile, sel, bootstrap.SupportsTelemetry)
+		ids := selection{flags: sel}.inventory(members)
+		inv, _ := device.New(ids)
+		return cachecmd.Scope{Profile: *profile, Members: inv}, nil
 	})
 	parent.PersistentFlags().StringArray("select", nil, "设备选择器，可重复")
+	if parent.Name() == "cache" {
+		status, _, _ := parent.Find([]string{"status"})
+		var collection bool
+		status.Flags().BoolVar(&collection, "collection", false, "查看台账观测时间、维度覆盖和最近采集失败原因")
+		shared := status.RunE
+		status.RunE = func(cmd *cobra.Command, args []string) error {
+			if collection || a.batch != "" {
+				return a.collectionStatus(cmd)
+			}
+			return shared(cmd, args)
+		}
+	}
 	return parent
 }
 
@@ -187,15 +208,20 @@ func (a *app) loadResources(ctx context.Context, query bool) (*bootstrap.Resourc
 }
 
 func (a *app) resources(ctx context.Context, query, pinned bool) (*bootstrap.Resources, error) {
+	return a.openResources(ctx, bootstrap.Settings{Query: query, Pinned: pinned, ReadOnly: query})
+}
+
+func (a *app) openResources(ctx context.Context, opts bootstrap.Settings) (*bootstrap.Resources, error) {
 	if a.res != nil {
 		return a.res, nil
 	}
-	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, bootstrap.Settings{Parallel: a.parallel, Path: a.config, EnvFile: a.envFile, Environment: a.environment, Disabled: a.noSettings, Offline: a.offline, Pinned: pinned, Query: query})
+	opts.Parallel, opts.Path, opts.EnvFile, opts.Environment, opts.Disabled, opts.Offline = a.parallel, a.config, a.envFile, a.environment, a.noSettings, a.offline
+	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, opts)
 	if errors.Is(err, bootstrap.ErrNoDataDir) {
 		return nil, invalid("无法确定数据目录，请设置 HOME 或 data_dir")
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
+		return nil, err
 	}
 	r.App.Now = a.env.Now
 	a.res = r

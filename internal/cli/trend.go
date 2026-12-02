@@ -40,13 +40,17 @@ func (a *app) trendCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			snaps, err := s.r.App.Snapshots(cmd.Context(), a.batch, batches)
-			if err != nil {
-				return friendly(err)
-			}
 			keep := map[string]bool{}
 			for _, d := range s.devs {
 				keep[d.Identity.Mgmt.String()] = true
+			}
+			var selected map[string]bool
+			if s.selected {
+				selected = keep
+			}
+			snaps, err := s.r.App.SelectedSnapshots(cmd.Context(), s.v.Ledger.Batch, batches, selected)
+			if err != nil {
+				return friendly(err)
 			}
 			var pick func(string) bool
 			if port != "" {
@@ -60,7 +64,7 @@ func (a *app) trendCmd() *cobra.Command {
 				return m.Counter() && port == "" && x.Growing() == 0 || sustained && !x.Sustained()
 			})
 			span := fmt.Sprintf("%d 个批次（%s ～ %s）", len(snaps), s.clk.time(snaps[0].At), s.clk.time(snaps[len(snaps)-1].At))
-			if len(rows) == 1 && !a.json {
+			if len(rows) == 1 && a.outputFormat(o.format) != "json" {
 				return a.emit(&o, "指标序列", seriesTable(s, rows[0]), rows, span+"，时间均为 "+s.clk.zone())
 			}
 			t := summaryTable(rows, m)
@@ -68,7 +72,7 @@ func (a *app) trendCmd() *cobra.Command {
 			if len(snaps) < 2 {
 				notes = append(notes, "只有一个批次，无法计算变化")
 			}
-			return a.emit(&o, metricText[m]+"趋势", t, rows, append(notes, s.dataNote())...)
+			return emitRows(a, &o, metricText[m]+"趋势", t, rows, append(notes, s.dataNote())...)
 		},
 	}
 	cmd.Flags().StringVar(&metric, "metric", "crc", flagMetric)

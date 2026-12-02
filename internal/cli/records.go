@@ -50,11 +50,14 @@ func (a *app) historyCmd() *cobra.Command {
 			t := &report.Table{Columns: []string{"IP", "MAC", "接入设备", "端口", "VLAN", "接入自", "首次出现", "最近出现"}}
 			for _, rec := range recs {
 				t.Add(rec.IP, rec.MAC, rec.Place.Device, rec.Place.Port, strconv.Itoa(rec.Place.VLAN), clk.time(rec.Place.Since), clk.time(rec.First), clk.time(rec.Last))
+				if a.outputFormat(o.format) == "json" {
+					continue
+				}
 				for _, m := range rec.Moves {
 					t.Add("", "  此前", m.Device, m.Port, strconv.Itoa(m.VLAN), clk.time(m.Since), "", "")
 				}
 			}
-			return a.emit(&o, "终端轨迹", t, recs, "时间均为 "+clk.zone())
+			return emitRows(a, &o, "终端轨迹", t, recs, "时间均为 "+clk.zone())
 		},
 	}
 	o.add(cmd, 0)
@@ -124,6 +127,13 @@ func (a *app) diffCmd() *cobra.Command {
 				t.Add(g.Mgmt, cmp.Or(changeText[g.Kind], string(g.Dimension)), "不可比较", strings.TrimSpace(g.Key+" "+gapText(g.Reason)), g.Batch, "")
 				a.readErr = errors.New("批次存在不可比较的观测")
 			}
+			if a.outputFormat(o.format) == "json" && (o.sort != "" || cmd.Flags().Changed("limit")) {
+				shown, err := comparisonPage(&o, t, result)
+				if err != nil {
+					return err
+				}
+				return a.writeQuery(shown)
+			}
 			var sum []string
 			for _, k := range slices.SortedFunc(maps.Keys(byKind), func(x, y delta.Kind) int { return cmp.Compare(byKind[y], byKind[x]) }) {
 				sum = append(sum, fmt.Sprintf("%s %d", changeText[k], byKind[k]))
@@ -134,6 +144,27 @@ func (a *app) diffCmd() *cobra.Command {
 	cmd.Flags().StringSliceVar(&kinds, "kind", nil, flagChangeKind)
 	o.add(cmd, 300)
 	return selectable(cmd)
+}
+
+// comparisonPage keeps the two released JSON arrays while paging the same rows as the table.
+func comparisonPage(o *outFlags, t *report.Table, result delta.Comparison) (delta.Comparison, error) {
+	order := make([]int, len(t.Rows))
+	for i := range order {
+		order[i] = i
+	}
+	page, err := selectedRows(o, t, order)
+	if err != nil {
+		return delta.Comparison{}, err
+	}
+	out := delta.Comparison{From: result.From, To: result.To, Changes: []delta.Change{}, Gaps: []delta.Gap{}}
+	for _, i := range page {
+		if i < len(result.Changes) {
+			out.Changes = append(out.Changes, result.Changes[i])
+		} else {
+			out.Gaps = append(out.Gaps, result.Gaps[i-len(result.Changes)])
+		}
+	}
+	return out, nil
 }
 
 func gapText(reason string) string {
@@ -203,7 +234,7 @@ func (a *app) batchesCmd() *cobra.Command {
 				t.Add(b, clk.time(m.At), strconv.Itoa(s.Devices), fmt.Sprintf("%d/%d", s.PortsUp, s.Ports), strconv.Itoa(s.Failed), src, mark)
 				data = append(data, s)
 			}
-			return a.emit(&o, "台账批次", t, data, "时间均为 "+clk.zone())
+			return emitRows(a, &o, "台账批次", t, data, "时间均为 "+clk.zone())
 		},
 	}
 	o.add(cmd, 0)

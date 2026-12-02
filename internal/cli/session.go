@@ -80,28 +80,19 @@ func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*sessio
 		return nil, err
 	}
 	ctx := cmd.Context()
-	r, err := a.loadResources(ctx, true)
+	sp := a.refresh[cmd]
+	r, err := a.openResources(ctx, bootstrap.Settings{Query: true, Pinned: a.batch != "", ReadOnly: sp == nil || (!sp.collect && !sp.live)})
 	if err != nil {
 		return nil, err
 	}
 	s := &session{r: r, clk: clock{loc: r.Location}, selected: !sel.positional.Empty() || !sel.flags.Empty()}
-	sp := a.refresh[cmd]
 	if sp != nil && sp.collect {
 		return a.collectSession(cmd, s, sel, sp, withPrev)
 	}
 	if r.Environment != nil && a.batch == "" && sp != nil {
 		return a.runtimeSession(cmd, s, sel, sp, withPrev)
 	}
-	var v *workflow.View
-	if s.selected && (sp == nil || !sp.live) {
-		if sel, whole := indexedSelection(cmd, sel, a.json); !whole {
-			v, err = r.App.OpenSelected(ctx, a.batch, withPrev, sel)
-		} else {
-			v, err = r.App.Open(ctx, a.batch, withPrev)
-		}
-	} else {
-		v, err = r.App.Open(ctx, a.batch, withPrev)
-	}
+	v, err := s.openView(cmd, sel, sp != nil && sp.live, a.batch, withPrev, a.json)
 	if err != nil {
 		return nil, friendly(err)
 	}
@@ -120,7 +111,7 @@ func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*sessio
 	if err := a.readLive(cmd, s, cmd.Flags().Args()); err != nil {
 		return nil, err
 	}
-	if cmd.Flags().Changed("exclude") || (!sel.flags.Empty() && (cmd.Name() == "locate" || cmd.Name() == "path" || cmd.Name() == "topology")) {
+	if cmd.Flags().Changed("exclude") || (!sel.flags.Empty() && (cmd.Name() == "locate" || cmd.Name() == "path" || cmd.Name() == "topology" || cmd.Name() == "access" || cmd.Name() == "map")) {
 		// Whole-ledger analyses (locate, path, topology) see the same scope.
 		s.setView(s.v.ForDevices(s.devs, nil))
 	}
@@ -132,6 +123,15 @@ func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*sessio
 		a.freshness.Devices = append(a.freshness.Devices, gaps...)
 	}
 	return s, nil
+}
+
+func (s *session) openView(cmd *cobra.Command, sel selection, live bool, batch string, withPrev, json bool) (*workflow.View, error) {
+	if s.selected && !live {
+		if scope, whole := indexedSelection(cmd, sel, json); !whole {
+			return s.r.App.OpenSelected(cmd.Context(), batch, withPrev, scope)
+		}
+	}
+	return s.r.App.Open(cmd.Context(), batch, withPrev)
 }
 
 // Endpoint and path joins can depend on ARP/FDB tables anywhere in the fleet.

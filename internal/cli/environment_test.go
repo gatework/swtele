@@ -11,10 +11,14 @@ import (
 	"testing"
 	"time"
 
+	nboot "github.com/gatework/netops/bootstrap"
+
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 	nsnap "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/swtele/ledger"
 
 	"github.com/gatework/swtele/internal/cli"
 )
@@ -115,7 +119,7 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 	versionSnapshot(t, snapshots, "192.0.2.1", "CACHE", at)
 	versionSnapshot(t, snapshots, "192.0.2.2", "EXCLUDED", at)
 	run(0, "cache", "import", snapshots, "--select", "site=lab", "--exclude", "id=b")
-	latest := filepath.Join(home, ".local", "share", "gatework", "swtele", "environments", "test", "ledger", "LATEST")
+	latest := filepath.Join((nboot.Env{Home: home, App: "swtele"}).ToolDir("test"), "ledger", "LATEST")
 	for _, offline := range []bool{false, true} {
 		args := []string{"assets", "software", "site=lab", "--select", "id=a"}
 		mode, source := "auto", cache.SourceReused
@@ -200,6 +204,7 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 	if pin.Freshness.Batch != batch || len(pin.Freshness.Devices) != 2 || pin.Freshness.Devices[1].Device.ID != "b" || pin.Freshness.Devices[1].Failure != failure.CodeIncomplete || !strings.Contains(string(pin.Result), "7 HISTORY") || !strings.Contains(string(pin.Result), "recorded-leaf") || !strings.Contains(string(pin.Result), "file_mtime") {
 		t.Fatal("pinned read did not use the historical identity and observation")
 	}
+	checkFrozenCollection(t, home, batch, runtimeID)
 	current := run(0, "assets", "software", "id=a", "--select", "site=renamed")
 	if !strings.Contains(string(current.Result), "7 CACHE") || strings.Contains(string(current.Result), "7 HISTORY") {
 		t.Fatal("auto read used a historical row")
@@ -213,7 +218,15 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 		run(2, append([]string{"devices"}, flags...)...)
 	}
 	// A coherent replacement of a body and its sidecar is still outside the pinned set.
-	frozen := filepath.Join(home, ".local", "share", "gatework", "cache", "test", "snapshots", runtimeID, "runtime")
+	profile, err := (nboot.Env{Home: home, App: "swtele"}).ReadEnvironment(t.Context(), "test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozenSet, err := nsnap.OpenSet(t.Context(), profile.CacheDir, runtimeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen := frozenSet.RuntimeDir()
 	versionSnapshot(t, frozen, "192.0.2.1", "CHANGED", at)
 	damaged := run(1, "ledger", "build", "--snapshot", runtimeID)
 	if !strings.Contains(string(damaged.Result), "192.0.2.1") || !strings.Contains(string(damaged.Result), runtimeID) || strings.Contains(string(damaged.Result), `"batch"`) {
@@ -259,5 +272,54 @@ func TestUnsupportedConfigurationKeepsRuntime(t *testing.T) {
 	pin := runDocument(t, home, 0, "device", "--batch", result.Batch.Batch, "--select", "id=edge")
 	if !strings.Contains(string(pin.Result), "config_unsupported") || !strings.Contains(string(pin.Result), "5.5") {
 		t.Fatal("lost runtime or unsupported configuration status")
+	}
+}
+
+func checkFrozenCollection(t *testing.T, home, batch, snapshot string) {
+	t.Helper()
+	f := cliFixture{env: cli.Env{Home: home}}
+	type member struct {
+		Device      device.Device
+		Observed    time.Time    `json:"observed_at"`
+		Attempt     time.Time    `json:"last_attempt"`
+		Failure     failure.Code `json:"attempt_failure"`
+		Gap         string       `json:"reason"`
+		Unpublished bool         `json:"unpublished_attempt"`
+	}
+	var frozen struct {
+		Batch    string
+		Snapshot string `json:"snapshot_id"`
+		Devices  []member
+	}
+	fixed := []string{"cache", "status", "--batch", batch, "--offline", "--json"}
+	payload(t, f.run(t, 1, fixed...), &frozen)
+	if frozen.Batch != batch || frozen.Snapshot != snapshot || len(frozen.Devices) != 2 || frozen.Devices[0].Device.ID != "a" || frozen.Devices[0].Observed.IsZero() || frozen.Devices[1].Device.ID != "b" || frozen.Devices[1].Gap == "" {
+		t.Fatalf("historical collection membership: %+v", frozen)
+	}
+	at := time.Now().UTC().Add(time.Minute)
+	profile, err := (nboot.Env{Home: home, App: "swtele"}).ReadEnvironment(t.Context(), "test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := frozen.Devices[0].Device
+	id.Site = "renamed"
+	inv, _ := device.New([]device.Device{id})
+	rc := &cache.Receipt{Device: id, Failure: failure.CodeNoCreds}
+	if err := nsnap.NewFleet(profile.CacheDir, inv).SetStatus(t.Context(), id.Mgmt, cache.Status{LastAttempt: at, Failure: failure.CodeNoCreds, Receipt: rc}); err != nil {
+		t.Fatal(err)
+	}
+	var current struct{ Devices []member }
+	payload(t, f.run(t, 1, "cache", "status", "--collection", "--select", "id=a", "--json"), &current)
+	if len(current.Devices) != 1 || !current.Devices[0].Unpublished || current.Devices[0].Failure != failure.CodeNoCreds || !current.Devices[0].Attempt.Equal(at) {
+		t.Fatalf("latest attempt missing: %+v", current)
+	}
+	payload(t, f.run(t, 1, fixed...), &frozen)
+	if !frozen.Devices[0].Attempt.IsZero() || frozen.Devices[0].Unpublished {
+		t.Fatal("pinned status consumed a later attempt")
+	}
+	var assets []ledger.AssetObservation
+	payload(t, f.run(t, 1, "assets", "history", "--batch", batch, "--json"), &assets)
+	if len(assets) != 2 || assets[0].Device.ID != "a" || !strings.Contains(assets[0].Version, "HISTORY") || assets[1].Device.ID != "b" || assets[1].Status != "failed" {
+		t.Fatalf("pinned asset evidence: %+v", assets)
 	}
 }

@@ -11,6 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/swtele/internal/bootstrap"
+
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/report"
 	"github.com/gatework/netops/term"
@@ -38,7 +40,7 @@ func (a *app) buildCmd() *cobra.Command {
 		}),
 		Example: "  swtele ledger build --snapshot ID --select site=hq",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			r, err := a.resources(cmd.Context(), true, true)
+			r, err := a.openResources(cmd.Context(), bootstrap.Settings{Query: true, Pinned: true})
 			if err != nil {
 				return err
 			}

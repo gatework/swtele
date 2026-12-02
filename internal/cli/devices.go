@@ -123,7 +123,7 @@ func (a *app) devicesCmd() *cobra.Command {
 					optPct(query.CPU(d)), optPct(query.Memory(d)), optNum(query.Temperature(d)),
 					fmt.Sprintf("%d/%d", up, phys), score, findings)
 			}
-			return a.emit(&o, "设备列表", t, rows, matched(len(rows), len(all), "台设备"), s.dataNote())
+			return emitRows(a, &o, "设备列表", t, rows, matched(len(rows), len(all), "台设备"), s.dataNote())
 		},
 	}
 	f.add(cmd)
@@ -190,7 +190,7 @@ func (a *app) deviceCmd() *cobra.Command {
 				return err
 			}
 			if a.json {
-				return a.emit(&outFlags{}, "", nil, s.devs)
+				return a.writeQuery(s.devs)
 			}
 			if len(s.devs) > 5 {
 				return invalid("选择器匹配 %d 台设备；设备 360 一次最多显示 5 台，列表请用 swtele devices", len(s.devs))

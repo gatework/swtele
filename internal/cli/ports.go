@@ -137,7 +137,7 @@ func (a *app) portCmd() *cobra.Command {
 				t.Add(r.Device.Name(), i.Name, stateText(i, r.Config), speed(i.Speed), mode, vlanText(i), dash(i.Desc), dash(i.Aggregate),
 					dash(roleText[r.Role]), peerText(r.Peer, r.HasPeer), strconv.Itoa(r.MACs), count(i.Counters.CRC))
 			}
-			return a.emit(&o, "端口台账", t, rows, matched(len(rows), len(all), "个端口"), s.dataNote())
+			return emitRows(a, &o, "端口台账", t, rows, matched(len(rows), len(all), "个端口"), s.dataNote())
 		},
 	}
 	f.add(cmd)
@@ -303,7 +303,7 @@ func (a *app) errorsCmd() *cobra.Command {
 			if s.v.Prev == nil {
 				notes = append(notes, "提示：没有上一批次，无法判断错包是否仍在增长")
 			}
-			return a.emit(&o, "错包端口", t, rows, notes...)
+			return emitRows(a, &o, "错包端口", t, rows, notes...)
 		},
 	}
 	f.add(cmd)

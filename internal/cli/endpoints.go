@@ -132,7 +132,7 @@ func (a *app) endpointsCmd() *cobra.Command {
 			if s.r.OUI == nil {
 				notes = append(notes, "未配置 oui_file，厂商列显示 OUI 前缀")
 			}
-			return a.emit(&o, "终端清单", t, rows, append(notes, s.dataNote())...)
+			return emitRows(a, &o, "终端清单", t, rows, append(notes, s.dataNote())...)
 		},
 	}
 	f.add(cmd)

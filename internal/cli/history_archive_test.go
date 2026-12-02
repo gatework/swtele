@@ -45,11 +45,8 @@ func TestHistoryArchiveCommands(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, err := l.store.Publish(t.Context(), "", ledger.Manifest{At: at, ExternalDigest: evidence.DigestOf(body), AssessPolicy: json.RawMessage(`{"only_enabled":true}`)}, []*swtele.Device{d}, nil)
+		m, err := l.store.Publish(t.Context(), "", ledger.Manifest{At: at, External: body, ExternalDigest: evidence.DigestOf(body), AssessPolicy: json.RawMessage(`{"only_enabled":true}`)}, []*swtele.Device{d}, nil)
 		if err != nil {
-			t.Fatal(err)
-		}
-		if err = os.WriteFile(filepath.Join(l.store.Root(), "ledger", m.Batch, "external.json"), body, 0600); err != nil {
 			t.Fatal(err)
 		}
 		ids = append(ids, m.Batch)

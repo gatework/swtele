@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/assess"
+	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/event"
@@ -34,7 +35,7 @@ type riskLedger struct {
 func newRiskLedger(t *testing.T) riskLedger {
 	t.Helper()
 	home := t.TempDir()
-	s, err := store.Open(filepath.Join(home, ".local", "share", "gatework", "swtele"))
+	s, err := store.Open((nboot.Env{Home: home, App: "swtele"}).ToolDir(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +96,10 @@ func TestRiskReportAndCounterTransitions(t *testing.T) {
 	l.run(t, ExitFindings, &fs, "risk", "--batch", batches[2], "--severity", "high", "--fail-on", "high")
 	if len(fs) != 1 || fs[0].Rule != "counters.error_growth" {
 		t.Fatalf("high risks: %+v", fs)
+	}
+	l.run(t, 0, &fs, "risk", "--batch", batches[2], "--sort", "数量", "--limit", "1")
+	if len(fs) != 1 {
+		t.Fatalf("risk JSON page has %d findings", len(fs))
 	}
 	var doc report.Document
 	l.run(t, ExitFindings, &doc, "report", "--batch", batches[2], "--severity", "high", "--fail-on", "high")
