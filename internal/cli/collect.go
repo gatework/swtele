@@ -12,10 +12,12 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/event"
 	"github.com/gatework/netops/job"
 	"github.com/gatework/netops/store/runs"
+	"github.com/gatework/netops/term"
 
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
@@ -53,13 +55,20 @@ func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, selectors
 
 func (a *app) collectCmd() *cobra.Command {
 	var configs string
+	var maxAge time.Duration
 	cmd := &cobra.Command{
 		Use: "collect [选择器...]", Aliases: []string{"采集"}, Short: shortCollect,
 		Example: "  swtele collect                 # 采集清单中全部 H3C 与 NX-OS 设备\n  swtele collect site=hq role=access",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := ncli.ValidateCollection(true, maxAge); err != nil {
+				return err
+			}
 			r, err := a.load(cmd.Context())
 			if err != nil {
 				return err
+			}
+			if maxAge > 0 {
+				return a.collectWithin(cmd, r, args, configs, maxAge)
 			}
 			selectors, err := collectionSelectors(cmd, args, r.Inventory)
 			if err != nil {
@@ -82,8 +91,26 @@ func (a *app) collectCmd() *cobra.Command {
 			return errors.Join(err, partialCollection(cr))
 		},
 	}
+	ncli.CollectionFlags(cmd.Flags(), nil, &maxAge)
 	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
 	return cmd
+}
+
+// collectWithin reuses the dimension and receipt checks used by analysis commands.
+func (a *app) collectWithin(cmd *cobra.Command, r *bootstrap.Resources, args []string, configs string, age time.Duration) error {
+	sel, err := selectDevices(cmd, args)
+	if err != nil {
+		return err
+	}
+	s, err := a.refreshSelection(cmd, &session{r: r}, sel, nil, age, configs, false)
+	if err != nil {
+		return err
+	}
+	if a.json {
+		return a.writeQuery(map[string]string{"path": r.Data, "batch": s.v.Manifest.Batch})
+	}
+	_, err = fmt.Fprintln(a.out(), term.SingleLine(r.Data))
+	return err
 }
 
 func partialCollection(cr workflow.CollectResult) error {

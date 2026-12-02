@@ -13,6 +13,7 @@ import (
 
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/term"
 
 	"github.com/gatework/swtele"
 
@@ -113,10 +114,14 @@ func (a *app) validateLedgerSources(runtimeID, configID string, hasConfig bool) 
 }
 
 func (a *app) reportCmd() *cobra.Command {
-	var format, sev string
+	var format, sev, export string
 	cmd := &cobra.Command{
 		Use: "report [选择器...]", Aliases: []string{"报表"}, Short: shortReport,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			fileFormat, err := reportFileFormat(export)
+			if err != nil {
+				return err
+			}
 			floor, err := parseSeverity(cmp.Or(sev, "medium"))
 			if err != nil {
 				return err
@@ -135,18 +140,18 @@ func (a *app) reportCmd() *cobra.Command {
 			}
 			a.thresholdHit = threshold != assess.SeverityUnset && len(filter(res, threshold, "")) > 0
 			doc := summary(s, res, floor)
-			switch a.outputFormat(format) {
-			case "markdown", "md":
-				return report.Markdown(a.out(), doc)
-			case "json":
-				return a.writeQuery(doc)
-			case "text", "table":
-				return report.Text(a.out(), doc)
-			default:
-				return fmt.Errorf("%w: %s", errFormat, format)
+			if export != "" {
+				if err := exportReport(cmd.Context(), export, fileFormat, doc, a.freshness); err != nil {
+					return err
+				}
+				if !a.quiet && !a.json {
+					fmt.Fprintln(cmd.ErrOrStderr(), "报表文件", term.SingleLine(export))
+				}
 			}
+			return renderReport(a.out(), a.outputFormat(format), doc, a.freshness)
 		},
 	}
+	cmd.Flags().StringVar(&export, "export", "", "同时保存报表（.txt、.md、.json）")
 	cmd.Flags().StringVar(&a.failOn, "fail-on", "", "存在达到该严重级的发现时返回 3")
 	cmd.Flags().StringVar(&format, "format", "text", "报告格式：text、json、markdown")
 	cmd.Flags().StringVar(&sev, "severity", "", flagSev)

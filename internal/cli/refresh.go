@@ -139,6 +139,9 @@ func (s *session) replaceView(nv *workflow.View) {
 // refreshNote tells on stderr what was collected, so that table output
 // on stdout stays clean.
 func (a *app) refreshNote(res workflow.RefreshResult, maxAge bool) {
+	if a.quiet {
+		return
+	}
 	w := a.env.Stderr
 	if res.Batch == "" {
 		fmt.Fprintf(w, "数据均在 --max-age 内，未刷新（%d 台）\n", len(res.Fresh))
@@ -157,17 +160,21 @@ func (a *app) refreshNote(res workflow.RefreshResult, maxAge bool) {
 // collectSession derives a saved batch from explicitly selected inventory targets.
 // Topology neighbors can contribute context but never expand the dial list.
 func (a *app) collectSession(cmd *cobra.Command, s *session, sel selection, sp *refreshSpec, withPrev bool) (*session, error) {
-	ctx := cmd.Context()
-	app := s.r.App
-	if app.Refresher == nil {
-		return nil, invalid("采集需要 inventory 设备清单和设备凭据")
-	}
 	age, err := parseAge(sp.maxAge)
 	if err != nil {
 		return nil, err
 	}
 	if cmd.Flags().Changed("max-age") && age <= 0 {
 		return nil, invalid("--max-age 必须大于零")
+	}
+	return a.refreshSelection(cmd, s, sel, sp.dims, age, "", withPrev)
+}
+
+func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, dims []evidence.Dimension, age time.Duration, configs string, withPrev bool) (*session, error) {
+	ctx := cmd.Context()
+	app := s.r.App
+	if app.Refresher == nil {
+		return nil, invalid("采集需要 inventory 设备清单和设备凭据")
 	}
 	base, err := app.CollectionBase(ctx, withPrev)
 	if err != nil {
@@ -191,11 +198,11 @@ func (a *app) collectSession(cmd *cobra.Command, s *session, sel selection, sp *
 	if len(targets) == 0 {
 		return nil, errors.New("设备清单没有匹配的采集目标")
 	}
-	cfg, _, err := a.configs(ctx, s.r, "")
+	cfg, _, err := a.configs(ctx, s.r, configs)
 	if err != nil {
 		return nil, err
 	}
-	res, v, err := app.Refresh(ctx, base, workflow.RefreshRequest{Devices: targets, Dims: sp.dims, MaxAge: age, Configs: cfg, Inventory: true})
+	res, v, err := app.Refresh(ctx, base, workflow.RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, Configs: cfg, Inventory: true})
 	if err != nil && res.Batch != "" {
 		return nil, a.publishedError(err, nil, &res)
 	}

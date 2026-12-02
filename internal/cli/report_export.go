@@ -1,0 +1,52 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strings"
+
+	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/store/disk"
+)
+
+func reportFileFormat(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".txt":
+		return "text", nil
+	case ".md":
+		return "markdown", nil
+	case ".json":
+		return "json", nil
+	default:
+		return "", invalid("--export 支持 .txt、.md 和 .json 文件")
+	}
+}
+
+func renderReport(w io.Writer, format string, doc report.Document, freshness *queryFreshness) error {
+	switch format {
+	case "markdown", "md":
+		return report.Markdown(w, doc)
+	case "json":
+		return ncli.WriteResult(w, "swtele.report.v1", doc, freshness)
+	case "text", "table":
+		return report.Text(w, doc)
+	default:
+		return fmt.Errorf("%w: %s", errFormat, format)
+	}
+}
+
+func exportReport(ctx context.Context, path, format string, doc report.Document, freshness *queryFreshness) error {
+	var b bytes.Buffer
+	if err := renderReport(&b, format, doc, freshness); err != nil {
+		return err
+	}
+	_, err := disk.WriteFile(ctx, path, b.Bytes())
+	return err
+}

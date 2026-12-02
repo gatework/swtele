@@ -56,6 +56,7 @@ type app struct {
 	environment  string
 	batch        string
 	json         bool
+	quiet        bool
 	res          *bootstrap.Resources
 	// refresh holds runtime query and collection options for each command.
 	refresh map[*cobra.Command]*refreshSpec
@@ -134,6 +135,7 @@ func (a *app) root() *cobra.Command {
 	root.PersistentFlags().StringVar(&a.config, "settings", "", "工具运行设置 YAML 文件")
 	root.PersistentFlags().BoolVar(&a.noSettings, "no-settings", false, "跳过自动发现的设置与凭据文件")
 	root.PersistentFlags().StringVar(&a.batch, "batch", "", flagBatch)
+	root.PersistentFlags().BoolVar(&a.quiet, "quiet", false, "隐藏采集进度和成功提示")
 	root.PersistentFlags().BoolVar(&a.json, "json", false, flagJSON)
 	rf := a.refreshable
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
