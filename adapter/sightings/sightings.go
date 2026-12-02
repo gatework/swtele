@@ -59,11 +59,11 @@ func (s *Store) Record(ctx context.Context, batch string, at time.Time, seen []l
 		return nil, fmt.Errorf("sightings: %w", err)
 	}
 	defer func() { _ = lock.Close() }()
-	all, err := s.load(ctx)
+	all, published, err := s.load(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if all == nil {
+	if !published {
 		all = make(map[string]*locate.Record)
 	}
 	var moves []locate.Move
@@ -111,8 +111,8 @@ func (s *Store) Record(ctx context.Context, batch string, at time.Time, seen []l
 // spelling is matched by its canonical form). A nil slice means the journal has
 // not been published. An existing journal with no matches returns an empty slice.
 func (s *Store) Find(ctx context.Context, ip, mac string) ([]locate.Record, error) {
-	all, err := s.load(ctx)
-	if err != nil || all == nil {
+	all, published, err := s.load(ctx)
+	if err != nil || !published {
 		return nil, err
 	}
 	out := []locate.Record{}
@@ -127,8 +127,8 @@ func (s *Store) Find(ctx context.Context, ip, mac string) ([]locate.Record, erro
 
 // All returns every record, most recently seen first, or nil for an absent journal.
 func (s *Store) All(ctx context.Context) ([]locate.Record, error) {
-	all, err := s.load(ctx)
-	if err != nil || all == nil {
+	all, published, err := s.load(ctx)
+	if err != nil || !published {
 		return nil, err
 	}
 	out := make([]locate.Record, 0, len(all))
@@ -139,22 +139,22 @@ func (s *Store) All(ctx context.Context) ([]locate.Record, error) {
 	return out, nil
 }
 
-func (s *Store) load(ctx context.Context) (map[string]*locate.Record, error) {
+func (s *Store) load(ctx context.Context) (map[string]*locate.Record, bool, error) {
 	if s.root == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	var list []*locate.Record
 	err := s.root.ReadJSON(ctx, file, limit, &list)
 	if errors.Is(err, nstore.ErrNotFound) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("sightings: %w", err)
+		return nil, false, fmt.Errorf("sightings: %w", err)
 	}
 	out := make(map[string]*locate.Record, len(list))
 	for _, r := range list {
 		out[r.MAC+"|"+r.IP] = r
 	}
-	return out, nil
+	return out, true, nil
 }

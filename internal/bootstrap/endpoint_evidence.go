@@ -65,7 +65,10 @@ func (r *Resources) EndpointRecords(ctx context.Context, batch, ip, mac string) 
 			return records, err
 		}
 	}
-	a := r.Archive()
+	return r.Archive().recordsThrough(ctx, batch, ip, mac)
+}
+
+func (a ArchiveReader) recordsThrough(ctx context.Context, batch, ip, mac string) ([]locate.Record, error) {
 	points, err := a.points(ctx)
 	if err != nil {
 		return nil, err
@@ -80,7 +83,7 @@ func (r *Resources) EndpointRecords(ctx context.Context, batch, ip, mac string) 
 	chosen := points[index].BatchPoint
 	var rows []sqlite.PublishedSighting
 	replay := map[string]bool{}
-	err = sqlite.ReadHistory(ctx, r.Data, func(h *sqlite.History) error {
+	err = sqlite.ReadHistory(ctx, a.r.Data, func(h *sqlite.History) error {
 		stored, pending, err := h.AttachmentRecordsThrough(ctx, chosen, ip, mac)
 		if err != nil {
 			return err
