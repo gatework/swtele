@@ -82,7 +82,7 @@ func (a *app) pruneCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		files, err := r.App.Ledgers.Batches()
+		files, err := r.App.Ledgers.BatchesContext(cmd.Context())
 		if err != nil {
 			return err
 		}

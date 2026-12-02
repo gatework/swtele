@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -184,6 +185,20 @@ func lookupObservation(t *testing.T, r *Resources, m ledger.Manifest, indexed bo
 	if err != nil || usedIndex != indexed || len(result.Matches) != 1 || result.Matches[0].IP != ip {
 		t.Fatalf("bound lookup index=%t want %t result=%+v error=%v", usedIndex, indexed, result, err)
 	}
+	hw := result.Matches[0].MAC
+	targets, err := r.TargetObservations(ctx, m, []string{ip.String(), hw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := targets.Locate(ip.String(), overlay.Scope{}, m.ObservationSkew); !reflect.DeepEqual(got, result) {
+		t.Fatalf("batch lookup lost IP evidence: %+v", got)
+	}
+	mac, _ := swtele.ParseMAC(hw)
+	single, err := r.FindMACObservation(ctx, m, mac, overlay.Scope{}, m.ObservationSkew)
+	if got := targets.Locate(hw, overlay.Scope{}, m.ObservationSkew); err != nil || !reflect.DeepEqual(got, single) {
+		t.Fatalf("batch lookup lost MAC evidence: %+v %v", got, err)
+	}
+
 }
 
 func checkIncompleteProjection(t *testing.T, r *Resources, m ledger.Manifest, body []byte) {

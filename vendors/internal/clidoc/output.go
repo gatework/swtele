@@ -51,7 +51,11 @@ type Doc struct {
 // open prepares output o of device. A transport failure, or a body the CLI
 // rejected, makes Failed return its code; the decoder then stops.
 func open(ctx context.Context, device string, o capture.Output, acceptRejected func(*Doc) bool) (*Doc, error) {
-	content, err := parse.New(ctx, o.Normalized(), parse.Limits{})
+	text := o.Raw
+	if strings.ContainsAny(text, "\r\x00") {
+		text = o.Normalized()
+	}
+	content, err := parse.New(ctx, text, parse.Limits{})
 	if err != nil {
 		return nil, fmt.Errorf("clidoc: index %q: %w", o.Command, err)
 	}
@@ -64,8 +68,10 @@ func open(ctx context.Context, device string, o capture.Output, acceptRejected f
 	if n := content.Len(); n > 0 {
 		_ = d.cursor.Mark(1, n) // everything outside the body is parsed
 	}
+	if len(body) > 0 {
+		_ = d.cursor.Unmark(body[0].Number, body[len(body)-1].Number)
+	}
 	for _, l := range body {
-		_ = d.cursor.Unmark(l.Number, l.Number)
 		if strings.TrimSpace(l.Text) == "" {
 			_ = d.cursor.Mark(l.Number, l.Number)
 		}
@@ -188,17 +194,22 @@ func (d *Doc) Unparsed(n int) []string {
 // begins with its start line. Lines before the first start are returned
 // as the preamble.
 func (d *Doc) Blocks(start func(string) bool) (preamble []parse.Line, blocks [][]parse.Line) {
-	for _, l := range d.Lines {
-		if start(l.Text) {
-			blocks = append(blocks, []parse.Line{l})
+	first := -1
+	for n, l := range d.Lines {
+		if !start(l.Text) {
 			continue
 		}
-		if len(blocks) == 0 {
-			preamble = append(preamble, l)
-			continue
+		if first < 0 {
+			preamble = d.Lines[:n:n]
+		} else {
+			blocks = append(blocks, d.Lines[first:n:n])
 		}
-		blocks[len(blocks)-1] = append(blocks[len(blocks)-1], l)
+		first = n
 	}
+	if first < 0 {
+		return d.Lines, nil
+	}
+	blocks = append(blocks, d.Lines[first:])
 	return preamble, blocks
 }
 

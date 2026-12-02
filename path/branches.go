@@ -156,7 +156,15 @@ func (t *Tracer) endpoints(l locate.Location) []endpoint {
 	ports := l.Access
 	switch {
 	case l.Confidence == locate.Device && len(ports) == 0:
-		d := t.l.Device(l.Device)
+		query := l.Device // Older location records only retained the display name.
+		switch len(l.Owners) {
+		case 0:
+		case 1:
+			query = l.Owners[0].Mgmt
+		default:
+			return nil
+		}
+		d := t.l.Device(query)
 		if d == nil {
 			return nil
 		}

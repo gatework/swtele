@@ -173,12 +173,14 @@ func writeAnalysis(ctx context.Context, tx *sql.Tx, p workflow.ArchiveBatch) err
 }
 
 // Bump this revision when the deterministic endpoint projection changes.
-const endpointRevision = 4
+const endpointRevision = 5
+
+const hasExternalSources = `coalesce(json_extract(CAST(b.manifest AS TEXT),'$.external_sha256'),'')<>''`
 
 // The schema-1 writer already included external and ambiguous attachments at
 // revision 3. The file-schema-3 writer used the same marker for wired-only rows.
 const pendingEndpointProjection = `NOT EXISTS (SELECT 1 FROM hist_endpoint_revision e WHERE e.batch=b.batch
-	AND (e.revision>=? OR (e.revision=3 AND coalesce(json_extract(CAST(b.manifest AS TEXT),'$.schema'),0)<3)))`
+	AND (e.revision>=? OR (e.revision=4 AND NOT (` + hasExternalSources + `)) OR (e.revision=3 AND coalesce(json_extract(CAST(b.manifest AS TEXT),'$.schema'),0)<3)))`
 
 // PendingEndpoints lists repairable publications in sampling order.
 func (h *History) PendingEndpoints(ctx context.Context) ([]string, error) {
@@ -197,11 +199,12 @@ func (h *History) RepairEndpoints(ctx context.Context, batch string, rows []loca
 		if err != nil || !pending {
 			return storageError("check endpoint revision", err)
 		}
-		// Keep already frozen cross-domain attachments. A later wired-only repair
-		// must not replace a recorded wireless or fabric correlation.
+		// Replace all rows when the original external sources can be replayed.
+		// A wired-only repair must retain previously frozen external correlations.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM hist_endpoint WHERE batch=?
-    AND coalesce(json_array_length(payload,'$.associations'),0)=0
-    AND coalesce(json_extract(payload,'$.level'),'') NOT IN ('vpc','wireless_ap')`, batch); err != nil {
+    AND (EXISTS (SELECT 1 FROM hist_batch b WHERE b.batch=hist_endpoint.batch AND `+hasExternalSources+`)
+       OR (coalesce(json_array_length(payload,'$.associations'),0)=0
+           AND coalesce(json_extract(payload,'$.level'),'') NOT IN ('wireless_ap','vpc')))`, batch); err != nil {
 			return storageError("clear obsolete endpoints", err)
 		}
 		return writeEndpoints(ctx, tx, batch, rows)
@@ -274,36 +277,24 @@ func writeTable(ctx context.Context, tx *sql.Tx, d *swtele.Device, dim evidence.
 	if err != nil || n == 0 {
 		return id, storageError("register address table", err)
 	}
+	if dim == swtele.DimMAC {
+		if err := writeFDB(ctx, tx, id, d, l); err != nil {
+			return "", err
+		}
+		return id, nil
+	}
 	stmt, err := tx.PrepareContext(ctx, "INSERT INTO hist_address VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
 	if err != nil {
 		return "", storageError("register address table", err)
 	}
 	defer stmt.Close()
-	if dim == swtele.DimARP {
-		for i, e := range d.L3.ARP {
-			var age any
-			if e.Age.OK {
-				age = int64(e.Age.V)
-			}
-			if _, err := stmt.ExecContext(ctx, id, i, addr(e.IP), e.MAC.String(), e.Interface, e.VLAN, e.VRF, e.Kind, nil, e.Incomplete, age, swtele.InterfaceKey(e.Interface)); err != nil {
-				return "", storageError("insert ARP entry", err)
-			}
+	for i, e := range d.L3.ARP {
+		var age any
+		if e.Age.OK {
+			age = int64(e.Age.V)
 		}
-	} else {
-		counts := map[string]int{}
-		for i, e := range d.L2.MACs {
-			key := swtele.InterfaceKey(e.Port)
-			if _, ok := counts[key]; !ok && e.OnPort() {
-				counts[key] = l.PortMACs(d, e.Port)
-			}
-			if _, err := stmt.ExecContext(ctx, id, i, nil, e.MAC.String(), e.Port, e.VLAN, nil, e.Kind, addr(e.Remote), nil, nil, swtele.InterfaceKey(e.Port)); err != nil {
-				return "", storageError("insert MAC entry", err)
-			}
-		}
-		for key, n := range counts {
-			if _, err := tx.ExecContext(ctx, "INSERT INTO hist_port VALUES(?,?,?)", id, key, n); err != nil {
-				return "", storageError("insert port cardinality", err)
-			}
+		if _, err := stmt.ExecContext(ctx, id, i, addr(e.IP), e.MAC.String(), e.Interface, e.VLAN, e.VRF, e.Kind, nil, e.Incomplete, age, swtele.InterfaceKey(e.Interface)); err != nil {
+			return "", storageError("insert ARP entry", err)
 		}
 	}
 	return id, nil

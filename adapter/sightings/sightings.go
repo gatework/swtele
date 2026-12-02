@@ -6,15 +6,16 @@ package sightings
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"slices"
-	"strings"
 	"time"
 
 	nstore "github.com/gatework/netops/store"
 
+	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/locate"
 )
 
@@ -64,45 +65,46 @@ func (s *Store) Record(ctx context.Context, batch string, at time.Time, seen []l
 		return nil, err
 	}
 	if !published {
-		all = make(map[string]*locate.Record)
+		all = make(map[locate.EndpointKey]*locate.Record)
 	}
 	var moves []locate.Move
+	changed := !published
 	for _, x := range seen {
 		if x.Confidence != "" && x.Confidence != locate.Exact && x.Confidence != locate.Shared {
 			continue
 		}
-		when := x.ObservedAt
-		if when.IsZero() {
-			when = at
+		if x.ObservedAt.IsZero() {
+			// Callers of the legacy store can supply an explicit observation time for the round.
+			x.ObservedAt = at
 		}
-		place := locate.Place{Device: x.Device, Mgmt: x.Mgmt, Port: x.Port, VLAN: x.VLAN, Since: when}
-		k := x.MAC.String() + "|" + x.IP.String()
-		r, ok := all[k]
-		if !ok {
-			all[k] = &locate.Record{IP: x.IP.String(), MAC: x.MAC.String(), First: when, Last: when, Batch: batch, Place: place}
+		k := x.Key()
+		r := all[k]
+		if x.ObservedAt.IsZero() || r != nil && !x.ObservedAt.After(r.Last) {
 			continue
 		}
-		if !when.After(r.Last) {
-			continue // an older batch imported late
+		changed = true
+		if r == nil {
+			r = new(locate.Record)
+			all[k] = r
 		}
-		r.Last, r.Batch = when, batch
-		if r.Place.Mgmt != place.Mgmt || !strings.EqualFold(r.Place.Port, place.Port) {
-			moves = append(moves, locate.Move{IP: r.IP, MAC: r.MAC, From: r.Place, To: place})
-			r.Moves = append([]locate.Place{r.Place}, r.Moves...)
+		if r.Observe(x, batch) {
+			moves = append(moves, locate.Move{IP: r.IP, MAC: r.MAC, From: r.Moves[0], To: r.Place})
 			r.Moves = r.Moves[:min(len(r.Moves), maxMoves)]
-			r.Place = place
 		}
 	}
-	list := make([]*locate.Record, 0, len(all))
-	for _, r := range all {
-		if keep > 0 && at.Sub(r.Last) > keep {
-			continue
+	if keep > 0 {
+		for k, r := range all {
+			if at.Sub(r.Last) > keep {
+				delete(all, k)
+				changed = true
+			}
 		}
-		list = append(list, r)
 	}
-	slices.SortFunc(list, func(a, b *locate.Record) int { return cmp.Or(cmp.Compare(a.MAC, b.MAC), cmp.Compare(a.IP, b.IP)) })
-	if _, err := s.root.WriteJSON(ctx, file, list); err != nil {
-		return nil, fmt.Errorf("sightings: %w", err)
+	if !changed {
+		return nil, nil
+	}
+	if err := s.save(ctx, all); err != nil {
+		return nil, err
 	}
 	return moves, nil
 }
@@ -115,13 +117,16 @@ func (s *Store) Find(ctx context.Context, ip, mac string) ([]locate.Record, erro
 	if err != nil || !published {
 		return nil, err
 	}
+	if parsed, err := swtele.ParseMAC(mac); err == nil {
+		mac = parsed.String()
+	}
 	out := []locate.Record{}
 	for _, r := range all {
 		if ip != "" && r.IP == ip || mac != "" && r.MAC == mac {
 			out = append(out, *r)
 		}
 	}
-	slices.SortFunc(out, func(a, b locate.Record) int { return b.Last.Compare(a.Last) })
+	slices.SortFunc(out, recentFirst)
 	return out, nil
 }
 
@@ -135,15 +140,39 @@ func (s *Store) All(ctx context.Context) ([]locate.Record, error) {
 	for _, r := range all {
 		out = append(out, *r)
 	}
-	slices.SortFunc(out, func(a, b locate.Record) int { return b.Last.Compare(a.Last) })
+	slices.SortFunc(out, recentFirst)
 	return out, nil
 }
 
-func (s *Store) load(ctx context.Context) (map[string]*locate.Record, bool, error) {
+func (s *Store) save(ctx context.Context, all map[locate.EndpointKey]*locate.Record) error {
+	list := make([]*locate.Record, 0, len(all))
+	for _, r := range all {
+		list = append(list, r)
+	}
+	slices.SortFunc(list, orderKeys)
+	body, err := json.Marshal(list)
+	if err != nil {
+		return fmt.Errorf("sightings: encode records: %w", err)
+	}
+	if len(body) > limit {
+		return fmt.Errorf("sightings: records exceed the %d-byte read limit", limit)
+	}
+	if _, err := s.root.Write(ctx, file, body); err != nil {
+		return fmt.Errorf("sightings: %w", err)
+	}
+	return nil
+}
+
+func orderKeys(a, b *locate.Record) int {
+	return cmp.Or(cmp.Compare(a.MAC, b.MAC), cmp.Compare(a.IP, b.IP), cmp.Compare(a.Site, b.Site), cmp.Compare(a.VRF, b.VRF), cmp.Compare(a.Place.VLAN, b.Place.VLAN))
+}
+
+func recentFirst(a, b locate.Record) int { return cmp.Or(b.Last.Compare(a.Last), orderKeys(&a, &b)) }
+
+func (s *Store) load(ctx context.Context) (map[locate.EndpointKey]*locate.Record, bool, error) {
 	if s.root == nil {
 		return nil, false, nil
 	}
-
 	var list []*locate.Record
 	err := s.root.ReadJSON(ctx, file, limit, &list)
 	if errors.Is(err, nstore.ErrNotFound) {
@@ -152,9 +181,12 @@ func (s *Store) load(ctx context.Context) (map[string]*locate.Record, bool, erro
 	if err != nil {
 		return nil, false, fmt.Errorf("sightings: %w", err)
 	}
-	out := make(map[string]*locate.Record, len(list))
+	out := make(map[locate.EndpointKey]*locate.Record, len(list))
 	for _, r := range list {
-		out[r.MAC+"|"+r.IP] = r
+		if r == nil {
+			return nil, false, errors.New("sightings: null endpoint record")
+		}
+		out[r.Key()] = r
 	}
 	return out, true, nil
 }

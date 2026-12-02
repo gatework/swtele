@@ -139,3 +139,13 @@ func (i *Interface) DownFor(config *PortConfig, observed time.Time) (duration ti
 	}
 	return 0, false, false
 }
+
+// SwitchingPort returns the interface supplying the port's switching settings.
+func (d *Device) SwitchingPort(i *Interface) *Interface {
+	if i.Aggregate != "" {
+		if agg := d.Interfaces.Get(i.Aggregate); agg != nil && agg.Switching != nil {
+			return agg
+		}
+	}
+	return i
+}

@@ -21,6 +21,7 @@ type OpticRow struct {
 func (c Context) Optics(devs []*swtele.Device) []OpticRow {
 	var out []OpticRow
 	for _, d := range devs {
+		d = c.Ledger.ViewOf(d)
 		prev := c.prev(d)
 		for _, i := range d.Interfaces.All() {
 			if i.Optics == nil || !i.Optics.Present {

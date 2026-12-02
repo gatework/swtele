@@ -188,12 +188,16 @@ func TestLinkConsistency(t *testing.T) {
 
 	// Only b receives the discrepant PVID and weak light.
 	ap, bp := a.Interfaces.Get("XGE1/0/1"), b.Interfaces.Get("XGE1/0/1")
+	ap.Duplex, bp.Duplex = swtele.DuplexFull, swtele.DuplexHalf
+	if fs := findings()["link.speed_mismatch"]; len(fs) != 1 {
+		t.Fatalf("duplex without measured speeds: %+v", fs)
+	}
 	bp.Aggregate, bp.Switching = "", &swtele.Switchport{PVID: swtele.Some(20)}
 	b.Neighbors[0].PVID = swtele.Some(10)
 	a.Observe(swtele.DimOptics, evidence.StatusComplete)
 	b.Observe(swtele.DimOptics, evidence.StatusComplete)
-	ap.Optics = &swtele.Transceiver{Lanes: []swtele.Lane{{TxPower: swtele.Reading{Value: swtele.Some(-1.0)}}}}
-	bp.Optics = &swtele.Transceiver{Lanes: []swtele.Lane{{RxPower: swtele.Reading{Value: swtele.Some(-16.0)}}}}
+	ap.Optics = &swtele.Transceiver{Present: true, Lanes: []swtele.Lane{{Index: 1, TxPower: swtele.Reading{Value: swtele.Some(-1.0)}}}}
+	bp.Optics = &swtele.Transceiver{Present: true, Lanes: []swtele.Lane{{Index: 1, RxPower: swtele.Reading{Value: swtele.Some(-16.0)}}}}
 	got = findings()
 	for _, id := range []assess.RuleID{"link.pvid_mismatch", "optics.link_loss"} {
 		if fs := got[id]; len(fs) != 1 || fs[0].Subject.String() != "device:b/interface:XGE1/0/1" {
@@ -238,5 +242,41 @@ func TestDirectionalCounterEvidence(t *testing.T) {
 	now.Collect(swtele.DimCounters, at)
 	if got := run(t, now, prev)["counters.error_growth"]; got != 0 {
 		t.Errorf("new batch with old counter sample = %d findings", got)
+	}
+}
+
+func TestLACPRequiresInterfaceEvidence(t *testing.T) {
+	t.Parallel()
+	d := dev(time.Unix(0, 0))
+	d.Observe(swtele.DimAggregates, evidence.StatusComplete)
+	d.Interfaces.Ensure("Gi1/0/1").Oper = swtele.StateUp
+	d.Aggregates = []swtele.Aggregate{{Name: "Po1", Mode: swtele.AggLACP, Members: []swtele.AggMember{{Port: "Gi1/0/1", Flags: "A"}}}}
+	if n := run(t, d, nil)["lag.lacp_state"]; n != 1 {
+		t.Fatalf("complete evidence: %d findings", n)
+	}
+	d.Observe(swtele.DimInterfaces, evidence.StatusPartial)
+	if n := run(t, d, nil)["lag.lacp_state"]; n != 0 {
+		t.Fatalf("partial evidence: %d findings", n)
+	}
+}
+
+func TestStackEvidence(t *testing.T) {
+	t.Parallel()
+	before := dev(time.Unix(100, 0))
+	now := dev(before.Observed.Add(time.Hour))
+	now.Observe(swtele.DimAggregates, evidence.StatusComplete)
+	before.Stack = &swtele.Stack{Kind: swtele.StackIRF, Members: []swtele.Member{{ID: 1}, {ID: 2}, {ID: 3}}}
+	now.Stack = &swtele.Stack{Kind: swtele.StackIRF, Members: []swtele.Member{{ID: 1}, {ID: 2}}, Links: []swtele.StackLink{
+		{Member: 1, Port: 1, Interface: "XGE1/0/1", State: swtele.StateUp},
+		{Member: 1, Port: 1, Interface: "XGE1/0/2", State: swtele.StateUnknown},
+	}}
+	now.Aggregates = []swtele.Aggregate{{Name: "BAGG1", Members: []swtele.AggMember{{Port: "port1"}, {Port: "port2"}}}}
+	got := run(t, now, before)
+	if got["stack.member_lost"] != 1 || got["stack.link"] != 0 || got["lag.same_member"] != 0 || got["stack.mad_disabled"] != 0 {
+		t.Fatalf("stack evidence: %v", got)
+	}
+	before.Observe(swtele.DimStack, evidence.StatusPartial)
+	if got := run(t, now, before); got["stack.member_lost"] != 0 {
+		t.Fatalf("compared an incomplete stack: %v", got)
 	}
 }

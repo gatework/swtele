@@ -75,6 +75,9 @@ func writeMetricFiles(ctx context.Context, st *nstore.Store, prefix string, m me
 		buf.Write(body)
 	}
 	buf.WriteString("}}\n")
+	if buf.Len() > metricsLimit {
+		return fmt.Errorf("store: metrics exceed the %d-byte read limit", metricsLimit)
+	}
 	index.Bytes = int64(buf.Len())
 	// A failed replacement must leave at worst an unindexed, completely readable metrics file.
 	if _, err := st.Write(ctx, prefix+"metrics.json", buf.Bytes()); err != nil {
@@ -91,14 +94,18 @@ func writeMetricFiles(ctx context.Context, st *nstore.Store, prefix string, m me
 // MetricsFor reads the selected ranges of a committed batch. On old batches the
 // released metrics document is authoritative. Missing metrics are derived in memory.
 func (s *Store) MetricsFor(ctx context.Context, batch string, hosts map[string]bool) (metrics.Snapshot, error) {
-	if hosts == nil {
-		return s.Metrics(ctx, batch)
-	}
 	lock, err := s.lockPublished(ctx)
 	if err != nil {
 		return metrics.Snapshot{}, err
 	}
 	defer lock.Close()
+	return s.metricsForLocked(ctx, batch, hosts)
+}
+
+func (s *Store) metricsForLocked(ctx context.Context, batch string, hosts map[string]bool) (metrics.Snapshot, error) {
+	if hosts == nil {
+		return s.metricsLocked(ctx, batch)
+	}
 	mf, err := s.readManifest(ctx, batch)
 	if err != nil {
 		return metrics.Snapshot{}, err

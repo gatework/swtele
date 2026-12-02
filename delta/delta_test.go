@@ -94,3 +94,18 @@ func TestMissingPortSamplesAreNotChanges(t *testing.T) {
 		t.Fatalf("standby transition: %+v", result)
 	}
 }
+
+func TestPortAliasesAcrossBatches(t *testing.T) {
+	t.Parallel()
+	a, b := dev("192.0.2.1", true, "x", true), dev("192.0.2.1", true, "x", true)
+	for _, d := range []*swtele.Device{a, b} {
+		d.Observe(swtele.DimAggregates, evidence.StatusComplete)
+	}
+	b.Neighbors[0].LocalPort = "GE1/0/1"
+	b.Neighbors[0].Port = "TenGigabitEthernet1/0/1"
+	a.Aggregates = []swtele.Aggregate{{Name: "Po1", Members: []swtele.AggMember{{Port: "GigabitEthernet1/0/1", Selected: true}}}}
+	b.Aggregates = []swtele.Aggregate{{Name: "Port-channel1", Members: []swtele.AggMember{{Port: "GE1/0/1", Selected: true}}}}
+	if c := delta.Device(a, b); len(c) != 0 {
+		t.Fatalf("port alias drift: %+v", c)
+	}
+}

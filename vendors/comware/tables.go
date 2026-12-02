@@ -337,6 +337,7 @@ func decodeARP(doc *clidoc.Doc, st *state) {
 var macHeader = regexp.MustCompile(`^MAC Address\s+VLAN ID\s+State\s+Port`)
 
 func decodeMAC(doc *clidoc.Doc, st *state) {
+	ports := map[string]string{}
 	in := false
 	for _, l := range doc.Lines {
 		switch {
@@ -355,7 +356,12 @@ func decodeMAC(doc *clidoc.Doc, st *state) {
 		if err != nil {
 			continue
 		}
-		e := swtele.MACEntry{MAC: mac, VLAN: clidoc.Int(f[1]).Or(0), Port: longName(f[3]), Kind: macKind(f[2])}
+		name, found := ports[f[3]]
+		if !found {
+			name = longName(f[3])
+			ports[f[3]] = name
+		}
+		e := swtele.MACEntry{MAC: mac, VLAN: clidoc.Int(f[1]).Or(0), Port: name, Kind: macKind(f[2])}
 		st.dev.L2.MACs = append(st.dev.L2.MACs, e)
 		doc.Mark(l)
 	}

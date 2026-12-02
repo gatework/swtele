@@ -60,6 +60,7 @@ func EndpointObservations(ctx context.Context, l *ledger.Ledger, g *topology.Gra
 	}
 	sources := endpointSources(snaps)
 	skew := opts.MaxSkew
+	attachAPs := APAttachments(l, g, skew)
 	wired := map[netip.Addr]int{}
 	for _, s := range rows {
 		wired[s.IP]++
@@ -74,6 +75,7 @@ func EndpointObservations(ctx context.Context, l *ledger.Ledger, g *topology.Gra
 		}
 		if subset := matchingSources(sources, s.IP); len(subset) > 0 {
 			found := Locate(subset, s.IP, Scope{}, skew)
+			attachAPs(&found)
 			enrichObservation(l, g, s, found, opts, skew)
 		}
 	}
@@ -83,15 +85,18 @@ func EndpointObservations(ctx context.Context, l *ledger.Ledger, g *topology.Gra
 		}
 		subset := matchingSources(sources, ip)
 		found := Locate(subset, ip, Scope{}, skew)
-		macs := map[string]bool{}
-		for _, m := range found.Matches {
+		for _, group := range found.EndpointGroups() {
+			m := group.Matches[0]
 			mac, err := swtele.ParseMAC(m.MAC)
-			if err != nil || mac.IsZero() || mac.Multicast() || macs[m.MAC] {
+			if err != nil || mac.IsZero() || mac.Multicast() {
 				continue
 			}
-			macs[m.MAC] = true
+			attachAPs(&group)
 			row := locate.Sighting{IP: ip, MAC: mac, VRF: m.VRF, VLAN: m.VLAN, Confidence: locate.Unknown}
-			enrichObservation(l, g, &row, found, opts, skew)
+			enrichObservation(l, g, &row, group, opts, skew)
+			if group.Ambiguous {
+				row.Confidence = locate.Ambiguous
+			}
 			rows = append(rows, row)
 		}
 	}
@@ -116,7 +121,6 @@ func enrichObservation(l *ledger.Ledger, g *topology.Graph, s *locate.Sighting, 
 	if len(o.Matches) == 0 {
 		return
 	}
-	AttachAPs(&o, l, g, skew)
 	wired := s.Location()
 	d := Downstream(o, l, g, opts, skew)
 	s.Level, _ = AttachmentLevel(&wired, &o, d, skew)

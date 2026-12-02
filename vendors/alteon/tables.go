@@ -43,6 +43,7 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 				x.Inventory.Date, x.Inventory.Serial, x.Inventory.PartNumber = f[n-1], f[n-2], f[n-4]
 				x.Inventory.Vendor = strings.Join(f[:n-4], " ")
 			}
+			x.NormalizeDOM()
 			i.Optics = x
 		default:
 			continue

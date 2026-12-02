@@ -14,12 +14,12 @@ func (h *History) AttachmentRecordsThrough(ctx context.Context, chosen BatchPoin
 	if err != nil {
 		return nil, nil, err
 	}
-	repair := map[string]bool{}
+	repair := map[string]BatchPoint{}
 	var missing []BatchPoint
 	for _, p := range pending {
 		if !p.Newer(chosen) {
 			missing = append(missing, p)
-			repair[p.ID] = true
+			repair[p.ID] = p
 		}
 	}
 	rows, err := h.publishedSightings(ctx, chosen, ip, mac)
@@ -27,8 +27,8 @@ func (h *History) AttachmentRecordsThrough(ctx context.Context, chosen BatchPoin
 		return nil, nil, err
 	}
 	rows = slices.DeleteFunc(rows, func(row PublishedSighting) bool {
-		s := row.Sighting
-		return repair[row.Batch] && len(s.Associations) == 0 && s.Level != "wireless_ap" && s.Level != "vpc"
+		p, pending := repair[row.Batch]
+		return pending && !p.keepFrozenAttachment(row.Sighting)
 	})
 	return rows, missing, nil
 }

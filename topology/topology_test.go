@@ -171,3 +171,20 @@ func TestDiscover(t *testing.T) {
 		t.Fatalf("distinct domains or duplicate advertisements: %+v", scoped)
 	}
 }
+
+func TestAggregateKeepsUnobservedPeer(t *testing.T) {
+	t.Parallel()
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, time.Unix(1, 0))
+	d.Aggregates = []swtele.Aggregate{{Name: "Port-channel1", Members: []swtele.AggMember{{Port: "Ethernet1/1"}, {Port: "Ethernet1/2"}}}}
+	d.Neighbors = []swtele.Neighbor{{System: "missing", LocalPort: "Eth1/1"}, {System: "unmanaged", LocalPort: "Eth1/1"}, {System: "another-ap", LocalPort: "Eth1/2"}}
+	for range 2 {
+		g := topology.Build(ledger.New("", d.Observed, []*swtele.Device{d}))
+		g.MarkUnobserved(func(n swtele.Neighbor) bool { return n.System == "missing" })
+		for _, port := range []string{"Ethernet1/1", "Po1"} {
+			if peer, ok := g.Peer(d, port); !ok || !peer.Unobserved || peer.Name != "missing" {
+				t.Fatalf("%s: %+v", port, peer)
+			}
+		}
+		d.Neighbors[0], d.Neighbors[2] = d.Neighbors[2], d.Neighbors[0]
+	}
+}

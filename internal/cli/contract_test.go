@@ -227,3 +227,37 @@ func TestImportReportsBatchOnPostCommitError(t *testing.T) {
 		t.Fatalf("latest %q, run error %v, read error %v, output %s", batch, runErr, err, &out)
 	}
 }
+
+// Read-only ledger commands do not load online credentials. A damaged
+// history database is operational failure; invalid online settings are usage.
+func TestOfflineAndOnlineFailures(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	env := Env{Home: dir}
+	data := (nboot.Env{Home: dir, App: "swtele"}).ToolDir("")
+	if err := os.MkdirAll(data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(data, "swtele.db"), []byte("damaged SQLite"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(dir, "invalid.env")
+	if err := os.WriteFile(bad, []byte("bad credentials"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		args []string
+		code int
+	}{
+		{[]string{"--env-file", bad, "ledger", "list"}, ExitOK},
+		{[]string{"--env-file", bad, "ledger", "list", "--archive"}, ExitError},
+		{[]string{"--env-file", bad, "collect"}, ExitUsage},
+		{[]string{"--settings", filepath.Join(dir, "missing.yml"), "ledger", "list"}, ExitUsage},
+	} {
+		var out, diag bytes.Buffer
+		env.Stdout, env.Stderr = &out, &diag
+		if got := Run(t.Context(), row.args, env); got != row.code {
+			t.Fatalf("%q code %d, want %d: %s", row.args, got, row.code, &diag)
+		}
+	}
+}

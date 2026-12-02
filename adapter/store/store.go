@@ -132,7 +132,12 @@ func (s *Store) Latest(ctx context.Context) (string, error) {
 
 // Previous returns the batch before batch, or "" for the first.
 func (s *Store) Previous(batch string) (string, error) {
-	all, err := s.Batches()
+	return s.PreviousContext(context.Background(), batch)
+}
+
+// PreviousContext finds the previous committed batch with cancellation.
+func (s *Store) PreviousContext(ctx context.Context, batch string) (string, error) {
+	all, err := s.BatchesContext(ctx)
 	if err != nil {
 		return "", err
 	}

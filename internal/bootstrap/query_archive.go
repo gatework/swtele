@@ -166,7 +166,7 @@ func (a ArchiveReader) points(ctx context.Context) ([]archivePoint, error) {
 	for _, p := range indexed {
 		projected[p.Batch] = true
 	}
-	files, err := a.r.App.Ledgers.Batches()
+	files, err := a.r.App.Ledgers.BatchesContext(ctx)
 	if err != nil {
 		return nil, err
 	}

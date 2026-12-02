@@ -138,7 +138,9 @@ func (x *Locator) ownedMAC(l *Location) bool {
 		return false
 	}
 	if len(owners) == 1 {
+		l.Owners = []AddressOwner{{Mgmt: owners[0].Identity.Mgmt.String()}}
 		x.device(l, owners[0])
+		l.Owners[0].Interface = l.Interface
 		return true
 	}
 	l.Confidence = Ambiguous

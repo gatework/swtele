@@ -29,6 +29,7 @@ type PortRow struct {
 func (c Context) Ports(devs []*swtele.Device) []PortRow {
 	var out []PortRow
 	for _, d := range devs {
+		d = c.Ledger.ViewOf(d)
 		prev := c.prev(d)
 		elapsed := d.SampleInterval(prev, swtele.DimCounters)
 		for _, i := range d.Interfaces.All() {

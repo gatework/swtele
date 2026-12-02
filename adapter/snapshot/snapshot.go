@@ -31,13 +31,19 @@ func Open(root string) (*Dir, error) {
 func (d *Dir) Name() string { return d.root }
 
 // Hosts lists the device addresses in the directory.
-func (d *Dir) Hosts(context.Context) ([]netip.Addr, error) {
+func (d *Dir) Hosts(ctx context.Context) ([]netip.Addr, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("snapshot: list hosts: %w", err)
+	}
 	names, err := nsnap.List(d.root)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: %w", err)
 	}
 	out := make([]netip.Addr, 0, len(names))
 	for _, n := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("snapshot: list hosts: %w", err)
+		}
 		if a, err := netip.ParseAddr(filepath.Base(n)); err == nil {
 			out = append(out, a)
 		}

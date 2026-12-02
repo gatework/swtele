@@ -21,7 +21,7 @@ func (w observationWindow) add(at time.Time, limit time.Duration) (observationWi
 	if w.last.IsZero() || at.After(w.last) {
 		w.last = at
 	}
-	return w, w.last.Sub(w.first) <= limit
+	return w, limit <= 0 || w.last.Sub(w.first) <= limit
 }
 
 func sameWindow(a, b time.Time, limit time.Duration) bool {

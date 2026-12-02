@@ -67,12 +67,7 @@ func decodeDiagnosis(doc *clidoc.Doc, st *state) {
 		if x.Present && x.DOM == swtele.DOMUnknown {
 			x.DOM = swtele.DOMSupported
 		}
-		if placeholderDOM(x) {
-			// Modules without diagnostics (DAC, some AOC) report all zeros
-			// and -40 dBm: that is no data, not a dark link.
-			x.DOM = swtele.DOMUnsupported
-			x.Temp, x.Voltage, x.Lanes = swtele.Reading{}, swtele.Reading{}, nil
-		}
+		x.NormalizeDOM()
 	}
 }
 
@@ -83,20 +78,13 @@ func optics(i *swtele.Interface) *swtele.Transceiver {
 	return i.Optics
 }
 
-func lane(x *swtele.Transceiver, n int) *swtele.Lane {
-	for len(x.Lanes) < n {
-		x.Lanes = append(x.Lanes, swtele.Lane{Index: len(x.Lanes) + 1})
-	}
-	return &x.Lanes[n-1]
-}
-
 // currentRow reads one row of current values.
 func currentRow(x *swtele.Transceiver, mode, text string) bool {
 	f := strings.Fields(text)
 	switch {
 	case mode == "single" && len(f) == 5:
 		x.Temp.Value, x.Voltage.Value = clidoc.Float(f[0]), clidoc.Float(f[1])
-		l := lane(x, 1)
+		l := x.EnsureLane(1)
 		l.Bias.Value, l.RxPower.Value, l.TxPower.Value = clidoc.Float(f[2]), clidoc.Float(f[3]), clidoc.Float(f[4])
 	case mode == "module" && len(f) == 2:
 		x.Temp.Value, x.Voltage.Value = clidoc.Float(f[0]), clidoc.Float(f[1])
@@ -105,7 +93,7 @@ func currentRow(x *swtele.Transceiver, mode, text string) bool {
 		if !n.OK || n.V < 1 || n.V > 16 {
 			return false
 		}
-		l := lane(x, n.V)
+		l := x.EnsureLane(n.V)
 		l.Bias.Value, l.RxPower.Value, l.TxPower.Value = clidoc.Float(f[1]), clidoc.Float(f[2]), clidoc.Float(f[3])
 	default:
 		return false
@@ -148,7 +136,7 @@ func thresholdRow(x *swtele.Transceiver, section string, high bool, f []string) 
 	set(&x.Temp, clidoc.Float(f[0]))
 	set(&x.Voltage, clidoc.Float(f[1]))
 	if len(x.Lanes) == 0 {
-		lane(x, 1)
+		x.EnsureLane(1)
 	}
 	for n := range x.Lanes {
 		set(&x.Lanes[n].Bias, clidoc.Float(f[2]))
@@ -192,18 +180,4 @@ func decodeManuinfo(doc *clidoc.Doc, st *state) {
 			x.Inventory.Type = i.Media
 		}
 	}
-}
-
-// placeholderDOM reports a module whose every reading is zero, the
-// pattern of a transceiver without real diagnostics.
-func placeholderDOM(x *swtele.Transceiver) bool {
-	if !x.Present || x.Temp.Value.Or(-1) != 0 || x.Voltage.Value.Or(-1) != 0 {
-		return false
-	}
-	for _, l := range x.Lanes {
-		if l.Bias.Value.Or(-1) != 0 {
-			return false
-		}
-	}
-	return true
 }

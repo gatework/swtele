@@ -244,3 +244,35 @@ func readAddress(r *sql.Rows, cardinality *int) (workflow.AddressEvidence, error
 	}
 	return x, nil
 }
+
+// writeFDB inserts consecutive rows together while preserving their original ordinals.
+// Bound the SQL parameters and scratch space independently of the device table size.
+func writeFDB(ctx context.Context, tx *sql.Tx, id string, d *swtele.Device, l *ledger.Ledger) error {
+	const batchSize = 96
+	const tuple = "(?,?,NULL,?,?,?,NULL,?,?,NULL,NULL,?)"
+	counts := map[string]int{}
+	args := make([]any, 0, batchSize*8)
+	ordinal := 0
+	for chunk := range slices.Chunk(d.L2.MACs, batchSize) {
+		args = args[:0]
+		for _, e := range chunk {
+			key := swtele.InterfaceKey(e.Port)
+			if _, ok := counts[key]; !ok && e.OnPort() {
+				counts[key] = l.PortMACs(d, e.Port)
+			}
+			args = append(args, id, ordinal, e.MAC.String(), e.Port, e.VLAN, e.Kind, addr(e.Remote), key)
+			ordinal++
+		}
+		//nolint:gosec // Only fixed placeholder tuples form the statement; row values are bound below.
+		query := "INSERT INTO hist_address VALUES " + strings.Repeat(tuple+",", len(chunk)-1) + tuple
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return storageError("insert MAC entries", err)
+		}
+	}
+	for key, n := range counts {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO hist_port VALUES(?,?,?)", id, key, n); err != nil {
+			return storageError("insert port cardinality", err)
+		}
+	}
+	return nil
+}

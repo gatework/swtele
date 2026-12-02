@@ -6,6 +6,7 @@ package topology
 
 import (
 	"cmp"
+	"iter"
 	"slices"
 	"strings"
 
@@ -79,11 +80,12 @@ const (
 
 // Graph is the topology of one ledger.
 type Graph struct {
+	ledger     *ledger.Ledger
 	components map[*swtele.Device]int
 	Links      []Link
 	roles      map[portKey]Role
 	byDev      map[*swtele.Device][]int // indexes into Links, either end
-	peers      map[portKey]int          // preferred link index for either end or an aggregate
+	byPort     map[portKey][]int        // physical and aggregate observations
 }
 
 type portKey struct {
@@ -99,7 +101,7 @@ var infraCapabilities = []string{"bridge", "router", "switch", "b", "r", "s"}
 
 // Build derives the graph of l.
 func Build(l *ledger.Ledger) *Graph {
-	g := &Graph{roles: map[portKey]Role{}}
+	g := &Graph{ledger: l, roles: map[portKey]Role{}}
 	observations := map[[2]portKey]int{}
 	devices := l.Devices()
 	var reports int
@@ -115,7 +117,20 @@ func Build(l *ledger.Ledger) *Graph {
 	}
 	g.pair(observations)
 	slices.SortFunc(g.Links, func(a, b Link) int {
-		return cmp.Or(a.A.Device.Identity.Mgmt.Compare(b.A.Device.Identity.Mgmt), cmp.Compare(a.A.Port, b.A.Port))
+		if local := cmp.Or(a.A.Device.Identity.Mgmt.Compare(b.A.Device.Identity.Mgmt), cmp.Compare(a.A.Port, b.A.Port)); local != 0 {
+			return local
+		}
+		if a.B.Device != nil && b.B.Device != nil {
+			if remote := a.B.Device.Identity.Mgmt.Compare(b.B.Device.Identity.Mgmt); remote != 0 {
+				return remote
+			}
+		} else if a.B.Device != nil {
+			return -1
+		} else if b.B.Device != nil {
+			return 1
+		}
+		return cmp.Or(cmp.Compare(a.B.Name, b.B.Name), cmp.Compare(a.B.Port, b.B.Port), cmp.Compare(a.Neighbor.ChassisID, b.Neighbor.ChassisID),
+			a.Neighbor.MgmtAddr.Compare(b.Neighbor.MgmtAddr))
 	})
 	g.MarkUnobserved(l.KnownNeighbor)
 	g.indexLinks(devices)
@@ -247,6 +262,7 @@ func markStack(g *Graph, d *swtele.Device) {
 // Role returns the role of port on d: infra or stack when the topology
 // says so, unused when down, and edge only with neighbor or port evidence.
 func (g *Graph) Role(d *swtele.Device, port string) Role {
+	d = g.ledger.ViewOf(d)
 	role := g.roles[portKey{d, swtele.InterfaceKey(port)}]
 	if role == RoleInfra || role == RoleStack {
 		return role
@@ -284,6 +300,7 @@ func (g *Graph) Role(d *swtele.Device, port string) Role {
 
 // LinksOf returns the links with an end on d, as seen from d.
 func (g *Graph) LinksOf(d *swtele.Device) []Link {
+	d = g.ledger.ViewOf(d)
 	var out []Link
 	for _, n := range g.byDev[d] {
 		l := g.Links[n]
@@ -297,21 +314,47 @@ func (g *Graph) LinksOf(d *swtele.Device) []Link {
 	return out
 }
 
-// Peer returns the far end on port, including links on aggregate members.
+// LinksOn yields all observations for a port, including its aggregate members.
+func (g *Graph) LinksOn(d *swtele.Device, port string) iter.Seq[Link] {
+	d = g.ledger.ViewOf(d)
+	return func(yield func(Link) bool) {
+		for _, index := range g.byPort[portKey{d, swtele.InterfaceKey(port)}] {
+			l := g.Links[index]
+			if l.A.Device != d {
+				l = l.Reversed()
+			}
+			if !yield(l) {
+				return
+			}
+		}
+	}
+}
+
+// Peer returns a managed endpoint when present. Evidence of an unobserved
+// managed peer takes precedence over advertisements from unmanaged equipment.
 func (g *Graph) Peer(d *swtele.Device, port string) (End, bool) {
-	i, ok := g.peers[portKey{d, swtele.InterfaceKey(port)}]
-	if !ok {
-		return End{}, false
+	d = g.ledger.ViewOf(d)
+	var found End
+	ok := false
+	for _, index := range g.byPort[portKey{d, swtele.InterfaceKey(port)}] {
+		link := &g.Links[index]
+		far := link.B
+		if link.A.Device != d {
+			far = link.A
+		}
+		if far.Device != nil {
+			return far, true
+		}
+		if !ok || !found.Unobserved && far.Unobserved {
+			found, ok = far, true
+		}
 	}
-	link := &g.Links[i]
-	if link.A.Device == d {
-		return link.B, true
-	}
-	return link.A, true
+	return found, ok
 }
 
 // Connected reports reachability through reciprocal neighbor links.
 func (g *Graph) Connected(a, b *swtele.Device) bool {
+	a, b = g.ledger.ViewOf(a), g.ledger.ViewOf(b)
 	return a != nil && b != nil && (a == b || g.components[a] != 0 && g.components[a] == g.components[b])
 }
 
@@ -366,7 +409,7 @@ func (s *segment) observe(protocol, id string) {
 // updates are visible to both direct and aggregate peer lookups.
 func (g *Graph) indexLinks(devices []*swtele.Device) {
 	g.byDev = make(map[*swtele.Device][]int, len(devices))
-	g.peers = make(map[portKey]int, len(g.Links))
+	g.byPort = make(map[portKey][]int, len(g.Links))
 	parents := map[portKey][]portKey{}
 	for _, d := range devices {
 		for _, a := range d.Aggregates {
@@ -389,19 +432,12 @@ func (g *Graph) indexLinks(devices []*swtele.Device) {
 func (g *Graph) indexEnd(e End, i int, parents map[portKey][]portKey) {
 	g.byDev[e.Device] = append(g.byDev[e.Device], i)
 	k := e.key()
-	g.indexPeer(k, i)
+	g.byPort[k] = append(g.byPort[k], i)
 	for _, aggregate := range parents[k] {
-		g.indexPeer(aggregate, i)
+		if aggregate != k {
+			g.byPort[aggregate] = append(g.byPort[aggregate], i)
+		}
 	}
-}
-
-// In graph order, the first managed peer wins. Until one is found, keep
-// the last unmanaged advertisement.
-func (g *Graph) indexPeer(k portKey, i int) {
-	if previous, ok := g.peers[k]; ok && g.Links[previous].B.Device != nil {
-		return
-	}
-	g.peers[k] = i
 }
 
 // pair joins advertisements only when both devices name the same pair

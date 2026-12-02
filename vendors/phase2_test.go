@@ -5,11 +5,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/check"
+	"github.com/gatework/swtele/metrics"
+	"github.com/gatework/swtele/query"
 	"github.com/gatework/swtele/vendors"
 )
 
@@ -153,5 +157,93 @@ func TestOfflineHardwareAndMenus(t *testing.T) {
 	d = decode(t, vendors.Alteon, "adc#", out("adc#", "/info/l3/bgp", "[BGP Menu]\npeer - Show all BGP peers\n"))
 	if d.Coverage.Status(swtele.DimBGP) != evidence.StatusNotRequested {
 		t.Error("a navigation menu supplied routing coverage")
+	}
+}
+
+func TestLaneIdentityAndDOM(t *testing.T) {
+	t.Parallel()
+	ios := decode(t, vendors.IOS, "sw#", out("sw#", "show interfaces transceiver detail",
+		"  Receive Power\nGi1/1 4 -15 10 8 -8 -12\nGi1/1 2 -3 4 3 -10 -13\n  Transmit Power\nGi1/1 4 -2 5 4 -7 -9\n"))
+	lanes := ios.Interfaces.Get("Gi1/1").Optics.Lanes
+	if len(lanes) != 2 || lanes[0].Index != 2 || lanes[1].Index != 4 ||
+		lanes[0].RxPower.Value.Or(0) != -3 || lanes[1].RxPower.Level() != swtele.LevelAlarm || lanes[1].TxPower.Value.Or(0) != -2 {
+		t.Fatalf("IOS lanes %+v", lanes)
+	}
+
+	const nxBody = "Ethernet1/1\n  transceiver is present\n"
+	c := capture.Capture{Outputs: []capture.Output{{Command: "show interface transceiver details", Raw: nxBody +
+		"Lane Number:4\n Rx Power -6 dBm\nLane Number:0\n Rx Power -39 dBm\nLane Number:2\n Rx Power -5 dBm"}}}
+	d, err := vendors.Decode(t.Context(), device.Device{Platform: vendors.NXOS}, c, vendors.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanes = d.Interfaces.Get("Eth1/1").Optics.Lanes
+	if d.Coverage.Status(swtele.DimOptics) != evidence.StatusPartial || len(lanes) != 2 ||
+		lanes[0].Index != 2 || lanes[0].RxPower.Value.Or(0) != -5 || lanes[1].Index != 4 || lanes[1].RxPower.Value.Or(0) != -6 {
+		t.Fatalf("NX-OS lanes %+v", lanes)
+	}
+
+	for _, tc := range []struct{ platform, cmd, body, port string }{
+		{vendors.PANOS, "show transceiver all", " ethernet1/1 0 C 0 V 0 mA 0 mW 0 mW", "ethernet1/1"},
+		{vendors.Alteon, "/info/transceiver", "1 0 0 0 -40 -40 Test PN Rev SN Date", "1"},
+		{vendors.NXOS, "show interface transceiver details", nxBody + " Temperature 0 C\n Voltage 0 V\n Current 0 mA\n Tx Power -40 dBm\n Rx Power -40 dBm", "Eth1/1"},
+		{vendors.IOS, "show interfaces transceiver detail", "  Temperature Data\nGi1/1 0 1 2 3 4\n  Voltage Data\nGi1/1 0 1 2 3 4\n  Current Data\nGi1/1 0 1 2 3 4\n  Transmit Power\nGi1/1 -40 1 2 3 4\n  Receive Power\nGi1/1 -40 1 2 3 4", "Gi1/1"},
+		{vendors.Comware, "display transceiver diagnosis interface", "GigabitEthernet1/0/1 transceiver diagnostic information:\n Current diagnostic parameters:\n Temp.(C) Voltage(V) Bias(mA) RX power(dBm) TX power(dBm)\n 0 0 0 -40 -40", "GE1/0/1"},
+		{vendors.Hillstone, "show transceiver", "=== ethernet0/1 ===\nModule temperature: 0\nTx supply voltage: 0\nTx bias current: 0\nTx optical power: -40\nRx optical power: -40", "ethernet0/1"},
+	} {
+		t.Run(tc.platform, func(t *testing.T) {
+			t.Parallel()
+			d := decode(t, tc.platform, "sw#", out("sw#", tc.cmd, tc.body+"\n"))
+			x := d.Interfaces.Get(tc.port).Optics
+			if !x.Present || x.DOM != swtele.DOMUnsupported || len(x.Lanes) != 0 || x.Temp.Value.OK {
+				t.Fatalf("placeholder %+v", x)
+			}
+		})
+	}
+}
+
+func TestOpticalEvidenceConsumers(t *testing.T) {
+	t.Parallel()
+	const port = "ethernet1/1"
+	cat, err := check.Catalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule, ok := cat.Lookup("optics.rx_power")
+	if !ok {
+		t.Fatal("missing optics rule")
+	}
+	for _, tc := range []struct {
+		row      string
+		dom      swtele.DOMSupport
+		rx       swtele.Opt[float64]
+		findings int
+	}{
+		{"0 C 0 V 0 mA 0 mW 0 mW", swtele.DOMUnsupported, swtele.Opt[float64]{}, 0},
+		{"0 C 0 V 0 mA 0.5 mW 0 mW", swtele.DOMSupported, swtele.Some(swtele.NoLight), 1},
+	} {
+		d := decode(t, vendors.PANOS, "fw>", out("fw>", "show transceiver all", port+" "+tc.row+"\n"),
+			out("fw>", "show interface all", port+" 10 1000/full/up 00:11:22:33:44:55\n"))
+		devs := []*swtele.Device{d}
+		rows := (query.Context{}).Optics(devs)
+		if len(rows) != 1 || rows[0].Optic.DOM != tc.dom || query.Dark()(rows[0]) != tc.rx.OK {
+			t.Fatalf("inconsistent query for %s", tc.row)
+		}
+		got := metrics.From("test", d.Observed, devs)
+		if rx := got.Devices[d.Identity.Mgmt.String()].Ports[port].Rx; rx != tc.rx {
+			t.Fatalf("metrics rx %v, want %v", rx, tc.rx)
+		}
+		findings, err := rule.Evaluate(t.Context(), assess.Input[*check.Target]{Model: &check.Target{Device: d}})
+		if err != nil || len(findings) != tc.findings {
+			t.Fatalf("optics findings %d, want %d, err %v", len(findings), tc.findings, err)
+		}
+	}
+
+	// A missing bias or power is not evidence for an all-zero module.
+	d := decode(t, vendors.Hillstone, "fw#", out("fw#", "show transceiver",
+		"=== ethernet0/1 ===\nModule temperature: 0\nTx supply voltage: 0\nRx optical power: -3\n"))
+	x := d.Interfaces.Get("ethernet0/1").Optics
+	if x.DOM == swtele.DOMUnsupported || x.Lanes[0].RxPower.Value.Or(0) != -3 {
+		t.Fatal("lost measured power on a partially observed module")
 	}
 }

@@ -29,19 +29,16 @@ func (s *Store) inputDir() string {
 	return filepath.Join(s.Root(), "raw", pendingInputs)
 }
 
-// beginPublication makes even a batch with no new raw inputs recoverable.
-func (s *Store) beginPublication(ctx context.Context, batch string) error {
+// Persist the private journal directory before allocating a numbered ledger
+// directory. Until its batch marker exists, the allocation can only be empty.
+func (s *Store) preparePublication() error {
 	tx := s.inputDir()
 	for _, area := range []string{"new", "old", "absent"} {
 		if err := disk.PrepareDir(filepath.Join(tx, area)); err != nil {
 			return err
 		}
 	}
-	if err := errors.Join(disk.SyncDir(s.Root()), disk.SyncDir(filepath.Dir(tx))); err != nil {
-		return err
-	}
-	_, err := disk.WriteFile(ctx, filepath.Join(tx, "batch"), []byte(batch))
-	return err
+	return errors.Join(disk.SyncDir(s.Root()), disk.SyncDir(filepath.Dir(tx)))
 }
 
 func (s *Store) installInputs(ctx context.Context, inputs []capture.Capture) error {
@@ -149,7 +146,11 @@ func (s *Store) recoverInputsLocked(ctx context.Context) error {
 	}
 	body, _, err := disk.ReadFile(ctx, filepath.Join(tx, "batch"), 128)
 	if errors.Is(err, fs.ErrNotExist) {
-		// No live directory has moved without a marker.
+		// A crash after allocation and before the marker leaves an empty directory.
+		// Batch names are reserved under ledger; a published batch has a manifest.
+		if err := s.removeEmptyAllocations(ctx); err != nil {
+			return err
+		}
 		return s.clearInputs()
 	}
 	if err != nil {
@@ -209,6 +210,36 @@ func restoreHosts(ctx context.Context, cache *snapshot.Store, tx, area string) e
 		}
 	}
 	return nil
+}
+
+func (s *Store) removeEmptyAllocations(ctx context.Context) error {
+	root := filepath.Join(s.Root(), "ledger")
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect ledger allocations: %w", err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !batchName.MatchString(e.Name()) {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("recover ledger allocations: %w", err)
+		}
+		dir := filepath.Join(root, e.Name())
+		children, err := os.ReadDir(dir)
+		if err != nil {
+			return fmt.Errorf("inspect batch allocation: %w", err)
+		}
+		if len(children) == 0 {
+			if err := os.Remove(dir); err != nil {
+				return fmt.Errorf("remove empty allocation: %w", err)
+			}
+		}
+	}
+	return disk.SyncDir(root)
 }
 
 func (s *Store) clearInputs() error {

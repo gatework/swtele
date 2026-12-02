@@ -2,10 +2,8 @@ package observations
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	_ "embed" // Embed the component schema.
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,51 +62,22 @@ func Save(ctx context.Context, db *sql.DB, publishedAt time.Time, s overlay.Snap
 	return SaveBatch(ctx, db, "@time/"+strconv.FormatInt(publishedAt.UnixNano(), 10), publishedAt, s)
 }
 
-// SaveBatch pins the source version to the immutable ledger batch ID.
+// SaveBatch pins one source version to the immutable ledger batch ID.
 func SaveBatch(ctx context.Context, db *sql.DB, batch string, publishedAt time.Time, s overlay.Snapshot) error {
-	if batch == "" || publishedAt.IsZero() || (s.Kind != overlay.Fabric && s.Kind != overlay.Wireless) || s.Origin == "" {
+	if batch == "" || publishedAt.IsZero() {
 		return errors.New("observations: invalid publication")
 	}
-	h := sha256.New()
-	if err := json.NewEncoder(h).Encode(s); err != nil {
-		return fmt.Errorf("observations: encode digest: %w", err)
+	refs, err := SourceDigests([]overlay.Snapshot{s})
+	if err != nil {
+		return err
 	}
-	digest := hex.EncodeToString(h.Sum(nil))
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("observations: begin publication: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	var at any
-	if !s.At.IsZero() {
-		at = s.At.UnixNano()
-	}
-	row := tx.QueryRowContext(ctx, `INSERT INTO observation_snapshots(kind,origin,observed_ns,digest) VALUES(?,?,?,?)
-		ON CONFLICT(kind,origin,digest) DO NOTHING RETURNING id`, s.Kind, s.Origin, at, digest)
-	var id int64
-	switch err := row.Scan(&id); {
-	case errors.Is(err, sql.ErrNoRows):
-		if err := tx.QueryRowContext(ctx, "SELECT id FROM observation_snapshots WHERE kind=? AND origin=? AND digest=?", s.Kind, s.Origin, digest).Scan(&id); err != nil {
-			return fmt.Errorf("observations: read snapshot id: %w", err)
-		}
-	case err != nil:
-		return fmt.Errorf("observations: create snapshot: %w", err)
-	default:
-		if err := writeFacts(ctx, tx, id, s); err != nil {
-			return err
-		}
-	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO observation_publications(kind,origin,batch,published_ns,snapshot_id) VALUES(?,?,?,?,?)
-		ON CONFLICT(batch,kind,origin) DO UPDATE SET snapshot_id=excluded.snapshot_id WHERE observation_publications.snapshot_id=excluded.snapshot_id AND observation_publications.published_ns=excluded.published_ns`, s.Kind, s.Origin, batch, publishedAt.UnixNano(), id)
-	if err != nil {
-		return fmt.Errorf("observations: publish: %w", err)
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("observations: check publication: %w", err)
-	}
-	if n != 1 {
-		return errors.New("observations: conflicting version at publication time")
+	if err := bindSource(ctx, tx, batch, publishedAt, s, refs[s.Origin]); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("observations: commit publication: %w", err)
@@ -270,19 +239,56 @@ func selected(ctx context.Context, tx *sql.Tx, at time.Time, origin string, exac
 	return out, nil
 }
 
+type factFilter struct {
+	ips, macs []string
+	scope     overlay.Scope
+}
+
 func readVersions(ctx context.Context, db *sql.DB, at time.Time, ip netip.Addr, sc overlay.Scope, exact bool, batch, mac string) ([]overlay.Snapshot, error) {
+	filter := factFilter{scope: sc}
+	if ip.IsValid() {
+		filter.ips = []string{ip.String()}
+	}
+	if mac != "" {
+		filter.macs = []string{mac}
+	}
+	return readFiltered(ctx, db, at, exact, batch, filter)
+}
+
+// BatchTargets fetches matching bindings and supporting facts once for all requested
+// addresses. Consumers apply their scope and evidence window when resolving each address.
+func BatchTargets(ctx context.Context, db *sql.DB, batch string, targets []string) ([]overlay.Snapshot, error) {
+	if batch == "" {
+		return nil, errors.New("observations: empty batch ID")
+	}
+	var filter factFilter
+	for _, q := range targets {
+		if ip, err := netip.ParseAddr(q); err == nil {
+			filter.ips = append(filter.ips, ip.Unmap().String())
+			continue
+		}
+		if mac, err := swtele.ParseMAC(q); err == nil && !mac.IsZero() && !mac.Multicast() {
+			filter.macs = append(filter.macs, mac.String())
+		}
+	}
+	if len(filter.ips)+len(filter.macs) == 0 {
+		return nil, nil
+	}
+	return readFiltered(ctx, db, time.Time{}, false, batch, filter)
+}
+func readFiltered(ctx context.Context, db *sql.DB, at time.Time, exact bool, batch string, filter factFilter) ([]overlay.Snapshot, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, fmt.Errorf("observations: begin read: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	versions, err := selected(ctx, tx, at, sc.Origin, exact, batch)
+	versions, err := selected(ctx, tx, at, filter.scope.Origin, exact, batch)
 	if err != nil {
 		return nil, err
 	}
 	var out []overlay.Snapshot
 	for _, v := range versions {
-		if err := readFacts(ctx, tx, &v, ip, sc, mac); err != nil {
+		if err := readFacts(ctx, tx, &v, filter); err != nil {
 			return nil, err
 		}
 		out = append(out, v.s)
@@ -290,35 +296,41 @@ func readVersions(ctx context.Context, db *sql.DB, at time.Time, ip netip.Addr, 
 	return out, nil
 }
 
-func readFacts(ctx context.Context, tx *sql.Tx, v *version, ip netip.Addr, sc overlay.Scope, mac string) error {
+func readFacts(ctx context.Context, tx *sql.Tx, v *version, filter factFilter) error {
 	query := "SELECT family,fact FROM observation_facts WHERE snapshot_id=? ORDER BY family,ordinal"
 	args := []any{v.id}
-	if ip.IsValid() || mac != "" {
-		needle := ip.String()
-		addressIndex := "INDEXED BY observations_binding_ip WHERE snapshot_id=? AND family='binding' AND ip=?"
-		if mac != "" {
-			needle = mac
-			addressIndex = "INDEXED BY observations_binding_mac WHERE snapshot_id=? AND family='binding' AND mac=?"
+	if len(filter.ips)+len(filter.macs) > 0 {
+		ips, err := json.Marshal(filter.ips)
+		if err != nil {
+			return fmt.Errorf("observations: encode IPs: %w", err)
+		}
+		macs, err := json.Marshal(filter.macs)
+		if err != nil {
+			return fmt.Errorf("observations: encode MACs: %w", err)
 		}
 		query = `WITH matching AS MATERIALIZED (
-            SELECT DISTINCT mac FROM observation_facts ` + addressIndex + `
-            AND (?='' OR vrf=?) AND (?=0 OR vlan=?) AND (?=0 OR vni=?)
-        ), bindings AS MATERIALIZED (
+			SELECT f.mac FROM json_each(?1) q CROSS JOIN observation_facts f INDEXED BY observations_binding_ip
+			WHERE f.snapshot_id=?3 AND f.family='binding' AND f.ip=q.value
+			AND (?4='' OR vrf=?4) AND (?5=0 OR vlan=?5) AND (?6=0 OR vni=?6)
+			UNION SELECT f.mac FROM json_each(?2) q CROSS JOIN observation_facts f INDEXED BY observations_binding_mac
+			WHERE f.snapshot_id=?3 AND f.family='binding' AND f.mac=q.value
+			AND (?4='' OR vrf=?4) AND (?5=0 OR vlan=?5) AND (?6=0 OR vni=?6)
+		), bindings AS MATERIALIZED (
             SELECT ordinal,fact,device,json_extract(fact,'$.remote_vtep') AS remote,
                 json_extract(fact,'$.ap') AS ap FROM matching m CROSS JOIN observation_facts f INDEXED BY observations_binding_mac
-            WHERE f.snapshot_id=? AND f.family='binding' AND f.mac=m.mac
+            WHERE f.snapshot_id=?3 AND f.family='binding' AND f.mac=m.mac
         )
         SELECT family,fact FROM (
             SELECT 'binding' AS family,ordinal,fact FROM bindings
-            UNION ALL SELECT family,ordinal,fact FROM observation_facts f WHERE f.snapshot_id=? AND f.family='vtep'
+            UNION ALL SELECT family,ordinal,fact FROM observation_facts f WHERE f.snapshot_id=?3 AND f.family='vtep'
                 AND (json_extract(f.fact,'$.address') IN (SELECT remote FROM bindings WHERE remote IS NOT NULL)
                      OR json_extract(f.fact,'$.primary') IN (SELECT remote FROM bindings WHERE remote IS NOT NULL))
-            UNION ALL SELECT family,ordinal,fact FROM observation_facts f WHERE f.snapshot_id=? AND f.family='peer'
+            UNION ALL SELECT family,ordinal,fact FROM observation_facts f WHERE f.snapshot_id=?3 AND f.family='peer'
                 AND (device,json_extract(f.fact,'$.address')) IN (SELECT device,remote FROM bindings WHERE remote IS NOT NULL)
-            UNION ALL SELECT family,ordinal,fact FROM observation_facts f WHERE f.snapshot_id=? AND f.family='ap'
+            UNION ALL SELECT family,ordinal,fact FROM observation_facts f WHERE f.snapshot_id=?3 AND f.family='ap'
                 AND (device,json_extract(f.fact,'$.name')) IN (SELECT device,ap FROM bindings WHERE ap IS NOT NULL)
         ) ORDER BY family,ordinal`
-		args = []any{v.id, needle, sc.VRF, sc.VRF, sc.VLAN, sc.VLAN, sc.VNI, sc.VNI, v.id, v.id, v.id, v.id}
+		args = []any{string(ips), string(macs), v.id, filter.scope.VRF, filter.scope.VLAN, filter.scope.VNI}
 	}
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {

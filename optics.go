@@ -1,5 +1,7 @@
 package swtele
 
+import "slices"
+
 // NoLight is the receive power, in dBm, that devices print for "no signal".
 const NoLight = -40.0
 
@@ -23,6 +25,42 @@ type Transceiver struct {
 	Voltage   Reading       `json:"voltage_v,omitzero"`
 	// Lanes holds bias and optical power: one lane for SFP, four for QSFP.
 	Lanes []Lane `json:"lanes,omitempty"`
+}
+
+// EnsureLane returns the observed channel with this positive index, creating it
+// in channel order. A sparse channel number never creates unobserved channels.
+func (x *Transceiver) EnsureLane(index int) *Lane {
+	if index < 1 {
+		return nil
+	}
+	for n := range x.Lanes {
+		switch {
+		case x.Lanes[n].Index == index:
+			return &x.Lanes[n]
+		case x.Lanes[n].Index > index:
+			x.Lanes = slices.Insert(x.Lanes, n, Lane{Index: index})
+			return &x.Lanes[n]
+		}
+	}
+	x.Lanes = append(x.Lanes, Lane{Index: index})
+	return &x.Lanes[len(x.Lanes)-1]
+}
+
+// NormalizeDOM discards diagnostic placeholders after all channels have been
+// decoded. Unknown or missing readings cannot establish the placeholder pattern.
+func (x *Transceiver) NormalizeDOM() {
+	if x.DOM != DOMUnsupported {
+		if !x.Present || x.Temp.Value != Some(0.0) || x.Voltage.Value != Some(0.0) || len(x.Lanes) == 0 {
+			return
+		}
+		for _, l := range x.Lanes {
+			if l.Bias.Value != Some(0.0) || l.RxPower.Value != Some(NoLight) || l.TxPower.Value != Some(NoLight) {
+				return
+			}
+		}
+	}
+	x.DOM = DOMUnsupported
+	x.Temp, x.Voltage, x.Lanes = Reading{}, Reading{}, nil
 }
 
 // XcvrInventory identifies a module.

@@ -201,12 +201,7 @@ func (m Manifest) ReadHosts(s Selection) []string {
 // files were selected. Ambiguous chassis and interface aliases stay ambiguous.
 func (m Manifest) IndexedLedger(devs []*swtele.Device) *Ledger {
 	ids := m.identities()
-	for _, d := range devs {
-		if e := m.Index[d.Identity.Mgmt.String()]; d.System.Model == "" && e.LearnedModel != "" {
-			d.System.Model, d.System.ModelFrom = e.LearnedModel, "neighbor"
-		}
-	}
-	return newLedger(m.Batch, m.At, devs, &ids)
+	return newLedger(m.Batch, m.At, devs, &ids, m.Index)
 }
 
 // Summary is the operator-facing description of a batch; device files are not needed.

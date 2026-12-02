@@ -160,7 +160,7 @@ func (r *Comparison) compareFacts(prev, cur *swtele.Device, kinds []Kind) {
 	h := cur.Identity.Mgmt.String()
 	r.missingSamples(a, b, h, r.From, kinds)
 	r.missingSamples(b, a, h, r.To, kinds)
-	for _, dl := range diff.Maps(a, b, func(x, y fact) bool { return x.value == y.value }) {
+	for _, dl := range diff.Maps(a, b, func(x, y fact) bool { return x.comparable == y.comparable }) {
 		if dl.Before.missing() != "" || dl.After.missing() != "" {
 			continue
 		}
@@ -192,9 +192,10 @@ func (r *Comparison) missingSamples(side, other map[string]fact, host, batch str
 }
 
 type fact struct {
-	kind  Kind
-	label string
-	value string
+	kind       Kind
+	label      string
+	value      string
+	comparable string
 }
 
 var measured = map[Kind]evidence.Dimension{
@@ -221,12 +222,15 @@ func facts(d, other *swtele.Device) map[string]fact {
 		return true
 	}
 	out := map[string]fact{}
+	putKey := func(kind Kind, key, label, value string) {
+		out[string(kind)+"|"+key] = fact{kind: kind, label: label, value: value, comparable: value}
+	}
 	put := func(kind Kind, label, value string) {
 		key := label
 		if slices.Contains([]Kind{PortState, PortSpeed, PortDesc, OpticsSwapped}, kind) {
 			key = swtele.InterfaceKey(label)
 		}
-		out[string(kind)+"|"+key] = fact{kind: kind, label: label, value: value}
+		putKey(kind, key, label, value)
 	}
 	if ok(swtele.DimSystem) {
 		put(Version, "software", d.System.Version)
@@ -239,7 +243,9 @@ func facts(d, other *swtele.Device) map[string]fact {
 	}
 	if ok(swtele.DimNeighbors) {
 		for _, n := range d.Neighbors {
-			put(Neighbor, n.LocalPort+" → "+cmp.Or(n.System, n.ChassisID)+" "+n.Port, "present")
+			remote := cmp.Or(n.System, n.ChassisID)
+			key := swtele.InterfaceKey(n.LocalPort) + " → " + remote + " " + swtele.InterfaceKey(n.Port)
+			putKey(Neighbor, key, n.LocalPort+" → "+remote+" "+n.Port, "present")
 		}
 	}
 	peerFacts(d, ok, put)
@@ -249,7 +255,7 @@ func facts(d, other *swtele.Device) map[string]fact {
 		}
 	}
 	if ok(swtele.DimAggregates) {
-		aggregateFacts(d, put)
+		aggregateFacts(d, out)
 	}
 	if ok(swtele.DimConfig) && d.Config != nil && other.Config != nil {
 		for _, v := range d.Config.VLANs {
@@ -304,16 +310,18 @@ func peerFacts(d *swtele.Device, ok func(...evidence.Dimension) bool, put func(K
 	}
 }
 
-func aggregateFacts(d *swtele.Device, put func(Kind, string, string)) {
+func aggregateFacts(d *swtele.Device, out map[string]fact) {
 	for _, a := range d.Aggregates {
-		var sel []string
+		var names, keys []string
 		for _, m := range a.Members {
 			if m.Selected {
-				sel = append(sel, m.Port)
+				names = append(names, m.Port)
+				keys = append(keys, swtele.InterfaceKey(m.Port))
 			}
 		}
-		slices.Sort(sel)
-		put(Aggregate, a.Name, strings.Join(sel, ","))
+		slices.Sort(names)
+		slices.Sort(keys)
+		out[string(Aggregate)+"|"+swtele.InterfaceKey(a.Name)] = fact{kind: Aggregate, label: a.Name, value: strings.Join(names, ","), comparable: strings.Join(keys, ",")}
 	}
 }
 

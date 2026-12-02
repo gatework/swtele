@@ -73,6 +73,7 @@ func TestFileRotationPreservesDetailedReplayAndAssetObservations(t *testing.T) {
 	host := netip.MustParseAddr("192.0.2.1")
 	ip := netip.MustParseAddr("198.51.100.2")
 	hw := swtele.MAC{2, 0, 0, 0, 0, 2}
+	rare := swtele.MAC{2, 0, 0, 0, 0, 7}
 	previous := ""
 	var first ledger.Manifest
 	for i, version := range []string{"old", "new"} {
@@ -81,6 +82,9 @@ func TestFileRotationPreservesDetailedReplayAndAssetObservations(t *testing.T) {
 		d.System.Version = version
 		d.L3.ARP = []swtele.ARPEntry{{IP: ip, MAC: hw, VLAN: 11, VRF: "blue"}}
 		d.L2.MACs = []swtele.MACEntry{{MAC: hw, VLAN: 11, Port: "Gi1", Kind: swtele.MACDynamic}}
+		if i == 0 {
+			d.L2.MACs = append(d.L2.MACs, swtele.MACEntry{MAC: rare, VLAN: 11, Port: "Gi1", Kind: swtele.MACDynamic})
+		}
 		rc := cache.Receipt{Device: d.Identity, Stored: true, Source: cache.SourceCollected}
 		for _, dim := range []evidence.Dimension{swtele.DimSystem, swtele.DimARP, swtele.DimMAC} {
 			d.Collect(dim, instant)
@@ -111,8 +115,17 @@ func TestFileRotationPreservesDetailedReplayAndAssetObservations(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := v.Ledger.ByMgmt(host)
-	if v.Manifest.Batch != first.Batch || d == nil || d.System.Version != "old" || len(d.L3.ARP) != 1 || d.L3.ARP[0].VRF != "blue" || len(d.L2.MACs) != 1 || d.L2.MACs[0].MAC != hw || len(v.Manifest.Receipts) != 1 || len(v.Manifest.Receipts[0].Dimensions) != 3 {
+	if v.Manifest.Batch != first.Batch || d == nil || d.System.Version != "old" || len(d.L3.ARP) != 1 || d.L3.ARP[0].VRF != "blue" || len(d.L2.MACs) != 2 || d.L2.MACs[0].MAC != hw || len(v.Manifest.Receipts) != 1 || len(v.Manifest.Receipts[0].Dimensions) != 3 {
 		t.Fatal("lost historical device, receipts or forwarding tables")
+	}
+	mixed, _, err := sqlite.LoadAddressBatch(ctx, r.Data, first.Batch, at, []string{rare.String(), ip.String(), hw.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reporter := mixed.ByMgmt(host)
+	if reporter == nil || len(reporter.L2.MACs) != 2 || reporter.L2.MACs[0].MAC != hw || reporter.L2.MACs[1].MAC != rare ||
+		len(mixed.ARP(ip)) != 1 || mixed.PortMACs(reporter, "Gi1") != 2 {
+		t.Fatal("mixed address query failed to preserve scoped rows and full port cardinality")
 	}
 	rows, err := r.Assets(ctx, first.Batch, at.Add(time.Hour), time.Time{}, device.Selector{})
 	if err != nil || len(rows) != 0 {

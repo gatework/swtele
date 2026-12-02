@@ -53,6 +53,7 @@ func (s selection) inventory(inv *device.Inventory) []device.Device {
 }
 
 type session struct {
+	sources  bootstrap.AddressObservations
 	v        *workflow.View
 	r        *bootstrap.Resources
 	clk      clock
@@ -121,7 +122,7 @@ func (a *app) querySession(cmd *cobra.Command, args []string, withPrev bool, tar
 	}
 	if cmd.Flags().Changed("exclude") || (!sel.flags.Empty() && (cmd.Name() == "locate" || cmd.Name() == "path" || cmd.Name() == "topology" || cmd.Name() == "access" || cmd.Name() == "map")) {
 		// Whole-ledger analyses (locate, path, topology) see the same scope.
-		s.setView(s.v.ForDevices(s.devs, nil))
+		s.scopeToSelected()
 	}
 	if len(gaps) > 0 || selectedEvidenceIncomplete(s, sp) {
 		a.readErr = errors.Join(a.readErr, errors.New("所选设备的证据不完整"))
@@ -135,7 +136,9 @@ func (a *app) querySession(cmd *cobra.Command, args []string, withPrev bool, tar
 
 func (s *session) openView(cmd *cobra.Command, sel selection, live bool, batch string, withPrev, json bool, targets []string) (*workflow.View, error) {
 	if (len(targets) > 0 || cmd.Name() == "endpoints") && !live {
-		return s.r.Archive().PathView(cmd.Context(), batch, time.Time{}, targets, withPrev)
+		v, sources, err := s.r.Archive().PathView(cmd.Context(), batch, time.Time{}, targets, withPrev)
+		s.sources = sources
+		return v, err
 	}
 	if s.selected && !live {
 		if scope, whole := indexedSelection(cmd, sel, json); !whole {
@@ -222,6 +225,11 @@ func selectedEvidenceIncomplete(s *session, sp *refreshSpec) bool {
 		}
 	}
 	return false
+}
+
+func (s *session) scopeToSelected() {
+	s.setView(s.v.ForDevices(s.devs, nil))
+	s.devs = s.v.Ledger.Devices()
 }
 
 func (s *session) setView(v *workflow.View) {

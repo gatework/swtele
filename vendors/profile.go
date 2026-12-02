@@ -78,8 +78,8 @@ func HasProfile(platform string) bool {
 // unverified extras when extra is set. It is empty for an unsupported
 // platform.
 func Profile(platform string, extra bool) []string {
-	name, ok := aliases[platform]
-	if !ok {
+	name := platformName(platform)
+	if name == "" {
 		return nil
 	}
 	out := append([]string(nil), profiles[name]...)
@@ -97,7 +97,7 @@ func CommandsFor(platform string, dims []evidence.Dimension, extra bool) []strin
 	if len(dims) == 0 {
 		return all
 	}
-	name := aliases[platform]
+	name := platformName(platform)
 	var out []string
 	for _, c := range all {
 		if slices.ContainsFunc(feeds(name, c), func(d evidence.Dimension) bool { return slices.Contains(dims, d) }) {
@@ -110,8 +110,9 @@ func CommandsFor(platform string, dims []evidence.Dimension, extra bool) []strin
 // ProfileDimensions returns the dimensions fed by this collection profile.
 func ProfileDimensions(platform string, extra bool) []evidence.Dimension {
 	var out []evidence.Dimension
+	name := platformName(platform)
 	for _, command := range Profile(platform, extra) {
-		out = append(out, feeds(aliases[platform], command)...)
+		out = append(out, feeds(name, command)...)
 	}
 	slices.Sort(out)
 	return slices.Compact(out)

@@ -71,11 +71,6 @@ func LocateMAC(snaps []Snapshot, mac swtele.MAC, scope Scope, maxSkew ...time.Du
 
 func lookup(snaps []Snapshot, scope Scope, skew time.Duration, matches func(Binding) bool) Result {
 	r := Result{Matches: []Match{}}
-	type endpoint struct {
-		origin, vrf, mac, ssid, ap string
-		vni, vlan                  int
-	}
-	identities := map[endpoint]bool{}
 	for _, s := range snaps {
 		if scope.Origin != "" && scope.Origin != s.Origin {
 			continue
@@ -85,20 +80,58 @@ func lookup(snaps []Snapshot, scope Scope, skew time.Duration, matches func(Bind
 			if !matches(b) || !b.Status.Usable() || (scope.VRF != "" && scope.VRF != b.VRF) || (scope.VLAN != 0 && scope.VLAN != b.VLAN) || (scope.VNI != 0 && scope.VNI != b.VNI) {
 				continue
 			}
-			m := enrichedMatch(&s, b, skew)
-			key := endpoint{origin: s.Origin, vrf: b.VRF, mac: b.MAC, vni: b.VNI, ssid: b.SSID, ap: b.AP}
-			if b.VNI == 0 {
-				key.vlan = b.VLAN
-			}
-			identities[key] = true
-			r.Matches = append(r.Matches, m)
+			b.Origin = s.Origin
+			r.Matches = append(r.Matches, enrichedMatch(&s, b, skew))
 		}
 	}
-	r.Ambiguous = len(identities) > 1 || contested(r.Matches)
+	r.Ambiguous = ambiguous(r.Matches)
 	if len(r.Matches) == 0 {
 		r.Gaps = append(r.Gaps, "no_matching_observation")
 	}
 	return r
+}
+
+// EndpointGroups partitions external observations by the fields retained in
+// endpoint history. Source and VNI conflicts within a group remain ambiguous.
+func (r Result) EndpointGroups() []Result {
+	if len(r.Matches) <= 1 {
+		if len(r.Matches) == 0 {
+			return nil
+		}
+		return []Result{r}
+	}
+	matches := slices.Clone(r.Matches)
+	slices.SortFunc(matches, func(a, b Match) int {
+		return cmp.Or(cmp.Compare(a.VRF, b.VRF), cmp.Compare(a.VLAN, b.VLAN), cmp.Compare(a.MAC, b.MAC),
+			cmp.Compare(a.Origin, b.Origin), cmp.Compare(a.VNI, b.VNI), a.Device.Compare(b.Device),
+			cmp.Compare(a.AP, b.AP), cmp.Compare(a.SSID, b.SSID), a.Remote.Compare(b.Remote), cmp.Compare(a.Port, b.Port), a.At.Compare(b.At))
+	})
+	var groups []Result
+	for i := 0; i < len(matches); {
+		first := matches[i]
+		j := i + 1
+		for j < len(matches) && matches[j].VRF == first.VRF && matches[j].VLAN == first.VLAN && matches[j].MAC == first.MAC {
+			j++
+		}
+		// Other MACs in the same network compete for this address.
+		competing := i > 0 && matches[i-1].VRF == first.VRF && matches[i-1].VLAN == first.VLAN ||
+			j < len(matches) && matches[j].VRF == first.VRF && matches[j].VLAN == first.VLAN
+		group := matches[i:j:j]
+		groups = append(groups, Result{Matches: group, Ambiguous: competing || ambiguous(group)})
+		i = j
+	}
+	return groups
+}
+
+func ambiguous(matches []Match) bool {
+	for _, m := range matches {
+		first := matches[0]
+		if m.Origin != first.Origin || m.VRF != first.VRF || m.MAC != first.MAC || m.VNI != first.VNI ||
+			m.VNI == 0 && m.VLAN != first.VLAN || m.SSID != first.SSID || m.AP != first.AP {
+			return true
+		}
+	}
+	return contested(matches)
 }
 
 // A unique MAC does not guarantee a unique attachment. Confirmed member
@@ -208,10 +241,34 @@ func enrichFabric(m *Match, s *Snapshot, skew time.Duration) {
 // When neither is reported by neighbors it falls back to the wired MAC location.
 // All competing attachments are retained.
 func AttachAPs(r *Result, l *ledger.Ledger, g *topology.Graph, maxSkew ...time.Duration) {
-	skew := limit(maxSkew)
-	if r == nil || l == nil || g == nil {
-		return
+	APAttachments(l, g, limit(maxSkew))(r)
+}
+
+// APAttachments resolves AP uplinks for one immutable batch. Repeated client
+// sessions in a sequential batch query reuse candidates with independent time checks.
+func APAttachments(l *ledger.Ledger, g *topology.Graph, skew time.Duration) func(*Result) {
+	type identity struct {
+		ip  netip.Addr
+		mac string
 	}
+	cache := map[identity][]WiredPort{}
+	return func(r *Result) {
+		if r == nil || l == nil || g == nil {
+			return
+		}
+		attachAPs(r, skew, func(ap AccessPoint) []WiredPort {
+			key := identity{ap.IP, ap.MAC}
+			candidates, known := cache[key]
+			if !known {
+				candidates = apPorts(ap, l, g, skew)
+				cache[key] = candidates
+			}
+			return candidates
+		})
+	}
+}
+
+func attachAPs(r *Result, skew time.Duration, lookup func(AccessPoint) []WiredPort) {
 	for n := range r.Matches {
 		m := &r.Matches[n]
 		if m.Kind != Wireless || len(m.APs) == 0 {
@@ -222,7 +279,7 @@ func AttachAPs(r *Result, l *ledger.Ledger, g *topology.Graph, maxSkew ...time.D
 			if !aligned(m.At, ap.At, skew) {
 				continue
 			}
-			for _, p := range apPorts(ap, l, g, skew) {
+			for _, p := range lookup(ap) {
 				if aligned(m.At, p.At, skew) && aligned(ap.At, p.At, skew) {
 					ports = append(ports, p)
 				}

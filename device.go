@@ -47,17 +47,20 @@ const (
 // Device is the runtime state of one device at one observation: the
 // ledger entry.
 type Device struct {
-	Identity   device.Device     `json:"identity"`
-	Observed   time.Time         `json:"observed"`
-	Coverage   evidence.Coverage `json:"coverage"`
-	System     System            `json:"system"`
-	Stack      *Stack            `json:"stack,omitempty"`
-	Interfaces Interfaces        `json:"interfaces"`
-	Aggregates []Aggregate       `json:"aggregates,omitempty"`
-	L2         Bridging          `json:"l2"`
-	L3         Routing           `json:"l3"`
-	Neighbors  []Neighbor        `json:"neighbors,omitempty"`
-	Logs       []LogEvent        `json:"logs,omitempty"`
+	// DetectedPlatform records the decoder inferred from commands when the inventory
+	// supplied an unrecognized platform. Identity keeps the inventory spelling.
+	DetectedPlatform string            `json:"detected_platform,omitempty"`
+	Identity         device.Device     `json:"identity"`
+	Observed         time.Time         `json:"observed"`
+	Coverage         evidence.Coverage `json:"coverage"`
+	System           System            `json:"system"`
+	Stack            *Stack            `json:"stack,omitempty"`
+	Interfaces       Interfaces        `json:"interfaces"`
+	Aggregates       []Aggregate       `json:"aggregates,omitempty"`
+	L2               Bridging          `json:"l2"`
+	L3               Routing           `json:"l3"`
+	Neighbors        []Neighbor        `json:"neighbors,omitempty"`
+	Logs             []LogEvent        `json:"logs,omitempty"`
 	// Collected is when each dimension's outputs were recorded: the
 	// oldest output feeding it. A refresh renews some dimensions only.
 	Collected map[evidence.Dimension]time.Time `json:"collected,omitempty"`

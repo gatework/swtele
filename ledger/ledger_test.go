@@ -1,0 +1,44 @@
+package ledger_test
+
+import (
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/device"
+
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/ledger"
+)
+
+func TestNeighborModelBelongsToItsLedger(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(1, 0)
+	a := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+	b := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.2")}, at)
+	b.L2.MACs = []swtele.MACEntry{{MAC: swtele.MAC{2, 0, 0, 0, 0, 1}, Port: "Ethernet1/1", VLAN: 10}}
+	a.Neighbors = []swtele.Neighbor{{MgmtAddr: b.Identity.Mgmt, Platform: "cisco X1"}}
+	full := ledger.New("full", at, []*swtele.Device{a, b})
+	target := full.AddressOwner(b.Identity.Mgmt)
+	if target.System.Model != "X1" || target.System.ModelFrom != "neighbor" || b.System.Model != "" {
+		t.Fatalf("neighbor model: ledger %q, source %q", target.System.Model, b.System.Model)
+	}
+	if full.ViewOf(b) != target || full.PortMACs(b, "Eth1/1") != 1 {
+		t.Fatal("input observation lost its indexes")
+	}
+	scoped, _ := full.Scope([]*swtele.Device{target}, nil)
+	if scoped.ViewOf(b) != scoped.AddressOwner(b.Identity.Mgmt) || scoped.PortMACs(b, "Eth1/1") != 1 || scoped.AddressOwner(b.Identity.Mgmt).System.Model != "" || target.System.Model != "X1" {
+		t.Fatal("scoped ledger retained out-of-scope inference or changed parent")
+	}
+	manifest := ledger.Manifest{At: at, Index: map[string]ledger.DeviceIndex{
+		b.Identity.Mgmt.String(): {Identity: b.Identity, LearnedModel: "manifest-model"},
+	}}
+	projected := manifest.IndexedLedger([]*swtele.Device{b})
+	if projected.ViewOf(b).System.Model != "manifest-model" || b.System.Model != "" {
+		t.Fatal("indexed projection lost the batch model or changed the source")
+	}
+	b.System.Model = "observed"
+	if got := ledger.New("", at, []*swtele.Device{a, b}).AddressOwner(b.Identity.Mgmt); got.System.Model != "observed" || got.System.ModelFrom == "neighbor" {
+		t.Fatal("runtime model superseded")
+	}
+}

@@ -155,6 +155,12 @@ func TestFabricForwardingNeedsAlignedLocalEvidence(t *testing.T) {
 	if got := follow(l.At.Add(time.Hour)); got.Confidence != locate.Candidate {
 		t.Fatalf("stale forwarding: %+v", got)
 	}
+	leaf.Collect(swtele.DimNeighbors, l.At.Add(-45*time.Second))
+	edge.Collect(swtele.DimNeighbors, l.At)
+	edge.Collected[swtele.DimMAC] = l.At.Add(45 * time.Second)
+	if got := follow(l.At); got.Confidence != locate.Candidate || len(got.Access) != 0 {
+		t.Fatalf("each observation fits separately, but not together: %+v", got)
+	}
 	edge.Observe(swtele.DimMAC, evidence.StatusPartial)
 	if got := x.Downstream(edge, "GE1/0/5", client, 10, l.At, time.Minute); got.Confidence != locate.Candidate {
 		t.Fatalf("incomplete local table: %+v", got)
@@ -208,5 +214,54 @@ func TestWiredAttachmentUsesOriginalObservationTimes(t *testing.T) {
 		} else if got.Confidence != locate.Candidate || len(got.Candidates) == 0 || len(x.Sightings()) != 0 {
 			t.Fatalf("%s recorded an unsupported sighting %+v", tc.name, got)
 		}
+	}
+}
+
+func TestHistoryRequiresComparableWirelessObservations(t *testing.T) {
+	var history locate.Record
+	sighting := locate.Sighting{IP: netip.MustParseAddr("192.0.2.1"), MAC: mac("0200.0000.0001"), Level: "wireless_ap", ObservedAt: time.Unix(1, 0)}
+	for _, sample := range []struct {
+		source, ap string
+		vni        int
+		moved      bool
+	}{
+		{"first", "A", 10, false}, {"second", "B", 10, false}, {"second", "C", 20, false}, {"second", "D", 20, true},
+	} {
+		sighting.ObservedAt = sighting.ObservedAt.Add(time.Minute)
+		sighting.Associations = []locate.Association{{Source: sample.source, AP: sample.ap, VNI: sample.vni}}
+		if moved := history.Observe(sighting, "batch"); moved != sample.moved {
+			t.Fatalf("%+v: moved=%v", sample, moved)
+		}
+	}
+}
+
+func TestDownstreamRetainsEachAggregateBranch(t *testing.T) {
+	t.Parallel()
+	base := fleet()
+	core, edge := base.Device("core"), base.Device("access")
+	peer := sw("access-two", "192.0.2.3", "0000-0000-0a02")
+	peer.Neighbors = []swtele.Neighbor{{System: core.Name(), LocalPort: "Eth1/1", Port: "Eth1/2"}}
+	core.Neighbors = append(core.Neighbors, swtele.Neighbor{System: peer.Name(), LocalPort: "Eth1/2", Port: "Eth1/1"})
+	core.Aggregates = []swtele.Aggregate{{Name: "Po1", Members: []swtele.AggMember{{Port: core.Neighbors[0].LocalPort}, {Port: "Ethernet1/2"}}}}
+	client := core.L3.ARP[0].MAC
+	port(peer, "Ethernet1/3", true)
+	peer.L2.MACs = []swtele.MACEntry{{MAC: client, VLAN: 10, Port: "Eth1/3"}}
+	for _, dim := range []evidence.Dimension{swtele.DimMAC, swtele.DimNeighbors, swtele.DimSTP} {
+		peer.Collect(dim, base.At)
+	}
+	for _, d := range []*swtele.Device{edge, peer} {
+		d.Observe(swtele.DimMAC, evidence.StatusComplete)
+		d.Observe(swtele.DimNeighbors, evidence.StatusComplete)
+	}
+	l := ledger.New("", base.At, []*swtele.Device{core, edge, peer})
+	x := locate.New(l, topology.Build(l), locate.Options{})
+	follow := func() locate.Location { return x.Downstream(core, "Port-channel1", client, 10, l.At, time.Minute) }
+	if got := follow(); got.Confidence != locate.Ambiguous || len(got.Access) != 2 {
+		t.Fatalf("two observed branches: %+v", got)
+	}
+	peer.Collected[swtele.DimMAC] = l.At.Add(time.Hour)
+	peer.Collect(swtele.DimNeighbors, l.At)
+	if got := follow(); got.Confidence != locate.Candidate || len(got.Candidates) != 2 {
+		t.Fatalf("stale branch competes with current branch: %+v", got)
 	}
 }

@@ -259,3 +259,18 @@ func TestTraceRespectsSTP(t *testing.T) {
 		t.Errorf("checked carriage: %s, %v", p.Status, p.Hops)
 	}
 }
+
+func TestTraceDeviceOwnersWithDuplicateNames(t *testing.T) {
+	t.Parallel()
+	base := fleet()
+	a, b := base.Device("a1"), base.Device("a2")
+	a.Identity.Name, b.Identity.Name = "duplicate", "duplicate"
+	l := ledger.New("scoped", base.At, base.Devices())
+	g := topology.Build(l)
+	x := locate.New(l, g, locate.Options{})
+	src, dst := x.Locate(a.Identity.Mgmt.String()), x.Locate(b.Identity.Mgmt.String())
+	got := path.New(l, g, x).TraceLocations(src, dst)
+	if got.Status == path.Unlocated || len(src.Owners) != 1 || len(dst.Owners) != 1 {
+		t.Fatalf("unique owned addresses: %+v", got)
+	}
+}

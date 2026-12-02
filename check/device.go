@@ -210,7 +210,7 @@ func members(d *swtele.Device) int {
 
 func madDisabled(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
-	if members(t.Device) < 2 || t.Device.Stack.MAD.Enabled() {
+	if members(t.Device) < 2 || t.Device.Stack.Kind != swtele.StackIRF || t.Device.Stack.MAD == nil || t.Device.Stack.MAD.Enabled() {
 		return nil
 	}
 	f := finding(t, deviceSubject(t.Device), "IRF 未启用 MAD", fmt.Sprintf("%d 个成员，IRF 链路断开后会出现双主", members(t.Device)))
@@ -246,15 +246,21 @@ func stackLinks(in assess.Input[*Target]) []assess.Finding {
 	}
 	var out []assess.Finding
 	up := map[[2]int]int{}
+	uncertain := map[[2]int]bool{}
 	for _, l := range t.Device.Stack.Links {
+		key := [2]int{l.Member, l.Port}
 		if l.State == swtele.StateUp {
-			up[[2]int{l.Member, l.Port}]++
+			up[key]++
+			continue
+		}
+		if l.State != swtele.StateDown {
+			uncertain[key] = true
 			continue
 		}
 		out = append(out, finding(t, portSubject(t.Device, l.Interface), "IRF 物理链路 down", fmt.Sprintf("成员 %d IRF-Port%d", l.Member, l.Port)))
 	}
 	for k, n := range up {
-		if n == 1 {
+		if n == 1 && !uncertain[k] {
 			f := finding(t, deviceSubject(t.Device).Child("irf-port", fmt.Sprintf("%d/%d", k[0], k[1])), "IRF 端口仅一条物理链路",
 				fmt.Sprintf("成员 %d IRF-Port%d 只绑定 1 条 up 链路，单点故障将导致分裂", k[0], k[1]))
 			f.Severity = assess.SeverityMedium
@@ -266,6 +272,9 @@ func stackLinks(in assess.Input[*Target]) []assess.Finding {
 
 func memberLost(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
+	if t.Prev == nil || !t.Prev.Coverage.Complete(swtele.DimStack) || t.Device.SampleInterval(t.Prev, swtele.DimStack) == 0 {
+		return nil
+	}
 	if now, was := members(t.Device), members(t.Prev); was > now {
 		return []assess.Finding{finding(t, deviceSubject(t.Device), "IRF 成员减少", fmt.Sprintf("上次 %d 个成员，本次 %d 个", was, now))}
 	}

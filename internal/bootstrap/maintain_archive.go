@@ -131,7 +131,12 @@ func (r *Resources) repairArchive(ctx context.Context, h *sqlite.History, byID m
 			if err := h.RestoreAttachmentTimes(ctx, p.ID, v.Ledger); err != nil {
 				return err
 			}
-			sightings, err := r.archiveEndpointRows(ctx, v, "", "", time.Time{})
+			now := time.Now
+			if r.App.Now != nil {
+				now = r.App.Now
+			}
+			cutoff := now().UTC().AddDate(0, 0, -r.ArchiveRetention().EndpointDays)
+			sightings, err := r.archiveEndpointRows(ctx, v, "", "", cutoff)
 			if err != nil {
 				return err
 			}
@@ -163,16 +168,23 @@ func (r *Resources) configureArchive(readOnly bool) error {
 	r.App.FreezeExternal = r.freezeObservations
 	r.App.ArchivePublished = func(ctx context.Context, v *workflow.View) error {
 		m := v.Manifest
-		previous, err := r.App.Ledgers.Previous(m.Batch)
-		if err != nil {
-			return err
-		}
-		previous = cmp.Or(m.Parent, m.Previous, previous)
-		var parent *workflow.View
-		if previous != "" {
-			parent, err = r.archiveParent(ctx, previous)
-			if err != nil && !errors.Is(err, ledger.ErrNoBatch) {
+		previous := cmp.Or(m.Parent, m.Previous)
+		if previous == "" {
+			var err error
+			previous, err = r.App.Ledgers.PreviousContext(ctx, m.Batch)
+			if err != nil {
 				return err
+			}
+		}
+		parent := v.ComparisonBase()
+		if previous == "" || parent == nil || parent.Manifest.Batch != previous {
+			parent = nil
+			if previous != "" {
+				var err error
+				parent, err = r.archiveParent(ctx, previous)
+				if err != nil && !errors.Is(err, ledger.ErrNoBatch) {
+					return err
+				}
 			}
 		}
 		return r.writeArchive(ctx, func(h *sqlite.History, _ *sql.DB) error { return r.projectArchive(ctx, h, v, parent, "publication") })

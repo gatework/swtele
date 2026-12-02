@@ -17,44 +17,45 @@ import (
 
 // PathView reads one publication. Indexed address queries retain the topology,
 // routes and full port cardinalities, plus wired addresses for the frozen APs.
-func (a ArchiveReader) PathView(ctx context.Context, batch string, at time.Time, targets []string, detail bool) (*workflow.View, error) {
+func (a ArchiveReader) PathView(ctx context.Context, batch string, at time.Time, targets []string, detail bool) (*workflow.View, AddressObservations, error) {
 	points, err := a.points(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	index := publicationIndex(points, batch, at)
 	if index < 0 {
-		return nil, ledger.ErrNoBatch
+		return nil, nil, ledger.ErrNoBatch
 	}
 	p := points[index]
 	if !p.Detail {
-		return nil, fmt.Errorf("%w: batch detail expired: %s", ledger.ErrNoBatch, p.ID)
+		return nil, nil, fmt.Errorf("%w: batch detail expired: %s", ledger.ErrNoBatch, p.ID)
 	}
 	if detail {
-		return a.pathDetail(ctx, p, points[:index])
+		v, err := a.pathDetail(ctx, p, points[:index])
+		return v, nil, err
 	}
-	if !p.indexed || len(targets) == 0 {
-		return a.view(ctx, p)
+	if !p.indexed || len(targets) == 0 || slices.ContainsFunc(targets, nonAddressTarget) {
+		v, err := a.view(ctx, p)
+		return v, nil, err
 	}
 	m, err := a.r.PublicationManifest(ctx, p.ID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	all, err := a.r.pathAddresses(ctx, m, targets)
+	sources, err := a.r.TargetObservations(ctx, m, targets)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if len(all) == 0 {
-		return a.view(ctx, p)
-	}
+	all := pathAddresses(sources, targets, m.ObservationSkew)
 	view, err := a.r.AddressView(ctx, m, all)
 	if errors.Is(err, ledger.ErrNoBatch) && p.file {
-		return a.view(ctx, p)
+		v, err := a.view(ctx, p)
+		return v, sources, err
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return view, nil
+	return view, sources, nil
 }
 
 func publicationIndex(points []archivePoint, batch string, at time.Time) int {
@@ -82,25 +83,19 @@ func (a ArchiveReader) pathDetail(ctx context.Context, p archivePoint, prior []a
 	return v.WithPrevious(prev), nil
 }
 
-func (r *Resources) pathAddresses(ctx context.Context, m ledger.Manifest, targets []string) ([]string, error) {
+// A device identity or other non-address endpoint needs the complete publication.
+func nonAddressTarget(target string) bool {
+	if _, err := netip.ParseAddr(target); err == nil {
+		return false
+	}
+	mac, err := swtele.ParseMAC(target)
+	return err != nil || mac.IsZero() || mac.Multicast()
+}
+
+func pathAddresses(sources AddressObservations, targets []string, skew time.Duration) []string {
 	all := slices.Clone(targets)
 	for _, target := range targets {
-		var found overlay.Result
-		var err error
-		if ip, e := netip.ParseAddr(target); e == nil {
-			if m.ExternalDigest != "" || len(m.ExternalSources) > 0 {
-				found, err = r.FindObservation(ctx, m, ip.Unmap(), overlay.Scope{}, m.ObservationSkew)
-			}
-		} else if mac, e := swtele.ParseMAC(target); e == nil && !mac.IsZero() && !mac.Multicast() {
-			if m.ExternalDigest != "" || len(m.ExternalSources) > 0 {
-				found, err = r.FindMACObservation(ctx, m, mac, overlay.Scope{}, m.ObservationSkew)
-			}
-		} else {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
+		found := sources.Locate(target, overlay.Scope{}, skew)
 		for _, match := range found.Matches {
 			all = append(all, match.MAC)
 			for _, ap := range match.APs {
@@ -114,5 +109,5 @@ func (r *Resources) pathAddresses(ctx context.Context, m ledger.Manifest, target
 		}
 	}
 	slices.Sort(all)
-	return slices.Compact(all), nil
+	return slices.Compact(all)
 }

@@ -1,6 +1,7 @@
 package vendors_test
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -382,6 +383,72 @@ func TestAlteonRejectionRequiresCompletePortStats(t *testing.T) {
 		_, err := vendors.Decode(t.Context(), device.Device{Platform: vendors.Alteon}, c, vendors.Options{OnOutput: func(v vendors.OutputReport) { r = v }})
 		if err != nil || r.Status != tc.want || (r.Status == evidence.StatusFailed && r.Failure != tc.code) {
 			t.Errorf("status=%s failure=%s want=%s", r.Status, r.Failure, tc.want)
+		}
+	}
+}
+
+func TestPlatformContracts(t *testing.T) {
+	t.Parallel()
+	for _, platform := range vendors.Platforms() {
+		alias := " " + strings.ToUpper(platform) + " "
+		name, ok := vendors.Resolve(alias, capture.Capture{})
+		dims := vendors.ProfileDimensions(platform, true)
+		if !ok || !slices.Equal(vendors.Commands(alias), vendors.Commands(name)) ||
+			!slices.Equal(vendors.Profile(alias, true), vendors.Profile(platform, true)) ||
+			!slices.Equal(vendors.ProfileDimensions(alias, true), dims) ||
+			!slices.Equal(vendors.CommandsFor(alias, dims, true), vendors.CommandsFor(platform, dims, true)) {
+			t.Fatalf("inconsistent alias %q", platform)
+		}
+		// Every command the collector can issue must dispatch, including
+		// dimensionless commands and concrete instances of prefix steps.
+		var outputs []capture.Output
+		for _, command := range vendors.Profile(platform, true) {
+			outputs = append(outputs, capture.Output{Command: command, Failure: failure.CodeRejected})
+		}
+		_, err := vendors.Decode(t.Context(), device.Device{Platform: alias}, capture.Capture{Outputs: outputs}, vendors.Options{OnOutput: func(r vendors.OutputReport) {
+			if r.Family == "" {
+				t.Errorf("%s has no decoder for %q", platform, outputs[r.Index].Command)
+			}
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ platform, cmd, config string }{
+		{vendors.Comware, "display interface", "sysname test-switch\n"},
+		{vendors.NXOS, "show port-channel summary", "hostname test-switch\n"},
+	} {
+		d, err := vendors.Decode(t.Context(), device.Device{Platform: "custom"}, capture.Capture{Outputs: []capture.Output{{Command: tc.cmd}}}, vendors.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var restored swtele.Device
+		b, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(b, &restored); err != nil {
+			t.Fatal(err)
+		}
+		if restored.Identity.Platform != "custom" || restored.DetectedPlatform != tc.platform {
+			t.Fatal("lost inventory or detected platform")
+		}
+		if err := vendors.Overlay(t.Context(), &restored, tc.config, time.Time{}); err != nil || restored.Config.Hostname != "test-switch" {
+			t.Fatalf("overlay %s: %v", tc.platform, err)
+		}
+	}
+}
+
+func TestIOSVersion(t *testing.T) {
+	t.Parallel()
+	const cmd = "show version"
+	if slices.Contains(vendors.Profile("ios", false), cmd) || !slices.Contains(vendors.CommandsFor("ios", []evidence.Dimension{swtele.DimSystem}, true), cmd) {
+		t.Fatal("show version must be opt-in and feed system")
+	}
+	for _, banner := range []string{"Cisco IOS XE Software, Version 17.12.1", "Cisco IOS Software, Test Software (TEST), Version 17.12.1, RELEASE SOFTWARE"} {
+		d := decode(t, "ios", "core#", out("core#", cmd, banner+"\ncore uptime is 2 days\nProcessor board ID SYNTH1\nModel Number: Lab-1\n"))
+		if d.System.Version != "17.12.1" || d.System.Hostname != "core" || d.System.Serial != "SYNTH1" || d.System.Model != "Lab-1" || d.System.Uptime.Or(0) != 48*time.Hour {
+			t.Fatalf("invalid system facts: %+v", d.System)
 		}
 	}
 }

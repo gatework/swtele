@@ -266,6 +266,7 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 			x.Temp.Value, x.Voltage.Value = clidoc.Float(m[2]), clidoc.Float(m[3])
 			x.Lanes[0].Bias.Value = clidoc.Float(m[4])
 			x.Lanes[0].TxPower.Value, x.Lanes[0].RxPower.Value = mW(clidoc.Float(m[5])), mW(clidoc.Float(m[6]))
+			x.NormalizeDOM()
 			port(st, m[1]).Optics = x
 		default:
 			continue

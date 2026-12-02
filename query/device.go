@@ -21,6 +21,7 @@ type DeviceRow struct {
 func (c Context) DeviceRows(devs []*swtele.Device) []DeviceRow {
 	out := make([]DeviceRow, 0, len(devs))
 	for _, d := range devs {
+		d = c.Ledger.ViewOf(d)
 		r := DeviceRow{Device: d, Score: -1}
 		for _, l := range c.Graph.LinksOf(d) {
 			if l.State == topology.Confirmed && l.B.Device != nil {

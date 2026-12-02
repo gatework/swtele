@@ -49,7 +49,15 @@ var versionLines = regexp.MustCompile(`(?i)^\s*(?:Cisco IOS(?:.XE)? Software|.+ 
 
 func decodeVersion(doc *clidoc.Doc, st *state) {
 	doc.MarkMatching(versionLines)
-	doc.RecordVersion(&st.dev.System, doc.VersionFacts("cisco_ios"))
+	facts := doc.VersionFacts("cisco_ios")
+	for _, line := range doc.Lines {
+		label, value, ok := clidoc.Label(line.Text)
+		if ok && strings.EqualFold(label, "Model Number") && value != "" {
+			facts.Model = value
+			doc.Mark(line)
+		}
+	}
+	doc.RecordVersion(&st.dev.System, facts)
 }
 
 // Options tune decoding.

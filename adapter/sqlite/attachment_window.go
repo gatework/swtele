@@ -44,14 +44,14 @@ func (h *History) WindowAttachmentsWithFiles(ctx context.Context, ip, mac string
 	if err != nil {
 		return nil, err
 	}
-	repairing := map[string]bool{}
+	repairing := map[string]BatchPoint{}
 	for _, p := range pending {
-		repairing[p.ID] = true
+		repairing[p.ID] = p
 	}
 	result := slices.Clone(files)
 	for _, row := range stored {
 		// The persistent repair also preserves frozen cross-domain evidence.
-		if !repairing[row.Batch] || len(row.Sighting.Associations) > 0 || row.Sighting.Level == "wireless_ap" || row.Sighting.Level == "vpc" {
+		if p, pending := repairing[row.Batch]; !pending || p.keepFrozenAttachment(row.Sighting) {
 			result = append(result, row)
 		}
 	}
@@ -68,6 +68,11 @@ func (h *History) WindowAttachmentsWithFiles(ctx context.Context, ip, mac string
 		}
 	}
 	return OrderedAttachments(result), nil
+}
+
+// Older publications without their external sources can still carry frozen attachments.
+func (p BatchPoint) keepFrozenAttachment(s locate.Sighting) bool {
+	return !p.frozenSources && (len(s.Associations) > 0 || s.Level == "wireless_ap" || s.Level == "vpc")
 }
 
 // OrderedAttachments deduplicates by the SQLite observation key. When publications share an observation,
@@ -92,7 +97,7 @@ func (h *History) pendingAttachmentPoints(ctx context.Context) ([]BatchPoint, er
 	if err := h.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='hist_endpoint_revision' AND type='table')").Scan(&indexed); err != nil {
 		return nil, storageError("read endpoint revision", err)
 	}
-	query := "SELECT b.batch,b.at FROM hist_batch b WHERE b.detail=1"
+	query := "SELECT b.batch,b.at," + hasExternalSources + " FROM hist_batch b WHERE b.detail=1"
 	var args []any
 	if indexed {
 		args = append(args, endpointRevision)
@@ -101,7 +106,7 @@ func (h *History) pendingAttachmentPoints(ctx context.Context) ([]BatchPoint, er
 	return scanRows(ctx, h.db, func(row *sql.Rows) (BatchPoint, error) {
 		p := BatchPoint{Detail: true, legacy: true}
 		var at int64
-		err := row.Scan(&p.ID, &at)
+		err := row.Scan(&p.ID, &at, &p.frozenSources)
 		p.At = stamp(at)
 		return p, storageError("read pending endpoint batch", err)
 	}, query+" ORDER BY b.at,b.batch", args...)

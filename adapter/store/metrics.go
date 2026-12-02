@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"slices"
 
 	"time"
 
@@ -23,6 +24,41 @@ var ErrNoMetrics = errors.New("store: batch has no current metrics snapshot")
 
 const metricsLimit = 64 << 20
 
+// MetricsWindow reads the last n snapshots ending at batch. Pin LATEST and
+// hold retention until every selected snapshot has been read or migrated.
+func (s *Store) MetricsWindow(ctx context.Context, batch string, n int, hosts map[string]bool) ([]metrics.Snapshot, error) {
+	if n < 1 {
+		return nil, errors.New("store: batch count must be positive")
+	}
+	lock, err := s.lockPublished(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	if batch == "" {
+		if batch, err = s.readLatest(ctx); err != nil {
+			return nil, err
+		}
+	}
+	names, err := s.batches()
+	if err != nil {
+		return nil, err
+	}
+	end := slices.Index(names, batch)
+	if end < 0 {
+		return nil, fmt.Errorf("%w: %s", ErrNoBatch, batch)
+	}
+	out := make([]metrics.Snapshot, 0, min(n, end+1))
+	for _, name := range names[max(0, end+1-n) : end+1] {
+		m, err := s.metricsForLocked(ctx, name, hosts)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
 // Metrics reads a current batch's metrics, rebuilding a missing sidecar from its ledger.
 func (s *Store) Metrics(ctx context.Context, batch string) (metrics.Snapshot, error) {
 	lock, err := s.lockPublished(ctx)
@@ -30,6 +66,10 @@ func (s *Store) Metrics(ctx context.Context, batch string) (metrics.Snapshot, er
 		return metrics.Snapshot{}, err
 	}
 	defer lock.Close()
+	return s.metricsLocked(ctx, batch)
+}
+
+func (s *Store) metricsLocked(ctx context.Context, batch string) (metrics.Snapshot, error) {
 	if _, err := s.readManifest(ctx, batch); err != nil {
 		return metrics.Snapshot{}, err
 	}

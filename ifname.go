@@ -32,26 +32,49 @@ var suffix = regexp.MustCompile(`\((?:R|MDC\d+)\)$`)
 // CleanName strips command annotations and surrounding space from an
 // interface name.
 func CleanName(name string) string {
-	return strings.TrimSpace(suffix.ReplaceAllString(strings.TrimSpace(name), ""))
+	name = strings.TrimSpace(name)
+	if !strings.HasSuffix(name, ")") {
+		return name
+	}
+	return strings.TrimSpace(suffix.ReplaceAllString(name, ""))
 }
 
 // InterfaceKey returns the vendor-independent comparison key of an
 // interface name: every spelling of one interface, abbreviated or long,
 // maps to the same key.
 func InterfaceKey(name string) string {
-	if k, ok := keyCache.Load(name); ok {
-		if key, ok := k.(string); ok {
-			return key
+	if len(name) > 128 {
+		return interfaceKey(name)
+	}
+	keyCache.RLock()
+	key, found := keyCache.entries[name]
+	keyCache.RUnlock()
+	if found {
+		return key
+	}
+	// A short port cell can be a substring of a multi-megabyte response.
+	// Detach it before retaining either spelling or key in the cache.
+	name = strings.Clone(name)
+	key = interfaceKey(name)
+	keyCache.Lock()
+	if len(keyCache.entries) >= maxCachedNames {
+		for old := range keyCache.entries {
+			delete(keyCache.entries, old)
+			break
 		}
 	}
-	k := interfaceKey(name)
-	keyCache.Store(name, k)
-	return k
+	keyCache.entries[name] = key
+	keyCache.Unlock()
+	return key
 }
 
-// keyCache memoizes InterfaceKey: a fleet has a bounded set of interface
-// spellings, and analyses compare them millions of times.
-var keyCache sync.Map
+// Bound retention across batches and long-running watch sessions.
+const maxCachedNames = 64 * 1024
+
+var keyCache = struct {
+	sync.RWMutex
+	entries map[string]string
+}{entries: make(map[string]string)}
 
 func interfaceKey(name string) string {
 	name = CleanName(name)

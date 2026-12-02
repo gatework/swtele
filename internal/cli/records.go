@@ -212,7 +212,7 @@ func (a *app) batchesCmd() *cobra.Command {
 				return a.archivedBatches(cmd, r, window, &o)
 			}
 			clk := clock{loc: r.Location}
-			list, err := r.App.Ledgers.Batches()
+			list, err := r.App.Ledgers.BatchesContext(cmd.Context())
 			if err != nil {
 				return err
 			}

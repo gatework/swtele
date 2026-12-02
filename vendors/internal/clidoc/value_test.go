@@ -86,3 +86,12 @@ func TestFields(t *testing.T) {
 		t.Errorf("Fields = %q", got)
 	}
 }
+
+func TestFieldsMixedWhitespace(t *testing.T) {
+	t.Parallel()
+	got := clidoc.Fields(" GE1/0/1\u00a0UP\t1G(a)\u2003to  printer room ", 4)
+	want := []string{"GE1/0/1", "UP", "1G(a)", "to  printer room"}
+	if !slices.Equal(got, want) {
+		t.Errorf("fields %q, want %q", got, want)
+	}
+}

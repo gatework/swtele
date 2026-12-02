@@ -60,13 +60,16 @@ type Ledgers interface {
 	Load(ctx context.Context, batch string) (*ledger.Ledger, ledger.Manifest, error)
 	LoadSelected(ctx context.Context, batch string, sel ledger.Selection) (*ledger.Ledger, ledger.Manifest, error)
 	Previous(batch string) (string, error)
+	PreviousContext(ctx context.Context, batch string) (string, error)
 	Batches() ([]string, error)
+	BatchesContext(ctx context.Context) ([]string, error)
 	Latest(ctx context.Context) (string, error)
 	Manifest(ctx context.Context, batch string) (ledger.Manifest, error)
 	Prune(ctx context.Context, keep int) (int, error)
 	// Metrics returns stored metrics or re-derives a missing sidecar from this batch.
 	Metrics(ctx context.Context, batch string) (metrics.Snapshot, error)
 	MetricsFor(ctx context.Context, batch string, hosts map[string]bool) (metrics.Snapshot, error)
+	MetricsWindow(ctx context.Context, batch string, n int, hosts map[string]bool) ([]metrics.Snapshot, error)
 }
 
 // Inventory names the devices of a source: identity, platform, site.
@@ -253,7 +256,7 @@ func (a *App) Changes(ctx context.Context, from, to string, kinds []delta.Kind, 
 		return delta.Comparison{}, err
 	}
 	if from == "" {
-		from, err = a.previousBatch(cm)
+		from, err = a.previousBatch(ctx, cm)
 		if err != nil {
 			return delta.Comparison{}, err
 		}
@@ -296,30 +299,9 @@ func (a *App) Snapshots(ctx context.Context, batch string, n int) ([]metrics.Sna
 
 // SelectedSnapshots reads samples for the selected management addresses.
 func (a *App) SelectedSnapshots(ctx context.Context, batch string, n int, hosts map[string]bool) ([]metrics.Snapshot, error) {
-	if n <= 0 {
-		return nil, errors.New("workflow: batch count must be positive")
-	}
-	list, err := a.Ledgers.Batches()
+	out, err := a.Ledgers.MetricsWindow(ctx, batch, n, hosts)
 	if err != nil {
 		return nil, fmt.Errorf("workflow: %w", err)
-	}
-	if batch == "" {
-		if batch, err = a.Ledgers.Latest(ctx); err != nil {
-			return nil, fmt.Errorf("workflow: %w", err)
-		}
-	}
-	end := slices.Index(list, batch)
-	if end < 0 {
-		return nil, fmt.Errorf("workflow: unknown batch %s", batch)
-	}
-	list = list[max(0, end+1-n) : end+1]
-	out := make([]metrics.Snapshot, 0, len(list))
-	for _, b := range list {
-		m, err := a.Ledgers.MetricsFor(ctx, b, hosts)
-		if err != nil {
-			return nil, fmt.Errorf("workflow: %w", err)
-		}
-		out = append(out, m)
 	}
 	return out, nil
 }
@@ -389,6 +371,9 @@ func (a *App) CollectionBase(ctx context.Context, withPrev bool) (*View, error) 
 	l := ledger.New("", a.now().UTC(), nil)
 	return &View{Ledger: l, Graph: topology.Build(l), withPrev: withPrev}, nil
 }
+
+// ComparisonBase returns the exact previously loaded view for publication projection.
+func (v *View) ComparisonBase() *View { return v.previous }
 
 // WithPrevious attaches the exact comparison batch to a transient query view.
 func (v *View) WithPrevious(parent *View) *View {
@@ -522,17 +507,17 @@ func (a *App) open(ctx context.Context, batch string, withPrev bool, sel *ledger
 	return v, nil
 }
 
-func (a *App) previousBatch(m ledger.Manifest) (string, error) {
+func (a *App) previousBatch(ctx context.Context, m ledger.Manifest) (string, error) {
 	if m.Parent != "" {
 		return m.Parent, nil
 	}
-	return a.Ledgers.Previous(m.Batch)
+	return a.Ledgers.PreviousContext(ctx, m.Batch)
 }
 
 // loadPrevious resolves the declared parent before using batch chronology.
 func (a *App) loadPrevious(ctx context.Context, v *View) error {
 	v.withPrev = true
-	name, err := a.previousBatch(v.Manifest)
+	name, err := a.previousBatch(ctx, v.Manifest)
 	if err != nil {
 		return err
 	}

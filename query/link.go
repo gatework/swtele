@@ -16,6 +16,7 @@ type LinkRow struct {
 func (c Context) Links(devs []*swtele.Device) []LinkRow {
 	in := map[*swtele.Device]bool{}
 	for _, d := range devs {
+		d = c.Ledger.ViewOf(d)
 		in[d] = true
 	}
 	var out []LinkRow
@@ -55,17 +56,18 @@ func Mismatches(r LinkRow) []string {
 		return nil
 	}
 	var out []string
-	if a.Speed.OK && b.Speed.OK && a.Speed.V != b.Speed.V {
+	speed, duplex := a.NegotiationMismatch(b)
+	if speed {
 		out = append(out, "speed")
 	}
-	if a.Duplex != "" && b.Duplex != "" && a.Duplex != b.Duplex {
+	if duplex {
 		out = append(out, "duplex")
 	}
 	if a.MTU.OK && b.MTU.OK && a.MTU.V != b.MTU.V && a.Kind == swtele.KindPhysical && b.Kind == swtele.KindPhysical {
 		out = append(out, "mtu")
 	}
 	// Switching settings live on the aggregate of a member.
-	sa, sb := logical(r.Link.A.Device, a).Switching, logical(r.Link.B.Device, b).Switching
+	sa, sb := r.Link.A.Device.SwitchingPort(a).Switching, r.Link.B.Device.SwitchingPort(b).Switching
 	if sa != nil && sb != nil {
 		if sa.Mode == swtele.ModeAccess && sb.Mode == swtele.ModeAccess && sa.PVID.OK && sb.PVID.OK && sa.PVID.V != sb.PVID.V {
 			out = append(out, "pvid")
@@ -87,13 +89,4 @@ func Mismatch(kind string) Link {
 		}
 		return false
 	}
-}
-
-func logical(d *swtele.Device, i *swtele.Interface) *swtele.Interface {
-	if i.Aggregate != "" {
-		if agg := d.Interfaces.Get(i.Aggregate); agg != nil && agg.Switching != nil {
-			return agg
-		}
-	}
-	return i
 }

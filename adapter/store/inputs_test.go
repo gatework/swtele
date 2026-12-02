@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
@@ -50,10 +51,14 @@ func TestFailedSecondInputPreservesPublishedBatch(t *testing.T) {
 	// The second sidecar cannot represent this timestamp. The first host
 	// was already written by a publisher that saves hosts one at a time.
 	inputs[1].Outputs[0].RecordedAt = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	m.Receipts = []cache.Receipt{{Source: cache.SourceCollected, Device: devs[0].Identity}}
 	m.Parent = parent.Batch
 	m.At = at.Add(time.Minute)
 	if _, err := s.Publish(ctx, parent.Batch, m, devs, inputs); err == nil {
 		t.Fatal("unrepresentable second input published")
+	}
+	if m.Receipts[0].Stored {
+		t.Fatal("failed input marked as stored")
 	}
 	assertParent := func() {
 		t.Helper()
@@ -141,6 +146,9 @@ func TestInterruptedInputPublication(t *testing.T) {
 			if err := os.Rename(oldDir, oldDir+".old"); err != nil {
 				t.Fatal(err)
 			}
+			if err := s.preparePublication(); err != nil {
+				t.Fatal(err)
+			}
 			b, err := nstore.NewBatch(filepath.Join(root, "ledger"), at.Add(time.Minute))
 			if err != nil {
 				t.Fatal(err)
@@ -211,6 +219,9 @@ func TestOfflinePublicationRecoversAtLatest(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err := s.preparePublication(); err != nil {
+			t.Fatal(err)
+		}
 		b, err := nstore.NewBatch(filepath.Join(root, "ledger"), at.Add(time.Minute))
 		if err != nil {
 			t.Fatal(err)
@@ -244,5 +255,107 @@ func TestOfflinePublicationRecoversAtLatest(t *testing.T) {
 				t.Fatalf("named batch: %v", err)
 			}
 		}
+	}
+}
+
+// An abrupt exit while large device files are still being prepared must not
+// leave an unlisted ledger directory behind or advance the metrics window.
+func TestRecoveryBeforeManifest(t *testing.T) {
+	ctx, root := t.Context(), t.TempDir()
+	s, err := OpenContext(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(1000, 0)
+	parent, err := s.Save(ctx, at, "source", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.preparePublication(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := nstore.NewBatch(filepath.Join(root, "ledger"), at.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(b.Root())
+	if _, err := s.root.Write(ctx, "raw/"+pendingInputs+"/batch", []byte(name)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Write(ctx, "devices/192.0.2.1.json", []byte("partial")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		got, err := s.MetricsWindow(ctx, "", 2, nil)
+		if err != nil || len(got) != 1 || got[0].Batch != parent.Batch {
+			t.Fatalf("metrics: %v %v", got, err)
+		}
+		if _, err := os.Stat(b.Root()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("uncommitted directory: %v", err)
+		}
+	}
+	if err := s.preparePublication(); err != nil {
+		t.Fatal(err)
+	}
+	empty, err := nstore.NewBatch(filepath.Join(root, "ledger"), at.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenContext(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(empty.Root()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty allocation survived: %v", err)
+	}
+}
+
+// Readers cannot enter the window while a writer has prepared its metrics
+// but has not published LATEST or finished applying retention.
+func TestMetricsWindowPinsPublishedBatches(t *testing.T) {
+	ctx, root := t.Context(), t.TempDir()
+	s, err := OpenContext(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(1000, 0)
+	parent, err := s.Save(ctx, at, "source", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		lock, err := s.lockPublished(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		if err := s.preparePublication(); err != nil {
+			t.Fatal(err)
+		}
+		b, err := nstore.NewBatch(filepath.Join(root, "ledger"), at.Add(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := ledger.Manifest{At: at.Add(time.Second), Batch: filepath.Base(b.Root()), Schema: swtele.Schema}
+		if err := s.writeBatch(ctx, b, &m, ledger.Manifest{}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		limited, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		defer cancel()
+		if _, err := s.MetricsWindow(limited, "", 2, nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("read prepared window: %v", err)
+		}
+		if _, err := s.root.Write(ctx, "ledger/LATEST", []byte(m.Batch)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.recoverInputsLocked(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.root.Remove("ledger/" + parent.Batch); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	got, err := s.MetricsWindow(ctx, "", 2, nil)
+	if err != nil || len(got) != 1 || got[0].Batch == parent.Batch {
+		t.Fatalf("window after retention: %v %v", got, err)
 	}
 }

@@ -2,6 +2,8 @@ package check
 
 import (
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +22,7 @@ func lagRules() []rule {
 		}, unselected),
 		assess.Check(assess.Meta{
 			ID: "lag.lacp_state", Title: "LACP 协商状态异常", Severity: assess.SeverityMedium, Category: assess.CategoryRuntime,
-			Requires: dims(swtele.DimAggregates),
+			Requires: dims(swtele.DimAggregates, swtele.DimInterfaces),
 		}, lacpState),
 		assess.Check(assess.Meta{
 			ID: "lag.single_member", Title: "聚合组仅一个成员（无冗余）", Severity: assess.SeverityLow, Category: assess.CategoryConfiguration,
@@ -85,7 +87,7 @@ func singleMember(in assess.Input[*Target]) []assess.Finding {
 	return out
 }
 
-var memberOf = func(port string) string {
+func memberOf(port string) string {
 	// Comware "GigabitEthernet2/0/1" belongs to IRF member 2.
 	i := strings.IndexFunc(port, func(r rune) bool { return r >= '0' && r <= '9' })
 	if i < 0 {
@@ -100,19 +102,20 @@ var memberOf = func(port string) string {
 
 func sameMember(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
-	if members(t.Device) < 2 {
+	if members(t.Device) < 2 || t.Device.Stack.Kind != swtele.StackIRF {
 		return nil
+	}
+	known := make(map[string]bool, len(t.Device.Stack.Members))
+	for _, m := range t.Device.Stack.Members {
+		known[strconv.Itoa(m.ID)] = true
 	}
 	var out []assess.Finding
 	for _, a := range t.Device.Aggregates {
 		if len(a.Members) < 2 {
 			continue
 		}
-		seen := map[string]bool{}
-		for _, m := range a.Members {
-			seen[memberOf(m.Port)] = true
-		}
-		if len(seen) == 1 {
+		member := memberOf(a.Members[0].Port)
+		if known[member] && !slices.ContainsFunc(a.Members[1:], func(m swtele.AggMember) bool { return memberOf(m.Port) != member }) {
 			out = append(out, finding(t, portSubject(t.Device, a.Name), "聚合未跨 IRF 成员",
 				fmt.Sprintf("%d 个成员均位于同一台成员设备，该成员故障时聚合中断", len(a.Members))))
 		}
@@ -243,14 +246,21 @@ func speedMismatch(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	var out []assess.Finding
 	peers(t, func(a, b *swtele.Interface, remote *swtele.Device) {
-		if !a.Speed.OK || !b.Speed.OK {
+		speed, duplex := a.NegotiationMismatch(b)
+		if !speed && !duplex {
 			return
 		}
-		if a.Speed.V != b.Speed.V || a.Duplex != b.Duplex && a.Duplex != "" && b.Duplex != "" {
-			out = append(out, finding(t, portSubject(t.Device, a.Name), "互联两端协商不一致",
-				fmt.Sprintf("本端 %d Mb/s %s，对端 %s %s %d Mb/s %s", a.Speed.V/1e6, a.Duplex, remote.Name(), b.Name, b.Speed.V/1e6, b.Duplex),
-				field("peer", remote.Name()), field("peer_mgmt", remote.Identity.Mgmt), field("peer_port", b.Name)))
+		var differences []string
+		if speed {
+			differences = append(differences, fmt.Sprintf("速率 %d / %d Mb/s", a.Speed.V/1e6, b.Speed.V/1e6))
 		}
+		if duplex {
+			differences = append(differences, fmt.Sprintf("双工 %s / %s", a.Duplex, b.Duplex))
+		}
+		out = append(out, finding(t, portSubject(t.Device, a.Name), "互联两端协商不一致",
+			fmt.Sprintf("本端与对端 %s %s：%s", remote.Name(), b.Name, strings.Join(differences, "，")),
+			field("peer", remote.Name()), field("peer_mgmt", remote.Identity.Mgmt), field("peer_port", b.Name),
+			field("speed_mismatch", speed), field("duplex_mismatch", duplex)))
 	})
 	return out
 }
@@ -316,23 +326,12 @@ func peers(t *Target, yield func(a, b *swtele.Interface, remote *swtele.Device))
 	}
 }
 
-// logical is the port that carries the switching settings: the
-// aggregate of a member.
-func logical(d *swtele.Device, i *swtele.Interface) *swtele.Interface {
-	if i.Aggregate != "" {
-		if agg := d.Interfaces.Get(i.Aggregate); agg != nil && agg.Switching != nil {
-			return agg
-		}
-	}
-	return i
-}
-
 func allowedMismatch(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	var out []assess.Finding
 	seen := map[[2]string]bool{}
 	peers(t, func(a, b *swtele.Interface, remote *swtele.Device) {
-		la, lb := logical(t.Device, a), logical(remote, b)
+		la, lb := t.Device.SwitchingPort(a), remote.SwitchingPort(b)
 		k := [2]string{la.Key(), remote.Identity.Mgmt.String() + "|" + lb.Key()}
 		if seen[k] {
 			return // the other members of the same aggregate

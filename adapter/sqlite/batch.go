@@ -16,10 +16,11 @@ import (
 
 // BatchPoint names the latest publication with evidence at the cutoff.
 type BatchPoint struct {
-	ID     string
-	At     time.Time
-	Detail bool
-	legacy bool
+	ID            string
+	At            time.Time
+	Detail        bool
+	legacy        bool
+	frozenSources bool
 }
 
 // Newer orders publications by time and then by their sequence-bearing batch ID.

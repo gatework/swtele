@@ -60,7 +60,7 @@ type Options struct {
 // Resolve returns the decoder name for a platform key, or detects it from
 // the commands of the capture when the platform is unknown.
 func Resolve(platform string, c capture.Capture) (string, bool) {
-	if name, ok := aliases[strings.ToLower(platform)]; ok {
+	if name := platformName(platform); name != "" {
 		return name, true
 	}
 	switch {
@@ -78,6 +78,10 @@ func Resolve(platform string, c capture.Capture) (string, bool) {
 		return IOS, true
 	}
 	return "", false
+}
+
+func platformName(platform string) string {
+	return aliases[strings.ToLower(strings.TrimSpace(platform))]
 }
 
 func has(c capture.Capture, cmd string) bool {
@@ -114,6 +118,8 @@ func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options)
 	}
 	if dev.Identity.Platform == "" {
 		dev.Identity.Platform = name
+	} else if platformName(dev.Identity.Platform) == "" {
+		dev.DetectedPlatform = name
 	}
 	if dev.System.Hostname == "" {
 		dev.System.Hostname = Hostname(c.Prompt)
@@ -130,7 +136,7 @@ func Hostname(prompt string) string { return capture.PromptHostname(prompt) }
 
 // Commands returns the commands a decoder understands.
 func Commands(name string) []string {
-	switch name {
+	switch platformName(name) {
 	case Comware:
 		return comware.Commands()
 	case NXOS:
@@ -169,7 +175,10 @@ func feeds(name, command string) []evidence.Dimension {
 // Overlay reads the configuration text of dev, backed up at at, into
 // dev.Config with the decoder of its platform.
 func Overlay(ctx context.Context, dev *swtele.Device, text string, at time.Time) error {
-	name, _ := Resolve(dev.Identity.Platform, capture.Capture{})
+	name := platformName(dev.Identity.Platform)
+	if name == "" {
+		name = dev.DetectedPlatform
+	}
 	var err error
 	switch name {
 	case Comware:

@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"os"
@@ -87,9 +88,19 @@ func TestCollectUpdatesOnlySuccessfulTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var archived *workflow.View
+	f.app.ArchivePublished = func(_ context.Context, v *workflow.View) error {
+		archived = v
+		return nil
+	}
 	cr, ir, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if archived == nil || archived.Prev == nil || cr.View == nil || archived.ComparisonBase() == nil ||
+		archived.ComparisonBase().Manifest.Batch != f.parent.Manifest.Batch ||
+		archived.Prev != cr.View.Prev || archived.Prev.Len() != len(ds) || archived.Ledger.Len() != len(ds) {
+		t.Fatal("archive projection did not receive the complete published fleet and its exact parent")
 	}
 	if cr.Devices != 2 || ir.Decoded != 1 || ir.Manifest.Parent != f.parent.Manifest.Batch ||
 		!slices.Equal(ir.Manifest.Refreshed.Hosts, []string{h.String()}) || !slices.Equal(ir.Manifest.Failed, []string{ds[1].Identity.Mgmt.String()}) {

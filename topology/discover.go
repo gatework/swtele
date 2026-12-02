@@ -128,7 +128,7 @@ func (g *Graph) Discover(l *ledger.Ledger) []Candidate {
 func (g *Graph) DiscoverFrom(l *ledger.Ledger, observers []*swtele.Device) []Candidate {
 	selected := make(map[*swtele.Device]bool, len(observers))
 	for _, d := range observers {
-		selected[d] = true
+		selected[l.ViewOf(d)] = true
 	}
 	links, owners := g.discoveryLinks(l)
 	by := map[string]*Candidate{}

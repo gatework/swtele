@@ -111,11 +111,11 @@ func (p Place) sameAttachment(other Place) (known, same bool) {
 	}
 	if p.Level == "wireless_ap" && other.Level == "wireless_ap" {
 		before, after := p.wirelessAP(), other.wirelessAP()
-		if before[1] != "" && after[1] != "" && before != after {
-			return true, false
-		}
-		if before[1] != "" && before == after {
-			return true, true
+		if before.AP != "" && after.AP != "" {
+			if before.Source != after.Source || before.VNI != 0 && after.VNI != 0 && before.VNI != after.VNI {
+				return false, false
+			}
+			return true, before.AP == after.AP
 		}
 	}
 	if p.Port == "" || other.Port == "" {
@@ -124,11 +124,11 @@ func (p Place) sameAttachment(other Place) (known, same bool) {
 	return true, (p.DeviceID == "" || other.DeviceID == "" || p.DeviceID == other.DeviceID) && p.Mgmt == other.Mgmt && swtele.InterfaceKey(p.Port) == swtele.InterfaceKey(other.Port)
 }
 
-func (p Place) wirelessAP() [2]string {
+func (p Place) wirelessAP() Association {
 	for _, a := range p.Associations {
 		if a.AP != "" {
-			return [2]string{a.Source, a.AP}
+			return a
 		}
 	}
-	return [2]string{}
+	return Association{}
 }

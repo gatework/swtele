@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"net/netip"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -54,6 +55,33 @@ func TestFabricScope(t *testing.T) {
 	}
 	if r := s.Lookup(netip.MustParseAddr("192.0.2.10"), overlay.Scope{VLAN: 100}); len(r.Matches) != 1 || r.Matches[0].MAC != "02:00:00:00:00:01" {
 		t.Fatalf("secondary IP %+v", r)
+	}
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "facts.db")+"?_pragma=foreign_keys(ON)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := observations.Init(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if err := observations.SaveBatch(ctx, db, "sample", at, s); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := observations.BatchTargets(ctx, db, "sample", []string{ip.String(), "02:00:00:00:00:01", ip.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []overlay.Scope{{}, {VNI: 10100}, {VLAN: 200}, {Origin: "another-origin"}} {
+		want := s.Lookup(ip, scope, time.Minute)
+		direct, err := observations.FindBatch(ctx, db, "sample", ip, scope, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fromBatch := overlay.Locate(targets, ip, scope, time.Minute)
+		if !reflect.DeepEqual(direct, want) || !reflect.DeepEqual(fromBatch, want) {
+			t.Fatalf("scope %+v: direct=%+v batch=%+v want=%+v", scope, direct, fromBatch, want)
+		}
 	}
 }
 
@@ -147,9 +175,15 @@ func TestEqualTimestampBatches(t *testing.T) {
 	if err := observations.SaveBatch(ctx, db, "b", at, g); err != nil {
 		t.Fatal(err)
 	}
-	if err := observations.SaveBatch(ctx, db, "a", at, g); err == nil {
+	newSource := f
+	newSource.Origin = "extra-source"
+	if err := observations.SaveBatchSources(ctx, db, "a", at, []overlay.Snapshot{newSource, g}); err == nil {
 		t.Fatal("replaced frozen observation")
 	}
+	if snapshots, err := observations.Batch(ctx, db, "a"); err != nil || len(snapshots) != 1 || snapshots[0].Origin != f.Origin {
+		t.Fatalf("partially visible publication: %v %v", snapshots, err)
+	}
+
 	if _, err := observations.Exact(ctx, db, at); err == nil {
 		t.Fatal("ambiguous time accepted")
 	}

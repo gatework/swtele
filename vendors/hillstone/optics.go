@@ -36,9 +36,7 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 				doc.Mark(l)
 			}
 		}
-		if placeholder(x) {
-			x.DOM, x.Temp, x.Voltage, x.Lanes = swtele.DOMUnsupported, swtele.Reading{}, swtele.Reading{}, nil
-		}
+		x.NormalizeDOM()
 		i.Optics = x
 	}
 }
@@ -48,10 +46,11 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 func xcvrLine(x *swtele.Transceiver, text string) bool {
 	if m := xcvrRange.FindStringSubmatch(text); m != nil {
 		lo, hi := clidoc.Float(m[2]), clidoc.Float(m[3])
-		for _, r := range readings(x, strings.ToLower(strings.TrimSpace(m[1]))) {
+		rs := readings(x, strings.ToLower(strings.TrimSpace(m[1])))
+		for _, r := range rs {
 			r.Th.LowAlarm, r.Th.HighAlarm = lo, hi
 		}
-		return true
+		return len(rs) > 0
 	}
 	m := xcvrKV.FindStringSubmatch(text)
 	if m == nil {
@@ -86,8 +85,10 @@ func xcvrLine(x *swtele.Transceiver, text string) bool {
 // channel ("RX optical power normal range") applies to every lane.
 func readings(x *swtele.Transceiver, key string) []*swtele.Reading {
 	if m := xcvrLane.FindStringSubmatch(key); m != nil {
-		n := clidoc.Int(m[2]).Or(1)
-		l := lane(x, n)
+		l := x.EnsureLane(clidoc.Int(m[2]).Or(0))
+		if l == nil {
+			return nil
+		}
 		switch {
 		case m[3] == "bias current":
 			return []*swtele.Reading{&l.Bias}
@@ -115,32 +116,11 @@ func readings(x *swtele.Transceiver, key string) []*swtele.Reading {
 		return nil
 	}
 	if len(x.Lanes) == 0 {
-		lane(x, 1)
+		x.EnsureLane(1)
 	}
 	out := make([]*swtele.Reading, len(x.Lanes))
 	for n := range x.Lanes {
 		out[n] = pick(&x.Lanes[n])
 	}
 	return out
-}
-
-func lane(x *swtele.Transceiver, n int) *swtele.Lane {
-	for len(x.Lanes) < n {
-		x.Lanes = append(x.Lanes, swtele.Lane{Index: len(x.Lanes) + 1})
-	}
-	return &x.Lanes[n-1]
-}
-
-// placeholder reports a module whose temperature, voltage and bias all
-// read zero: it has no real diagnostics.
-func placeholder(x *swtele.Transceiver) bool {
-	if x.Temp.Value.Or(-1) != 0 || x.Voltage.Value.Or(-1) != 0 {
-		return false
-	}
-	for _, l := range x.Lanes {
-		if l.Bias.Value.Or(0) != 0 {
-			return false
-		}
-	}
-	return true
 }

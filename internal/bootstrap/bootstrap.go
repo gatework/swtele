@@ -146,11 +146,11 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 	env.App = App
 	document, err := env.ReadSettings(ctx, opts.Path, opts.Disabled)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 	}
 	cfg, profile, err := resolveSettings(ctx, env, opts, document)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 	}
 	path := document.Path
 	base := filepath.Dir(path)
@@ -183,7 +183,11 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 		envFile = cmp.Or(envFile, profile.EnvFile)
 	}
 	credentials := sync.OnceValues(func() (map[string]string, error) {
-		return env.LoadCredentials(ctx, path, envFile, opts.Disabled)
+		values, err := env.LoadCredentials(ctx, path, envFile, opts.Disabled)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
+		}
+		return values, nil
 	})
 	r.credentials = credentials
 	if !opts.Pinned && (cfg.Inventory != "" || cfg.Netdisco != nil || profile == nil) {
@@ -207,12 +211,12 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 			return nil, err
 		}
 		if r.Routes, err = routes(cfg, r.EventsFile, effective); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 		}
 	}
 	if cfg.OUIFile != "" {
 		if r.OUI, err = oui.ReadFile(resolve(cfg.OUIFile)); err != nil {
-			return nil, fmt.Errorf("bootstrap: %w", err)
+			return nil, fmt.Errorf("%w: oui_file: %w", nboot.ErrConfig, err)
 		}
 	}
 	if err := r.configureArchive(opts.ReadOnly); err != nil {

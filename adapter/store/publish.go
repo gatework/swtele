@@ -62,6 +62,9 @@ func (s *Store) Publish(ctx context.Context, expectedLatest string, m ledger.Man
 	if err != nil {
 		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
 	}
+	if err := s.preparePublication(); err != nil {
+		return ledger.Manifest{}, fmt.Errorf("store: prepare publication: %w", err)
+	}
 	b, err := nstore.NewBatch(lroot, m.At)
 	if err != nil {
 		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
@@ -91,7 +94,7 @@ func (s *Store) Publish(ctx context.Context, expectedLatest string, m ledger.Man
 }
 
 func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manifest, parent ledger.Manifest, devs []*swtele.Device, inputs []capture.Capture) error {
-	if err := s.beginPublication(ctx, m.Batch); err != nil {
+	if _, err := disk.WriteFile(ctx, filepath.Join(s.inputDir(), "batch"), []byte(m.Batch)); err != nil {
 		return err
 	}
 	m.Index = maps.Clone(parent.Index)

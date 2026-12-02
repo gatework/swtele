@@ -43,13 +43,13 @@ func (a *App) Collect(ctx context.Context, selection device.Selector, cfg Config
 		return CollectResult{}, ImportResult{}, err
 	}
 	var previous *ledger.Ledger
-	var parent ledger.Manifest
+	var parent *View
 	m := ledger.Manifest{Source: a.Collector.Source().Name(), Parent: expected, Refreshed: &ledger.Refreshed{}}
 	if expected != "" {
-		if previous, parent, err = a.Ledgers.Load(ctx, expected); err != nil {
-			return CollectResult{}, ImportResult{}, fmt.Errorf("workflow: %w", err)
+		if parent, err = a.loadPublicationBase(ctx, expected); err != nil {
+			return CollectResult{}, ImportResult{}, err
 		}
-		m.Source = parent.Source
+		previous, m.Source = parent.Ledger, parent.Manifest.Source
 	}
 	cr, err := a.Collector.Collect(ctx, selection, previous, events)
 	if err != nil {
@@ -85,11 +85,10 @@ func (a *App) Collect(ctx context.Context, selection device.Selector, cfg Config
 	slices.Sort(cr.Partial)
 	cr.Partial = slices.Compact(cr.Partial)
 	m.Partial = slices.Clone(cr.Partial)
-	ir, err := a.publish(ctx, expected, m, results, inputs, previous)
+	ir, err := a.publish(ctx, expected, m, results, inputs, parent)
 	cr.View, cr.Collected = ir.view, ir.Decoded
-	if cr.View != nil && previous != nil {
-		cr.View.Prev, cr.View.withPrev = previous, true
-		cr.View.previous = &View{Ledger: previous, Manifest: parent}
+	if cr.View != nil && parent != nil {
+		cr.View = cr.View.WithPrevious(parent)
 	}
 	for i, rc := range cr.Receipts {
 		if rc.Source == cache.SourceCollected && ir.Manifest.Refreshed != nil {
@@ -120,7 +119,7 @@ type publishedBatch struct {
 
 // publish is the common boundary for decoded results, batch publication,
 // retention and the history of newly observed attachments.
-func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, results []decoded, inputs []capture.Capture, parent *ledger.Ledger) (publishedBatch, error) {
+func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, results []decoded, inputs []capture.Capture, parent *View) (publishedBatch, error) {
 	out := publishedBatch{ImportResult: ImportResult{Failed: m.Failed}}
 	devs := make([]*swtele.Device, 0, len(results))
 	macTimes := map[string]time.Time{}
@@ -162,6 +161,10 @@ func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, r
 	if err := a.preparePublication(ctx, expected, &m); err != nil {
 		return out, err
 	}
+	parent, err := a.completePublicationBase(ctx, parent)
+	if err != nil {
+		return out, err
+	}
 	published, err := a.Ledgers.Publish(ctx, expected, m, devs, inputs)
 	if err != nil && published.Batch == "" {
 		return out, fmt.Errorf("workflow: %w", err)
@@ -171,7 +174,7 @@ func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, r
 		out.view = publishedView(published, parent, devs)
 	}
 	if err == nil && a.ArchivePublished != nil {
-		err = a.ArchivePublished(ctx, out.view)
+		err = a.ArchivePublished(ctx, out.view.WithPrevious(parent))
 	}
 	if err == nil && a.History != nil {
 		err = a.record(ctx, &out, macTimes)
@@ -183,6 +186,23 @@ func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, r
 		return out, &BatchCommittedError{Batch: published.Batch, Err: err}
 	}
 	return out, nil
+}
+
+func (a *App) loadPublicationBase(ctx context.Context, batch string) (*View, error) {
+	l, m, err := a.Ledgers.Load(ctx, batch)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: load publication parent: %w", err)
+	}
+	return &View{Ledger: l, Manifest: m}, nil
+}
+
+// A query can refresh a scoped view. The archive and the sightings journal
+// must retain the other devices from that exact publication as well.
+func (a *App) completePublicationBase(ctx context.Context, parent *View) (*View, error) {
+	if parent == nil || parent.Manifest.Batch == "" || parent.Ledger.Len() == len(parent.Manifest.Devices) {
+		return parent, nil
+	}
+	return a.loadPublicationBase(ctx, parent.Manifest.Batch)
 }
 
 func (a *App) preparePublication(ctx context.Context, expected string, m *ledger.Manifest) error {
@@ -210,18 +230,13 @@ func (a *App) prune(ctx context.Context) (int, error) {
 
 // publishedView uses the exact parent already loaded by the caller. History
 // and the refreshing command can finish even if a later writer prunes this batch.
-func publishedView(m ledger.Manifest, parent *ledger.Ledger, devs []*swtele.Device) *View {
+func publishedView(m ledger.Manifest, parent *View, devs []*swtele.Device) *View {
 	if parent != nil {
-		for _, d := range parent.Devices() {
+		for _, d := range parent.Ledger.Devices() {
 			if _, replaced := slices.BinarySearch(m.Refreshed.Hosts, d.Identity.Mgmt.String()); replaced {
 				continue
 			}
-			// The new topology may change a model inferred from a neighbor.
-			inherited := *d
-			if inherited.System.ModelFrom == "neighbor" {
-				inherited.System.Model, inherited.System.ModelFrom = "", ""
-			}
-			devs = append(devs, &inherited)
+			devs = append(devs, d)
 		}
 	}
 	l := ledger.New(m.Batch, m.At, devs)

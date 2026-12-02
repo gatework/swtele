@@ -20,7 +20,7 @@ func opticsRules() []rule {
 		}, rxPower),
 		assess.Check(assess.Meta{
 			ID: "optics.module", Title: "端口 up 时光模块温度、电压、偏置或发光越限", Severity: assess.SeverityMedium, Category: assess.CategoryRuntime,
-			Requires: dims(swtele.DimOptics),
+			Requires: dims(swtele.DimOptics, swtele.DimInterfaces),
 		}, moduleHealth),
 		assess.Check(assess.Meta{
 			ID: "optics.rx_margin", Title: "光模块收光余量不足", Severity: assess.SeverityLow, Category: assess.CategoryRuntime,
@@ -50,7 +50,7 @@ func rxPower(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	var out []assess.Finding
 	for _, i := range physicalUp(t.Device) {
-		if i.Optics == nil || !i.Optics.Present {
+		if !diagnosticModule(i.Optics) {
 			continue
 		}
 		for _, l := range i.Optics.Lanes {
@@ -61,10 +61,10 @@ func rxPower(in assess.Input[*Target]) []assess.Finding {
 			if lvl != swtele.LevelAlarm && lvl != swtele.LevelWarn {
 				continue
 			}
-			criterion, dir := "low", "偏低"
-			if th := l.RxPower.Th; (th.HighWarn.OK && l.RxPower.Value.V > th.HighWarn.V) || (th.HighAlarm.OK && l.RxPower.Value.V > th.HighAlarm.V) {
+			dir, expected := rxLimit(l.RxPower, lvl)
+			criterion := "low"
+			if dir == "偏高" {
 				criterion = "high"
-				dir = "偏高（过载，短距链路宜加衰减器或换模块）"
 			}
 			f := finding(t, portSubject(t.Device, i.Name), "端口 up 但收光越限",
 				fmt.Sprintf("通道 %d 收光 %.2f dBm %s（%s）", l.Index, l.RxPower.Value.V, dir, levelName(lvl)),
@@ -74,17 +74,39 @@ func rxPower(in assess.Input[*Target]) []assess.Finding {
 			}
 			f.Fields = append(f.Fields, field("criterion", criterion))
 			f.Actual = fmt.Sprintf("%.2f dBm", l.RxPower.Value.V)
-			if lo, ok := l.RxPower.Th.LowWarn.Get(); ok {
-				f.Expected = fmt.Sprintf(">= %.2f dBm", lo)
-			}
+			f.Expected = expected
 			if lvl == swtele.LevelWarn {
 				f.Severity = assess.SeverityMedium
 			}
-			f.Remediation = &assess.Remediation{Summary: "清洁光纤端面、检查跳线与对端发光，必要时更换模块", Manual: true}
+			action := "清洁光纤端面、检查跳线与对端发光，必要时更换模块"
+			if dir == "偏高" {
+				action = "核对收光上限与对端发光功率，检查短距链路是否需要衰减器"
+			}
+			f.Remediation = &assess.Remediation{Summary: action, Manual: true}
 			out = append(out, f)
 		}
 	}
 	return out
+}
+
+// rxLimit uses the threshold that produced this severity. A no-light
+// reading is a low signal even when the module did not publish thresholds.
+func rxLimit(r swtele.Reading, lvl swtele.Level) (direction, expected string) {
+	high, low := r.Th.HighWarn, r.Th.LowWarn
+	if lvl == swtele.LevelAlarm {
+		high, low = r.Th.HighAlarm, r.Th.LowAlarm
+	}
+	if !r.Dark() && high.OK && r.Value.V > high.V {
+		return "偏高", fmt.Sprintf("<= %.2f dBm", high.V)
+	}
+	if low.OK && r.Value.V < low.V {
+		return "偏低", fmt.Sprintf(">= %.2f dBm", low.V)
+	}
+	return "偏低", ""
+}
+
+func diagnosticModule(x *swtele.Transceiver) bool {
+	return x != nil && x.Present && x.DOM != swtele.DOMUnsupported
 }
 
 func moduleHealth(in assess.Input[*Target]) []assess.Finding {
@@ -94,7 +116,7 @@ func moduleHealth(in assess.Input[*Target]) []assess.Finding {
 	// nothing about the link, so only up ports are graded.
 	for _, i := range physicalUp(t.Device) {
 		x := i.Optics
-		if x == nil || !x.Present {
+		if !diagnosticModule(x) {
 			continue
 		}
 		check := func(what string, r swtele.Reading, unit string) {
@@ -118,7 +140,7 @@ func rxMargin(in assess.Input[*Target]) []assess.Finding {
 	limit := in.Params.Number("margin_db")
 	var out []assess.Finding
 	for _, i := range physicalUp(t.Device) {
-		if i.Optics == nil {
+		if !diagnosticModule(i.Optics) {
 			continue
 		}
 		for _, l := range i.Optics.Lanes {
@@ -146,7 +168,7 @@ func laneImbalance(in assess.Input[*Target]) []assess.Finding {
 	spread := in.Params.Number("spread_db")
 	var out []assess.Finding
 	for _, i := range physicalUp(t.Device) {
-		if i.Optics == nil || len(i.Optics.Lanes) < 2 {
+		if !diagnosticModule(i.Optics) || len(i.Optics.Lanes) < 2 {
 			continue
 		}
 		var measured []string
@@ -177,15 +199,19 @@ func linkLoss(in assess.Input[*Target]) []assess.Finding {
 			continue
 		}
 		local, remote := t.Device.Interfaces.Get(link.A.Port), link.B.Device.Interfaces.Get(link.B.Port)
-		if local == nil || remote == nil || local.Optics == nil || remote.Optics == nil || !local.Up() || !remote.Up() {
+		if local == nil || remote == nil || !local.Up() || !remote.Up() {
 			continue
 		}
-		rx, tx := firstLane(local.Optics).RxPower.Value, firstLane(remote.Optics).TxPower.Value
+		if !singleLane(local.Optics) || !singleLane(remote.Optics) {
+			continue
+		}
+		rx, tx := local.Optics.Lanes[0].RxPower.Value, remote.Optics.Lanes[0].TxPower.Value
 		if !rx.OK || !tx.OK || rx.V <= swtele.NoLight || tx.V <= swtele.NoLight {
 			continue
 		}
 		budget := sm
-		if multimode(local) || multimode(remote) {
+		if multimode(local, t.Device.Coverage.Status(swtele.DimOpticsInv).Complete()) ||
+			multimode(remote, link.B.Device.Coverage.Status(swtele.DimOpticsInv).Complete()) {
 			budget = mm
 		}
 		if loss := tx.V - rx.V; loss > budget {
@@ -199,19 +225,21 @@ func linkLoss(in assess.Input[*Target]) []assess.Finding {
 	return out
 }
 
-func firstLane(x *swtele.Transceiver) swtele.Lane {
-	if len(x.Lanes) == 0 {
-		return swtele.Lane{}
-	}
-	return x.Lanes[0]
+// A reciprocal neighbor identifies ports, not the physical mapping between
+// parallel optical channels. Index zero is the legacy implicit first lane.
+func singleLane(x *swtele.Transceiver) bool {
+	return diagnosticModule(x) && len(x.Lanes) == 1 && (x.Lanes[0].Index == 0 || x.Lanes[0].Index == 1)
 }
 
 func swapped(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
+	if t.Prev == nil || !t.Prev.Coverage.Status(swtele.DimOpticsInv).Complete() || t.Device.SampleInterval(t.Prev, swtele.DimOpticsInv) <= 0 {
+		return nil
+	}
 	var out []assess.Finding
 	for _, i := range t.Device.Interfaces.All() {
 		p := prevInterface(t, i.Name)
-		if p == nil || i.Optics == nil || p.Optics == nil {
+		if p == nil || i.Optics == nil || !i.Optics.Present || p.Optics == nil || !p.Optics.Present {
 			continue
 		}
 		now, was := i.Optics.Inventory.Serial, p.Optics.Inventory.Serial
@@ -227,8 +255,12 @@ func round(v float64) float64 { return math.Round(v*100) / 100 }
 
 // multimode reports a short-reach multimode module (SR, SX), whose links
 // lose little: a few dB already points at a dirty or bad connector.
-func multimode(i *swtele.Interface) bool {
-	text := strings.ToUpper(i.Media + " " + i.Optics.Inventory.Type + " " + i.Optics.Inventory.ProductID)
+func multimode(i *swtele.Interface, hasInventory bool) bool {
+	media := i.Media
+	if hasInventory {
+		media += " " + i.Optics.Inventory.Type + " " + i.Optics.Inventory.ProductID
+	}
+	text := strings.ToUpper(media)
 	for _, k := range []string{"SR", "SX", "MM", "MULTIMODE", "OM3", "OM4"} {
 		if strings.Contains(text, k) {
 			return true

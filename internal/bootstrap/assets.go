@@ -19,7 +19,7 @@ func (r *Resources) Assets(ctx context.Context, batch string, from, to time.Time
 	}
 	batches := []string{batch}
 	if batch == "" {
-		batches, err = r.App.Ledgers.Batches()
+		batches, err = r.App.Ledgers.BatchesContext(ctx)
 		if err != nil {
 			return nil, err
 		}

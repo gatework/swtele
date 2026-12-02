@@ -86,6 +86,7 @@ type Ledger struct {
 	arpMAC      map[swtele.MAC][]ARPRef
 	macs        map[swtele.MAC][]MACRef
 	addressView bool
+	views       map[*swtele.Device]*swtele.Device
 	ports       map[portKey]int // distinct local forwarding MACs per port
 	router      map[*swtele.Device]bool
 	// gateway are the devices other devices use as their default gateway.
@@ -111,10 +112,10 @@ type MACRef struct {
 
 // New indexes devices observed in batch at at.
 func New(batch string, at time.Time, devices []*swtele.Device) *Ledger {
-	return newLedger(batch, at, devices, nil)
+	return newLedger(batch, at, devices, nil, nil)
 }
 
-func newLedger(batch string, at time.Time, devices []*swtele.Device, scope *neighborIdentities) *Ledger {
+func newLedger(batch string, at time.Time, devices []*swtele.Device, scope *neighborIdentities, index map[string]DeviceIndex) *Ledger {
 	l := &Ledger{
 		Batch: batch, At: at, devices: slices.Clone(devices), scope: scope,
 		byMgmt: map[netip.Addr]*swtele.Device{}, identities: newNeighborIdentities(),
@@ -123,10 +124,13 @@ func newLedger(batch string, at time.Time, devices []*swtele.Device, scope *neig
 	}
 	slices.SortFunc(l.devices, func(a, b *swtele.Device) int { return a.Identity.Mgmt.Compare(b.Identity.Mgmt) })
 	for _, d := range l.devices {
-		l.index(d)
+		l.indexIdentity(d)
+	}
+	l.enrichModels(index)
+	for _, d := range l.devices {
+		l.indexTables(d)
 	}
 	l.findRouters()
-	l.enrichModels()
 	return l
 }
 
@@ -143,15 +147,27 @@ func NewAddressView(batch string, at time.Time, devices []*swtele.Device, portCo
 	return l
 }
 
+// ViewOf returns this ledger's view of an input device. An inferred model
+// can give that observation a batch-local copy while its identity stays fixed.
+func (l *Ledger) ViewOf(d *swtele.Device) *swtele.Device {
+	if l == nil || len(l.views) == 0 {
+		return d
+	}
+	if view := l.views[d]; view != nil {
+		return view
+	}
+	return d
+}
+
 // DefaultGateway reports whether other devices route by default through d.
-func (l *Ledger) DefaultGateway(d *swtele.Device) bool { return l.gateway[d] }
+func (l *Ledger) DefaultGateway(d *swtele.Device) bool { return l.gateway[l.ViewOf(d)] }
 
 // Router reports whether d routes for endpoints: it has at least two
 // addressed layer-3 interfaces besides management and loopbacks, or other
 // devices use one of its addresses as their default gateway. An access
 // switch with only its management SVI is not one, although it holds ARP
 // entries for its management subnet.
-func (l *Ledger) Router(d *swtele.Device) bool { return l.router[d] }
+func (l *Ledger) Router(d *swtele.Device) bool { return l.router[l.ViewOf(d)] }
 
 var modelLine = regexp.MustCompile(`^(?:H3C|HPE|Huawei|Ruijie|Cisco)\s+(\S+)$`)
 
@@ -233,7 +249,7 @@ func (l *Ledger) MACs(mac swtele.MAC) []MACRef { return slices.Clone(l.macs[mac]
 
 // PortMACs returns how many distinct local MACs d learned on port across VLANs.
 func (l *Ledger) PortMACs(d *swtele.Device, port string) int {
-	return l.ports[portKey{d, swtele.InterfaceKey(port)}]
+	return l.ports[portKey{l.ViewOf(d), swtele.InterfaceKey(port)}]
 }
 
 // EntriesOn returns the forwarding entries d learned on port.
@@ -310,7 +326,14 @@ func (l *Ledger) KnownNeighbor(n swtele.Neighbor) bool {
 	if l.scope != nil {
 		ids = *l.scope
 	}
-	return ids.remote(n) != nil || n.System == "" && n.ChassisMAC.IsZero() && ids.addresses[n.MgmtAddr.Unmap()].first != nil
+	if ids.remote(n) != nil {
+		return true
+	}
+	if n.ChassisMAC.IsZero() && !n.MgmtAddr.IsGlobalUnicast() {
+		name := swtele.HostnameKey(n.System)
+		return !ids.qualified[name] && ids.names[name].first != nil
+	}
+	return n.System == "" && n.ChassisMAC.IsZero() && ids.addresses[n.MgmtAddr.Unmap()].first != nil
 }
 
 func (l *Ledger) findRouters() {
@@ -345,21 +368,61 @@ func (l *Ledger) findRouters() {
 // enrichModels fills the model of devices that did not report one from
 // what their neighbors were told: the CDP platform, or the model line of
 // an LLDP system description ("H3C S5130S-52S-EI").
-func (l *Ledger) enrichModels() {
-	for _, d := range l.devices {
-		for _, n := range d.Neighbors {
-			r := l.Remote(n)
-			if r == nil || r == d || r.System.Model != "" {
-				continue
-			}
-			if m := modelOf(n); m != "" {
-				r.System.Model, r.System.ModelFrom = m, "neighbor"
-			}
+func (l *Ledger) enrichModels(index map[string]DeviceIndex) {
+	var learned map[*swtele.Device]string
+	if index == nil {
+		learned = l.neighborModels()
+	}
+	for i, d := range l.devices {
+		if d.System.Model != "" && d.System.ModelFrom != "neighbor" {
+			continue
+		}
+		model := learned[d]
+		if index != nil {
+			// Selective file reads retain the complete batch's inference.
+			model = index[d.Identity.Mgmt.String()].LearnedModel
+		}
+		if d.System.Model == model && (model != "" || d.System.ModelFrom == "") {
+			continue
+		}
+		view := *d
+		view.System.Model, view.System.ModelFrom = model, ""
+		if model != "" {
+			view.System.ModelFrom = "neighbor"
+		}
+		l.devices[i] = &view
+		if l.views == nil {
+			l.views = make(map[*swtele.Device]*swtele.Device)
+		}
+		l.views[d] = &view
+	}
+	if len(l.views) > 0 {
+		// Identity indexes must refer to the same device as ARP and FDB.
+		clear(l.byMgmt)
+		l.identities = newNeighborIdentities()
+		for _, d := range l.devices {
+			l.indexIdentity(d)
 		}
 	}
 }
 
-func (l *Ledger) index(d *swtele.Device) {
+func (l *Ledger) neighborModels() map[*swtele.Device]string {
+	models := map[*swtele.Device]string{}
+	for _, d := range l.devices {
+		for _, n := range d.Neighbors {
+			if n.Platform == "" && n.SysDesc == "" {
+				continue
+			}
+			r := l.Remote(n)
+			if r != nil && r != d && models[r] == "" {
+				models[r] = modelOf(n)
+			}
+		}
+	}
+	return models
+}
+
+func (l *Ledger) indexIdentity(d *swtele.Device) {
 	if d.Identity.Mgmt.IsValid() {
 		l.byMgmt[d.Identity.Mgmt.Unmap()] = d
 		l.identities.addresses.add(d.Identity.Mgmt.Unmap(), d)
@@ -381,6 +444,9 @@ func (l *Ledger) index(d *swtele.Device) {
 			l.identities.addresses.add(ip, d)
 		}
 	}
+}
+
+func (l *Ledger) indexTables(d *swtele.Device) {
 	for _, e := range d.L3.ARP {
 		e.IP = e.IP.Unmap()
 		ref := ARPRef{Device: d, Entry: e}

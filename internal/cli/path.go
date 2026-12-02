@@ -31,7 +31,7 @@ func (a *app) pathCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			v, err := a.bindAccessView(cmd.Context(), s, locationFilter{}, time.Time{})
+			v, err := a.bindAccessView(cmd.Context(), s, locationFilter{}, time.Time{}, args...)
 			if err != nil {
 				return err
 			}

@@ -133,6 +133,7 @@ var (
 // alarm thresholds; current and power tables carry a lane column.
 func decodeTransceiver(doc *clidoc.Doc, st *state) {
 	table := ""
+	var modules []*swtele.Transceiver
 	for _, l := range doc.Lines {
 		text := l.Text
 		if m := xcvrTable.FindStringSubmatch(text); m != nil && !xcvrRow.MatchString(text) {
@@ -147,27 +148,42 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 			m := xcvrRow.FindStringSubmatch(text)
 			i := port(st, m[1])
 			if i.Optics == nil {
-				i.Optics = &swtele.Transceiver{Present: true, DOM: swtele.DOMSupported, Lanes: []swtele.Lane{{Index: 1}}}
+				i.Optics = &swtele.Transceiver{Present: true, DOM: swtele.DOMSupported}
+				modules = append(modules, i.Optics)
 			}
 			r := swtele.Reading{Value: clidoc.Float(m[3]), Th: swtele.Thresholds{
 				HighAlarm: clidoc.Float(m[5]), HighWarn: clidoc.Float(m[6]), LowWarn: clidoc.Float(m[7]), LowAlarm: clidoc.Float(m[8])}}
-			x, ln := i.Optics, &i.Optics.Lanes[0]
+			x := i.Optics
 			switch table {
 			case "Temperature":
 				x.Temp = r
 			case "Voltage":
 				x.Voltage = r
-			case "Current":
-				ln.Bias = r
-			case "Transmit":
-				ln.TxPower = r
-			case "Receive":
-				ln.RxPower = r
+			case "Current", "Transmit", "Receive":
+				index := 1
+				if m[2] != "" && m[2] != "N/A" {
+					index = clidoc.Int(m[2]).Or(0)
+				}
+				ln := x.EnsureLane(index)
+				if ln == nil {
+					continue
+				}
+				switch table {
+				case "Current":
+					ln.Bias = r
+				case "Transmit":
+					ln.TxPower = r
+				case "Receive":
+					ln.RxPower = r
+				}
 			}
 		default:
 			continue
 		}
 		doc.Mark(l)
+	}
+	for _, x := range modules {
+		x.NormalizeDOM()
 	}
 }
 

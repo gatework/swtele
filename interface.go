@@ -111,6 +111,12 @@ type Interface struct {
 // Key returns the vendor-independent comparison key of the interface.
 func (i *Interface) Key() string { return InterfaceKey(i.Name) }
 
+// NegotiationMismatch compares measured link settings independently.
+func (i *Interface) NegotiationMismatch(peer *Interface) (speed, duplex bool) {
+	return i.Speed.OK && peer.Speed.OK && i.Speed.V != peer.Speed.V,
+		i.Duplex != DuplexUnknown && peer.Duplex != DuplexUnknown && i.Duplex != peer.Duplex
+}
+
 // Up reports an operationally up interface.
 func (i *Interface) Up() bool { return i.Oper == StateUp }
 

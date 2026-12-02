@@ -20,7 +20,19 @@ func Cached(store *nsnap.Store) *Cache { return &Cache{store: store} }
 func (c *Cache) Name() string { return c.store.Root() }
 
 // Hosts lists device addresses with a stored capture.
-func (c *Cache) Hosts(context.Context) ([]netip.Addr, error) { return c.store.Hosts() }
+func (c *Cache) Hosts(ctx context.Context) ([]netip.Addr, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("snapshot: list cached hosts: %w", err)
+	}
+	hosts, err := c.store.Hosts()
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("snapshot: list cached hosts: %w", err)
+	}
+	return hosts, nil
+}
 
 // Load reads the most recent fully written capture, recovering an interrupted save.
 func (c *Cache) Load(ctx context.Context, host netip.Addr) (capture.Capture, error) {

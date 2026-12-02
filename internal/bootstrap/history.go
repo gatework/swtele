@@ -20,7 +20,7 @@ func (r *Resources) HistoricalBatch(ctx context.Context, at time.Time) (*workflo
 	if err != nil {
 		return nil, err
 	}
-	ids, err := r.App.Ledgers.Batches()
+	ids, err := r.App.Ledgers.BatchesContext(ctx)
 	if err != nil {
 		return nil, err
 	}

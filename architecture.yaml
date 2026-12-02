@@ -47,6 +47,18 @@ rules:
     deny: [os, os/exec, io/fs, net, net/http/..., database/sql/..., path/filepath, syscall,
            github.com/gatework/netops/store/..., github.com/gatework/netops/inventory/...]
 
+  - name: the manual network catalog is independent of observed devices
+    packages: [./catalog/...]
+    deny: [., ./...]
+
+  - name: external evidence uses the model and its physical location
+    packages: [./overlay/...]
+    only_local: [., ./ledger, ./locate, ./topology]
+
+  - name: adapters use model and port contracts
+    packages: [./adapter/...]
+    only_local: [., ./ledger, ./catalog, ./overlay, ./locate, ./metrics, ./internal/workflow]
+
   - name: the ledger reads the model only
     packages: [./ledger/...]
     only_local: [.]
@@ -96,7 +108,7 @@ rules:
     deny: [./adapter/..., ./vendors/...]
 
   - name: only bootstrap reaches the transport
-    packages: [., ./ledger/..., ./topology/..., ./locate/..., ./path/..., ./check/..., ./delta/..., ./vendors/..., ./adapter/..., ./internal/workflow/...]
+    packages: [., ./catalog/..., ./overlay/..., ./ledger/..., ./topology/..., ./locate/..., ./path/..., ./check/..., ./delta/..., ./capacity/..., ./metrics/..., ./query/..., ./vendors/..., ./adapter/..., ./internal/workflow/...]
     deny: [github.com/gatework/net-connector/..., github.com/gatework/expect/...]
     transitive: true
 

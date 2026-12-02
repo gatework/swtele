@@ -3,6 +3,7 @@ package clidoc
 import (
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/gatework/netops/parse"
 )
@@ -36,9 +37,10 @@ func (d *Doc) FindTable(from int, end func(string) bool, variants ...Header) (t 
 			t = Table{Variant: v, Header: d.Lines[i], cols: cols}
 			d.Mark(d.Lines[i])
 			j := i + 1
-			for ; j < len(d.Lines) && !end(d.Lines[j].Text); j++ {
-				t.Rows = append(t.Rows, d.Lines[j])
+			for j < len(d.Lines) && !end(d.Lines[j].Text) {
+				j++
 			}
+			t.Rows = d.Lines[i+1 : j : j]
 			return t, j, true
 		}
 	}
@@ -96,17 +98,26 @@ func alignedCiscoStatus(row string, cells []string) bool {
 // keeps the rest of the row. Use it where values may overflow their
 // column but only the last column can contain spaces.
 func Fields(row string, n int) []string {
-	f := strings.Fields(row)
-	if len(f) <= n || n <= 0 {
-		return f
+	if n <= 0 {
+		return strings.Fields(row)
 	}
-	rest := row
-	for range n - 1 {
-		rest = strings.TrimLeft(rest, " \t")
-		cut := strings.IndexAny(rest, " \t")
-		rest = rest[cut:]
+	row = strings.TrimSpace(row)
+	if row == "" {
+		return nil
 	}
-	return append(f[:n-1], strings.TrimSpace(rest))
+	fields := make([]string, 0, min(n, (len(row)+1)/2))
+	for row != "" {
+		if len(fields) == n-1 {
+			return append(fields, row)
+		}
+		end := strings.IndexFunc(row, unicode.IsSpace)
+		if end < 0 {
+			return append(fields, row)
+		}
+		fields = append(fields, row[:end])
+		row = strings.TrimLeftFunc(row[end:], unicode.IsSpace)
+	}
+	return fields
 }
 
 // Rule reports a separator line such as "-----" or "=====".

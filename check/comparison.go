@@ -153,12 +153,23 @@ func (t *Target) comparableLink(f assess.Finding, mgmt string) bool {
 	case "link.mtu_mismatch":
 		return a.MTU.OK && b.MTU.OK
 	case "link.speed_mismatch":
-		return a.Speed.OK && b.Speed.OK
+		needSpeed, needDuplex := false, false
+		for _, criterion := range f.Fields {
+			if criterion.Value == "true" {
+				needSpeed = needSpeed || criterion.Key == "speed_mismatch"
+				needDuplex = needDuplex || criterion.Key == "duplex_mismatch"
+			}
+		}
+		if !needSpeed && !needDuplex { // Older findings did not record which values differed.
+			needSpeed, needDuplex = true, true
+		}
+		return (!needSpeed || a.Speed.OK && b.Speed.OK) &&
+			(!needDuplex || a.Duplex != swtele.DuplexUnknown && b.Duplex != swtele.DuplexUnknown)
 	case "link.allowed_vlans":
 		return a.Switching != nil && b.Switching != nil && a.Switching.Allowed != nil && b.Switching.Allowed != nil
 	case "optics.link_loss":
-		return t.complete(peer, swtele.DimOptics) && a.Optics != nil && b.Optics != nil &&
-			firstLane(a.Optics).RxPower.Value.OK && firstLane(b.Optics).TxPower.Value.OK
+		return t.complete(peer, swtele.DimOptics) && singleLane(a.Optics) && singleLane(b.Optics) &&
+			a.Optics.Lanes[0].RxPower.Value.OK && b.Optics.Lanes[0].TxPower.Value.OK
 	default:
 		return true
 	}

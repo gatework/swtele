@@ -205,7 +205,7 @@ func (a *App) Refresh(ctx context.Context, v *View, req RefreshRequest) (Refresh
 		source = a.Refresher.Source().Name()
 	}
 	m := ledger.Manifest{Receipts: res.Receipts, Source: source, Parent: v.Manifest.Batch, Failed: res.Failed, Partial: slices.Clone(res.Partial), Refreshed: &ledger.Refreshed{Dims: req.Dims}}
-	out, err := a.publish(ctx, v.latestAtOpen, m, results, inputs, v.Ledger)
+	out, err := a.publish(ctx, v.latestAtOpen, m, results, inputs, v)
 	res.Batch = out.Manifest.Batch
 	for i, rc := range res.Receipts {
 		if rc.Source == cache.SourceCollected {
