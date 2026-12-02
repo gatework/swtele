@@ -1,10 +1,11 @@
 package cli
 
 import (
+	"context"
 	"errors"
-	"math"
 	"net/netip"
 	"slices"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
+	"github.com/gatework/swtele/overlay"
 	"github.com/gatework/swtele/query"
 	"github.com/gatework/swtele/topology"
 )
@@ -62,12 +64,14 @@ type session struct {
 }
 
 type queryFreshness struct {
-	Mode        string            `json:"mode"`
-	Environment string            `json:"environment,omitempty"`
-	Batch       string            `json:"batch,omitempty"`
-	Comparison  string            `json:"comparison_batch,omitempty"`
-	Gaps        []findingGap      `json:"not_comparable,omitempty"`
-	Devices     []cache.Freshness `json:"devices"`
+	Tables      []workflow.TableEvidence `json:"tables,omitempty"`
+	Expired     []string                 `json:"expired_batches,omitempty"`
+	Mode        string                   `json:"mode"`
+	Environment string                   `json:"environment,omitempty"`
+	Batch       string                   `json:"batch,omitempty"`
+	Comparison  string                   `json:"comparison_batch,omitempty"`
+	Gaps        []findingGap             `json:"not_comparable,omitempty"`
+	Devices     []cache.Freshness        `json:"devices"`
 }
 
 func (a *app) writeQuery(result any) error {
@@ -126,12 +130,75 @@ func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*sessio
 }
 
 func (s *session) openView(cmd *cobra.Command, sel selection, live bool, batch string, withPrev, json bool) (*workflow.View, error) {
+	switch cmd.Name() {
+	case "path", "locate", "access":
+		if !live && !withPrev {
+			return s.addressView(cmd, batch)
+		}
+	}
 	if s.selected && !live {
 		if scope, whole := indexedSelection(cmd, sel, json); !whole {
 			return s.r.App.OpenSelected(cmd.Context(), batch, withPrev, scope)
 		}
 	}
 	return s.r.App.Open(cmd.Context(), batch, withPrev)
+}
+
+// addressView pins both the wired and external evidence to one publication.
+func (s *session) addressView(cmd *cobra.Command, batch string) (*workflow.View, error) {
+	ctx := cmd.Context()
+	if batch == "" {
+		id, err := s.r.App.Ledgers.Latest(ctx)
+		if errors.Is(err, ledger.ErrNoBatch) {
+			row, ok, lookup := s.r.Archive().SelectBatch(ctx, "", time.Time{})
+			if lookup != nil {
+				return nil, lookup
+			}
+			if ok {
+				id, err = row.Batch, nil
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		batch = id
+	}
+	m, err := s.r.PublicationManifest(ctx, batch)
+	if err != nil {
+		return nil, err
+	}
+	targets, err := s.addressTargets(ctx, m, cmd.Flags().Args())
+	if err != nil {
+		return nil, err
+	}
+	v, err := s.r.AddressView(ctx, m, targets)
+	if errors.Is(err, ledger.ErrNoBatch) {
+		return s.r.App.Open(ctx, batch, false)
+	}
+	return v, err
+}
+
+func (s *session) addressTargets(ctx context.Context, m ledger.Manifest, args []string) ([]string, error) {
+	targets := slices.Clone(args)
+	if m.ExternalDigest != "" {
+		for _, q := range args {
+			ext, err := findExternal(ctx, s.r, m, q, overlay.Scope{}, 0)
+			if err != nil {
+				return nil, err
+			}
+			for _, match := range ext.Matches {
+				if match.MAC != "" {
+					targets = append(targets, match.MAC)
+				}
+				for _, ap := range match.APs {
+					if ap.MAC != "" {
+						targets = append(targets, ap.MAC)
+					}
+				}
+			}
+		}
+	}
+	return targets, nil
 }
 
 // Endpoint and path joins can depend on ARP/FDB tables anywhere in the fleet.
@@ -147,7 +214,7 @@ func indexedSelection(cmd *cobra.Command, sel selection, json bool) (ledger.Sele
 	case "topology":
 		hops, _ := cmd.Flags().GetInt("hops")
 		// Displaying links of the expanded devices also needs their immediate peers.
-		out.PeerHops = min(max(0, hops), math.MaxInt-1) + 1
+		out.PeerHops = max(1, hops)
 		return out, false
 	case "port":
 		if cmd.Flags().Changed("port") && !json {

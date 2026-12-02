@@ -126,26 +126,28 @@ func (r *Resources) readObservationID(ctx context.Context, batch string, indexed
 	if batch == "" {
 		return frozen(nil)
 	}
-	m, err := r.App.Ledgers.Manifest(ctx, batch)
-	if errors.Is(err, ledger.ErrNoBatch) {
-		points, err := sqlite.BatchPoints(ctx, r.Data)
-		if err != nil {
-			return err
-		}
-		p, ok := points[batch]
-		if !ok {
-			return fmt.Errorf("%w: %s", ledger.ErrNoBatch, batch)
-		}
-		archived, err := sqlite.LoadBatchManifest(ctx, r.Data, p)
-		if err != nil {
-			return err
-		}
-		return r.ReadObservationBatch(ctx, archived, indexed, frozen)
-	}
+	m, err := r.PublicationManifest(ctx, batch)
 	if err != nil {
 		return err
 	}
 	return r.ReadObservationBatch(ctx, m, indexed, frozen)
+}
+
+// PublicationManifest resolves the exact batch even after its files have rotated.
+func (r *Resources) PublicationManifest(ctx context.Context, batch string) (ledger.Manifest, error) {
+	m, err := r.App.Ledgers.Manifest(ctx, batch)
+	if !errors.Is(err, ledger.ErrNoBatch) {
+		return m, err
+	}
+	points, err := sqlite.BatchPoints(ctx, r.Data)
+	if err != nil {
+		return m, err
+	}
+	p, ok := points[batch]
+	if !ok {
+		return m, fmt.Errorf("%w: %s", ledger.ErrNoBatch, batch)
+	}
+	return sqlite.LoadBatchManifest(ctx, r.Data, p)
 }
 
 type frozenObservationBatch struct {

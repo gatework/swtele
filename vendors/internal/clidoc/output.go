@@ -14,6 +14,7 @@ import (
 
 // Issue codes.
 const (
+	IssueEmptyBody      = "empty_body"
 	IssueUnknownCommand = "unknown_command"
 	IssueRejected       = "command_rejected"
 	IssueFailed         = "command_failed"

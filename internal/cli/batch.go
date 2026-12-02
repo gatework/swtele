@@ -155,7 +155,7 @@ func (a *app) reportCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&export, "export", "", "同时保存报表（.txt、.md、.json）")
 	cmd.Flags().StringVar(&a.failOn, "fail-on", "", "存在达到该严重级的发现时返回 3")
-	cmd.Flags().StringVar(&format, "format", "text", "报告格式：text、json、markdown")
+	addFormats(cmd, &format, "text", "text", "json", "markdown")
 	cmd.Flags().StringVar(&sev, "severity", "", flagSev)
 	return cmd
 }

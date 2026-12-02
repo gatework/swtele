@@ -62,6 +62,18 @@ func TestHistoryArchiveCommands(t *testing.T) {
 			t.Fatalf("invalid table evidence: %+v %+v", arp, fdb)
 		}
 	}
+	// Compare the same pinned public query before and after SQLite projection.
+	readPath := func() json.RawMessage {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := Run(t.Context(), []string{"path", ip.String(), hw.String(), "--batch", ids[0], "--json"}, Env{Home: l.home, Stdout: &stdout, Stderr: &stderr})
+		var doc struct{ Result json.RawMessage }
+		if code > 1 || json.Unmarshal(stdout.Bytes(), &doc) != nil || len(doc.Result) == 0 || string(doc.Result) == "null" {
+			t.Fatalf("pinned path: %d %s %s", code, stdout.String(), stderr.String())
+		}
+		return doc.Result
+	}
+	before := readPath()
 	checkFacts()
 	var evpn []overlay.Binding
 	checkEVPN := func() {
@@ -98,6 +110,14 @@ func TestHistoryArchiveCommands(t *testing.T) {
 		t.Fatalf("repeat: %+v", filled)
 	}
 	checkFacts()
+	if after := readPath(); !bytes.Equal(before, after) {
+		t.Fatal("indexed path differs from file path")
+	}
+	var empty []workflow.AddressEvidence
+	l.run(t, 0, &empty, "ledger", "fdb", "--batch", ids[0], "--device", "edge", "--ip", "192.0.2.99")
+	if len(empty) != 0 {
+		t.Fatalf("unexpected FDB match: %v", empty)
+	}
 	var changes []workflow.HistoricalChange
 	l.run(t, 0, &changes, "ledger", "changes", "--batch", ids[1], "--kind", "version")
 	if len(changes) != 1 || changes[0].Previous != ids[0] || changes[0].Before != "old" || changes[0].After != "new" {

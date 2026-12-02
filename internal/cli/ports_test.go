@@ -40,9 +40,13 @@ func portDevice(at, sample time.Time, renewed bool) *swtele.Device {
 	one.Counters.CRC, one.Rates.OutBps = swtele.Some(firstCRC), swtele.Some(900.)
 	one.Counters.In.Packets = swtele.Some[uint64](1e9)
 	three.Counters.CRC, three.Rates.InBps = swtele.Some[uint64](30), swtele.Some(0.)
+	two.Counters.Out.Discards = swtele.Some[uint64](10)
+	one.Counters.Out.Discards = swtele.Some[uint64](9)
+	one.Optics = &swtele.Transceiver{Present: true, Lanes: []swtele.Lane{{RxPower: swtele.Reading{Value: swtele.Some(-8.), Th: swtele.Thresholds{LowWarn: swtele.Some(-12.)}}}}}
 	four.Oper, four.Flap.Never = swtele.StateDown, true
 	d.Config = &swtele.DeviceConfig{Ports: map[string]*swtele.PortConfig{four.Name: {Shutdown: swtele.Some(true)}}}
 	if renewed {
+		two.Counters.Out.Discards = swtele.Some[uint64](17)
 		one.Counters.CRC, one.Counters.In.Packets = swtele.Some(firstCRC+17), swtele.Some[uint64](1e9+1e3)
 		two.Counters.CRC = swtele.Some[uint64](7)
 		three.Counters.CRC = swtele.Some[uint64](0)
@@ -107,6 +111,13 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 			t.Fatalf("schema = %q, want %q", doc.Schema, want)
 		}
 		return json.Unmarshal(doc.Result, target)
+	}
+	counterRows, err := csv.NewReader(strings.NewReader(run("errors", "--kind", "discards", "--growing", "--format", "csv"))).ReadAll()
+	if err != nil || len(counterRows) != 2 || counterRows[1][1] != "GE1/0/2" || counterRows[0][5] != "出向丢弃" || counterRows[1][5] != "17" || counterRows[1][6] != "7" {
+		t.Fatalf("discard growth: %v, %v", counterRows, err)
+	}
+	if text := run("optics", "--abnormal", "--abnormal-margin", "5"); !strings.Contains(text, "收光余量不足") || !strings.Contains(text, "异常 1") {
+		t.Fatalf("optical margin: %s", text)
 	}
 	var capRows []capacity.Summary
 	if err := readResult(&capRows, "capacity", "--json"); err != nil || len(capRows) != 1 ||

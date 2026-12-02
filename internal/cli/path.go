@@ -330,7 +330,7 @@ func hopOptics(h path.Hop) string {
 		if i.Optics == nil || !i.Optics.Present {
 			continue
 		}
-		if l := opticLevel(query.OpticRow{Device: h.Device, Port: i, Optic: i.Optics}); l != "正常" {
+		if l := defaultOpticThresholds.opticLevel(query.OpticRow{Device: h.Device, Port: i, Optic: i.Optics}); l != "正常" {
 			parts = append(parts, i.Name+" "+l)
 		}
 	}

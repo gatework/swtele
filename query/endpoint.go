@@ -1,7 +1,9 @@
 package query
 
 import (
+	"cmp"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,20 +29,33 @@ type EndpointRow struct {
 // Endpoints joins sightings with their access ports, vendor names and
 // history. oui maps "aa:bb:cc" to the vendor and may be nil.
 func (c Context) Endpoints(seen []locate.Sighting, history []locate.Record, oui map[string]string) []EndpointRow {
-	recs := make(map[string]*locate.Record, len(history))
+	recs := make(map[locate.EndpointKey]*locate.Record, len(history))
 	for n := range history {
-		recs[history[n].MAC+"|"+history[n].IP] = &history[n]
+		recs[history[n].Key()] = &history[n]
 	}
-	macs := map[netip.Addr]map[swtele.MAC]bool{}
+	counts := map[[2]string]int{}
+	macs := map[locate.EndpointKey]map[swtele.MAC]bool{}
 	for _, s := range seen {
-		if macs[s.IP] == nil {
-			macs[s.IP] = map[swtele.MAC]bool{}
+		scope := s.Key()
+		counts[[2]string{scope.IP, scope.MAC}]++
+		scope.MAC = ""
+		if macs[scope] == nil {
+			macs[scope] = map[swtele.MAC]bool{}
 		}
-		macs[s.IP][s.MAC] = true
+		macs[scope][s.MAC] = true
 	}
 	out := make([]EndpointRow, 0, len(seen))
 	for _, s := range seen {
-		r := EndpointRow{Sighting: s, Vendor: oui[s.MAC.OUI()], Record: recs[s.MAC.String()+"|"+s.IP.String()], SameIP: len(macs[s.IP])}
+		scope := s.Key()
+		scope.MAC = ""
+		r := EndpointRow{Sighting: s, Vendor: oui[s.MAC.OUI()], Record: recs[s.Key()], SameIP: len(macs[scope])}
+		if r.Record == nil && counts[[2]string{s.IP.String(), s.MAC.String()}] == 1 {
+			// Legacy attachments may have no recorded network. Use only for an
+			// otherwise unscoped, unambiguous endpoint.
+			if s.Site == "" && s.VRF == "" {
+				r.Record = recs[locate.EndpointKey{IP: s.IP.String(), MAC: s.MAC.String()}]
+			}
+		}
 		if r.Device = c.Ledger.Device(s.Mgmt); r.Device != nil {
 			r.Port = r.Device.Interfaces.Get(s.Port)
 		}
@@ -78,25 +93,31 @@ func OUIPrefix(text string) Endpoint {
 func PortDesc(kw string) Endpoint {
 	k := strings.ToLower(kw)
 	return func(r EndpointRow) bool {
-		return r.Port != nil && strings.Contains(strings.ToLower(r.Port.Desc), k)
+		return r.Port != nil && strings.Contains(strings.ToLower(r.Port.Desc), k) || slices.ContainsFunc(r.Ports, func(p locate.Port) bool { return strings.Contains(strings.ToLower(p.Desc), k) })
 	}
 }
 
 // BehindUnmanaged matches endpoints behind an unmanaged bridge (AP,
 // desktop switch) rather than directly on the port.
 func BehindUnmanaged() Endpoint {
-	return func(r EndpointRow) bool { return r.Confidence == locate.Shared }
+	return func(r EndpointRow) bool { return r.Confidence == locate.Shared && r.Level != "ap_device" }
 }
 
 // NewSince matches endpoints first seen within d of now.
 func NewSince(d time.Duration, now time.Time) Endpoint {
-	return func(r EndpointRow) bool { return r.Record != nil && now.Sub(r.Record.First) <= d }
+	return func(r EndpointRow) bool {
+		return r.Record != nil && !now.Before(r.Record.First) && now.Sub(r.Record.First) <= d
+	}
 }
 
 // MovedSince matches endpoints that changed port within d of now.
 func MovedSince(d time.Duration, now time.Time) Endpoint {
 	return func(r EndpointRow) bool {
-		return r.Record != nil && len(r.Record.Moves) > 0 && now.Sub(r.Record.Place.Since) <= d
+		if r.Record == nil || len(r.Record.Moves) == 0 {
+			return false
+		}
+		at := cmp.Or(r.Record.LastMove, r.Record.Place.Since)
+		return !now.Before(at) && now.Sub(at) <= d
 	}
 }
 

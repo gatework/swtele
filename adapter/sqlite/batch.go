@@ -11,6 +11,7 @@ import (
 
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
 )
 
@@ -76,6 +77,15 @@ func BatchAt(ctx context.Context, root string, cutoff time.Time) (BatchPoint, er
 
 // LoadBatch reconstructs a published batch, including tables separated from older SQLite device models.
 func LoadBatch(ctx context.Context, root string, p BatchPoint) (*ledger.Ledger, ledger.Manifest, error) {
+	return loadBatch(ctx, root, p, nil)
+}
+
+// LoadAddressBatch opens the normalized archive for a path query.
+func LoadAddressBatch(ctx context.Context, root string, batch string, at time.Time, targets []string) (*ledger.Ledger, ledger.Manifest, error) {
+	return loadBatch(ctx, root, BatchPoint{ID: batch, At: at, Detail: true, legacy: true}, targets)
+}
+
+func loadBatch(ctx context.Context, root string, p BatchPoint, targets []string) (*ledger.Ledger, ledger.Manifest, error) {
 	var m ledger.Manifest
 	var l *ledger.Ledger
 	if !p.Detail {
@@ -104,16 +114,19 @@ func LoadBatch(ctx context.Context, root string, p BatchPoint) (*ledger.Ledger, 
 				return fmt.Errorf("sqlite: missing archived member %s", h)
 			}
 		}
-		if p.legacy {
-			if err := restoreAddresses(ctx, tx, p.ID, devs); err != nil {
-				return err
-			}
+		counts := map[string]map[string]int{}
+		if err := restoreBatchAddresses(ctx, tx, p, devs, targets, counts); err != nil {
+			return err
 		}
 		devices := make([]*swtele.Device, 0, len(devs))
 		for _, h := range m.Devices {
 			devices = append(devices, devs[h])
 		}
-		l = ledger.New(m.Batch, m.At, devices)
+		if len(targets) > 0 {
+			l = ledger.NewAddressView(m.Batch, m.At, devices, counts)
+		} else {
+			l = ledger.New(m.Batch, m.At, devices)
+		}
 		return nil
 	})
 	if err == nil && l == nil {
@@ -250,4 +263,34 @@ func storedIP(value sql.NullString) (netip.Addr, error) {
 		return netip.Addr{}, fmt.Errorf("sqlite: invalid stored IP: %w", err)
 	}
 	return ip, nil
+}
+
+// restoreBatchAddresses keeps unrelated endpoints out of an address-filtered view.
+func restoreBatchAddresses(ctx context.Context, tx *sql.Tx, p BatchPoint, devs map[string]*swtele.Device, targets []string, counts map[string]map[string]int) error {
+	if !p.legacy {
+		return nil
+	}
+	if len(targets) == 0 {
+		return restoreAddresses(ctx, tx, p.ID, devs)
+	}
+	var unknownHost bool
+	add := func(e workflow.AddressEvidence) {
+		d := devs[e.Mgmt]
+		if d == nil {
+			unknownHost = true
+			return
+		}
+		if e.ARP != nil {
+			d.L3.ARP = append(d.L3.ARP, *e.ARP)
+		} else {
+			d.L2.MACs = append(d.L2.MACs, *e.FDB)
+		}
+	}
+	if err := targetedAddresses(ctx, tx, p.ID, targets, add, counts); err != nil {
+		return err
+	}
+	if unknownHost {
+		return errors.New("sqlite: address belongs to missing batch member")
+	}
+	return nil
 }

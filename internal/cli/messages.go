@@ -17,7 +17,6 @@ const (
 	flagBatch   = "使用指定的历史台账批次"
 	flagJSON    = "以 JSON 输出"
 	flagLimit   = "最多显示的行数（0 不限）"
-	flagFormat  = "输出格式：table、json、csv、markdown（topology 另有 mermaid、dot，discover 另有 yaml）"
 	flagSev     = "只显示不低于该级别的发现：info、low、medium、high、critical"
 	flagRule    = "只显示规则 ID 以该前缀开头的发现（可重复）"
 	flagWhy     = "同时显示定位经过的互联端口"
@@ -62,7 +61,8 @@ const (
 	flagSort            = "按该列排序（列名同表头）"
 	flagDescOrder       = "降序排序"
 	flagPort            = "只看该端口（名称任意写法：GE1/0/1、GigabitEthernet1/0/1）"
-	flagStatus          = "端口状态：up、down、admin-down、err-disabled、stp-down"
+	portStatuses        = "up、down、admin-down、standby、testing、monitoring、unknown、err-disabled、stp-down"
+	flagStatus          = "端口状态：" + portStatuses
 	flagIdle            = "down 超过该时长或从未 up 的端口，如 30d"
 	flagFlapping        = "该时长内发生过 up/down 的端口，如 24h"
 	flagSpeedBelow      = "速率低于该值的 up 口，如 1G"

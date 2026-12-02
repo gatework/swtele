@@ -50,15 +50,15 @@ func (c Context) Ports(devs []*swtele.Device) []PortRow {
 // Port is a port predicate.
 type Port = func(PortRow) bool
 
-// Status matches "up", "down", "admin-down", "err-disabled", "stp-down".
+// Status matches an operational state, administrative shutdown or a named down cause.
 func Status(s string) Port {
 	return func(r PortRow) bool {
 		i := r.Port
 		switch s {
-		case "up":
-			return i.Up() && !i.Disabled(r.Config)
-		case "down":
-			return i.Oper == swtele.StateDown && !i.Disabled(r.Config)
+		case "up", "down", "standby", "testing", "monitoring":
+			return i.Oper == swtele.State(s) && !i.Disabled(r.Config)
+		case "unknown":
+			return i.Oper == swtele.StateUnknown && !i.Disabled(r.Config)
 		case "admin-down":
 			return i.Disabled(r.Config)
 		case "err-disabled":
@@ -80,7 +80,7 @@ func DownFor(r PortRow) (d time.Duration, never, ok bool) {
 // (or never up): a port to reclaim.
 func Idle(window time.Duration) Port {
 	return func(r PortRow) bool {
-		if r.Port.Kind != swtele.KindPhysical {
+		if !r.Device.SparePort(r.Port, r.Config) {
 			return false
 		}
 		d, never, ok := DownFor(r)
@@ -125,25 +125,83 @@ func RateAbove(limit float64) Port {
 	}
 }
 
-// Kind matches ports with a nonzero counter of one kind: crc, giants,
-// runts, discards, pause.
+// CounterReading pairs a named cumulative counter with its measured change.
+type CounterReading struct {
+	swtele.CounterChange
+
+	Name  string             `json:"name"`
+	Total swtele.Opt[uint64] `json:"total"`
+}
+
+type counterField struct {
+	name string
+	read func(swtele.Counters) swtele.Opt[uint64]
+}
+
+var counterKinds = map[string][]counterField{
+	"crc":      {{"crc", func(c swtele.Counters) swtele.Opt[uint64] { return c.CRC }}},
+	"giants":   {{"giants", func(c swtele.Counters) swtele.Opt[uint64] { return c.Giants }}},
+	"runts":    {{"runts", func(c swtele.Counters) swtele.Opt[uint64] { return c.Runts }}},
+	"discards": {{"in_discards", func(c swtele.Counters) swtele.Opt[uint64] { return c.In.Discards }}, {"out_discards", func(c swtele.Counters) swtele.Opt[uint64] { return c.Out.Discards }}},
+	"pause":    {{"in_pause", func(c swtele.Counters) swtele.Opt[uint64] { return c.In.Pause }}, {"out_pause", func(c swtele.Counters) swtele.Opt[uint64] { return c.Out.Pause }}},
+}
+
+// CounterNames lists the directional counters of a kind in display order.
+func CounterNames(kind string) []string {
+	fields := counterKinds[kind]
+	names := make([]string, len(fields))
+	for i, field := range fields {
+		names[i] = field.name
+	}
+	return names
+}
+
+// ReadCounters reports both directions separately when the device exposes them.
+func ReadCounters(r PortRow, kind string) []CounterReading {
+	var before swtele.Counters
+	if r.Prev != nil {
+		before = r.Prev.Counters
+	}
+	fields := counterKinds[kind]
+	readings := make([]CounterReading, 0, len(fields))
+	for _, field := range fields {
+		current := field.read(r.Port.Counters)
+		readings = append(readings, CounterReading{Name: field.name, Total: current, CounterChange: swtele.CounterDelta(field.read(before), current, r.Elapsed)})
+	}
+	return readings
+}
+
+// Kind matches ports with a nonzero counter of the selected kind.
 func Kind(kind string) Port {
 	return func(r PortRow) bool {
-		c := r.Port.Counters
-		switch kind {
-		case "crc":
-			return c.CRC.Or(0) > 0
-		case "giants":
-			return c.Giants.Or(0) > 0
-		case "runts":
-			return c.Runts.Or(0) > 0
-		case "discards":
-			return c.In.Discards.Or(0) > 0 || c.Out.Discards.Or(0) > 0
-		case "pause":
-			return c.In.Pause.Or(0) > 0 || c.Out.Pause.Or(0) > 0
+		for _, f := range counterKinds[kind] {
+			if f.read(r.Port.Counters).Or(0) > 0 {
+				return true
+			}
 		}
 		return false
 	}
+}
+
+// KindGrowth reports the largest observed directional increase for the kind.
+// A blank kind selects the established inbound-error measure.
+func KindGrowth(r PortRow, kind string) (uint64, bool) {
+	if kind == "" {
+		return Growth(r)
+	}
+	if r.Prev == nil {
+		return 0, false
+	}
+	var n uint64
+	var known bool
+	for _, f := range counterKinds[kind] {
+		d := swtele.CounterDelta(f.read(r.Prev.Counters), f.read(r.Port.Counters), r.Elapsed)
+		if d.Delta.OK {
+			known = true
+			n = max(n, d.Delta.V)
+		}
+	}
+	return n, known
 }
 
 // Flapping matches ports whose link changed within window.

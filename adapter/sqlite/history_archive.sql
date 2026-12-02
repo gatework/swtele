@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS history_schema (version INTEGER PRIMARY KEY);
-INSERT OR IGNORE INTO history_schema VALUES (3);
+INSERT OR IGNORE INTO history_schema VALUES (4);
 CREATE TABLE IF NOT EXISTS hist_batch (
   batch TEXT PRIMARY KEY, at INTEGER NOT NULL, detail INTEGER NOT NULL,
   manifest BLOB, receipts BLOB
@@ -69,3 +69,6 @@ CREATE INDEX IF NOT EXISTS hist_endpoint_batch ON hist_endpoint(batch);
 CREATE TABLE IF NOT EXISTS hist_endpoint_revision (
   batch TEXT PRIMARY KEY REFERENCES hist_batch, revision INTEGER NOT NULL
 ) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS hist_sample_port_time ON hist_sample(metric,host,port_key,sampled);
+CREATE INDEX IF NOT EXISTS hist_day_port_time ON hist_day(metric,host,port_key,day);

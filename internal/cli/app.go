@@ -6,8 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/gatework/swtele"
 
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/cachecmd"
@@ -116,7 +120,13 @@ func (a *app) root() *cobra.Command {
 	}
 	root.PersistentFlags().IntVar(&a.parallel, "parallel", 0, "在线采集并发设备数")
 	root.PersistentFlags().BoolVar(&a.offline, "offline", false, "只读取本地证据")
-	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if err := validateOutputFormat(cmd); err != nil {
+			return err
+		}
+		if err := validateQuery(cmd, args); err != nil {
+			return err
+		}
 		if cmd.Flags().Changed("parallel") && a.parallel <= 0 {
 			return invalid("--parallel 必须大于 0")
 		}
@@ -248,4 +258,54 @@ func parseSeverity(s string) (assess.Severity, error) {
 		return 0, invalid("无效的级别 %q", s)
 	}
 	return sev, nil
+}
+
+func validateQuery(cmd *cobra.Command, args []string) error {
+	switch cmd.CommandPath() {
+	case "swtele path", "swtele locate", "swtele path access", "swtele history":
+		for _, q := range args {
+			if ip, e := netip.ParseAddr(q); e == nil && ip.Zone() == "" {
+				continue
+			}
+			if m, e := swtele.ParseMAC(q); e == nil && !m.IsZero() {
+				continue
+			}
+			return invalid("无法识别地址 %q，请输入 IP 或 MAC 地址", q)
+		}
+	}
+	for _, flag := range []struct {
+		name     string
+		min, max int
+	}{
+		{"score-below", 0, 100}, {"limit", 0, math.MaxInt}, {"hops", 0, math.MaxInt}, {"free-below", 0, math.MaxInt}, {"idle-days", 1, int(math.MaxInt64 / int64(24*time.Hour))}, {"batches", 1, math.MaxInt}, {"macs-above", 0, math.MaxInt}, {"moves-above", 0, math.MaxInt}, {"vlan", 0, 4094}, {"vni", 0, 16777215},
+	} {
+		if !cmd.Flags().Changed(flag.name) {
+			continue
+		}
+		n, err := cmd.Flags().GetInt(flag.name)
+		if err != nil {
+			return err
+		}
+		if n < flag.min || n > flag.max {
+			return invalid("--%s 取值超出范围", flag.name)
+		}
+	}
+	for _, bound := range []struct {
+		name     string
+		min, max float64
+	}{
+		{"cpu-above", 0, 100}, {"mem-above", 0, 100}, {"util-above", 0, 100}, {"rate-above", 0, 1},
+		{"margin-below", -math.MaxFloat64, math.MaxFloat64}, {"abnormal-margin", -math.MaxFloat64, math.MaxFloat64}, {"abnormal-spread", 0, math.MaxFloat64},
+	} {
+		if cmd.Flags().Changed(bound.name) {
+			n, err := cmd.Flags().GetFloat64(bound.name)
+			if err != nil {
+				return err
+			}
+			if !(n >= bound.min && n <= bound.max) {
+				return invalid("--%s 取值超出范围，需要有效的有限数值", bound.name)
+			}
+		}
+	}
+	return nil
 }

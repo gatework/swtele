@@ -6,10 +6,9 @@ import (
 	"github.com/gatework/netops/evidence"
 )
 
-// profiles are the commands collected per decoder: every one ran on the
-// fleet when the corpus was recorded (2026-11-23), so it is known to be
-// accepted. display alarm* and show interface counters rates are left
-// out: almost every device rejects them.
+// profiles are the default commands recorded on the reference fleet. Support
+// varies with device model and software; make corpus reports the observed
+// results per command. Commands such as display alarm are widely rejected.
 var profiles = map[string][]string{
 	Comware: {
 		"display interface brief", "display transceiver diagnosis interface", "display link-aggregation verbose",

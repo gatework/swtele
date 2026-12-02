@@ -41,11 +41,19 @@ func (c Context) Optics(devs []*swtele.Device) []OpticRow {
 // Optic is a transceiver predicate.
 type Optic = func(OpticRow) bool
 
-// Graded reports a module whose readings mean something: the port is up
-// and the module reports diagnostics. A down port neither sends nor
-// receives light.
+// Graded reports whether the up port has any measured diagnostic value.
+// A reading can still lack the thresholds needed to judge its level.
 func Graded(r OpticRow) bool {
-	return r.Port.Up() && r.Optic.DOM != swtele.DOMUnsupported && len(r.Optic.Lanes) > 0
+	x := r.Optic
+	if !r.Port.Up() || x.DOM == swtele.DOMUnsupported {
+		return false
+	}
+	if x.Temp.Value.OK || x.Voltage.Value.OK {
+		return true
+	}
+	return slices.ContainsFunc(x.Lanes, func(l swtele.Lane) bool {
+		return l.Bias.Value.OK || l.TxPower.Value.OK || l.RxPower.Value.OK
+	})
 }
 
 // Worst returns the worst level of every reading of a graded module, with
@@ -55,7 +63,7 @@ func Worst(r OpticRow) swtele.Level {
 		return swtele.LevelUnknown
 	}
 	x := r.Optic
-	worst := swtele.LevelNormal
+	worst := swtele.LevelUnknown
 	note := func(l swtele.Level) {
 		if rank[l] > rank[worst] {
 			worst = l
@@ -106,6 +114,9 @@ func Spread(r OpticRow) float64 {
 			lo, hi = min(lo, v), max(hi, v)
 		}
 	}
+	if hi < lo {
+		return 0
+	}
 	return hi - lo
 }
 
@@ -145,12 +156,13 @@ func Abnormal(marginDB, spreadDB float64) Optic {
 
 // NoDOM matches modules without diagnostics.
 func NoDOM() Optic {
-	return func(r OpticRow) bool { return r.Optic.DOM == swtele.DOMUnsupported || len(r.Optic.Lanes) == 0 }
+	return func(r OpticRow) bool { return r.Optic.DOM == swtele.DOMUnsupported }
 }
 
-// IdleModule matches a module plugged into a port that is down or shut:
-// a module to reclaim.
-func IdleModule() Optic { return func(r OpticRow) bool { return !r.Port.Up() } }
+// IdleModule matches installed modules on operationally down or administratively down ports.
+func IdleModule() Optic {
+	return func(r OpticRow) bool { return r.Port.Oper == swtele.StateDown || r.Port.Admin == swtele.StateDown }
+}
 
 // Vendor matches the module vendor, case-insensitively by substring.
 func Vendor(v string) Optic {
@@ -211,10 +223,10 @@ func SortOptics(rows []OpticRow) {
 
 // Issue is one reason a graded module is abnormal.
 type Issue struct {
-	What  string // temperature, voltage, bias, tx, rx, dark, margin, spread
-	High  bool   // above the high threshold (else below the low one)
-	Level swtele.Level
-	Lane  int
+	What  string       `json:"what"`           // temperature, voltage, bias, tx, rx, dark, margin, spread
+	High  bool         `json:"high,omitempty"` // above the high threshold (else below the low one)
+	Level swtele.Level `json:"level"`
+	Lane  int          `json:"lane"`
 }
 
 // Issues explains why a graded module is abnormal, worst first.
@@ -235,9 +247,9 @@ func Issues(r OpticRow, marginDB, spreadDB float64) []Issue {
 	for _, l := range x.Lanes {
 		if l.RxPower.Dark() {
 			out = append(out, Issue{What: "dark", Level: swtele.LevelAlarm, Lane: l.Index})
-			continue
+		} else {
+			note("rx", l.RxPower, l.Index)
 		}
-		note("rx", l.RxPower, l.Index)
 		note("tx", l.TxPower, l.Index)
 		note("bias", l.Bias, l.Index)
 	}

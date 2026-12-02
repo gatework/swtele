@@ -29,11 +29,6 @@ func (a *app) topologyCmd() *cobra.Command {
 			"  swtele topology --state one-way          # 单向可见的链路\n" +
 			"  swtele topology --mismatch vlans         # 两端允许 VLAN 不一致",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := a.session(cmd, args, false)
-			if err != nil {
-				return err
-			}
-			devs := expand(s, hops)
 			var ps []query.Link
 			if state != "" {
 				if !slices.Contains([]string{"one-way", "shared", "unmanaged", "confirmed", "unobserved"}, state) {
@@ -47,6 +42,11 @@ func (a *app) topologyCmd() *cobra.Command {
 			if mismatch != "" || anyMismatch {
 				ps = append(ps, query.Mismatch(mismatch))
 			}
+			s, err := a.session(cmd, args, false)
+			if err != nil {
+				return err
+			}
+			devs := expand(s, hops)
 			all := s.q.Links(devs)
 			rows := query.Filter(all, query.All(ps...))
 			t := &report.Table{Columns: []string{"本端", "端口", "对端", "对端端口", "状态", "速率", "不一致"}}
@@ -84,7 +84,7 @@ func (a *app) topologyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&state, "state", "", flagLinkState)
 	cmd.Flags().StringVar(&mismatch, "mismatch", "", flagMismatch)
 	cmd.Flags().BoolVar(&anyMismatch, "any-mismatch", false, flagAnyMismatch)
-	o.add(cmd, 300)
+	o.add(cmd, 300, "dot", "mermaid")
 	cmd.AddCommand(a.objectCmd("node", "手工节点"), a.objectCmd("link", "手工链路"), a.refreshable(a.topologyMapCmd(), dimsTopology, neighbors))
 	return cmd
 }
@@ -104,7 +104,12 @@ func expand(s *session, hops int) []*swtele.Device {
 		in[d] = true
 	}
 	frontier := s.devs
-	for range hops {
+	// Links includes edges incident to each frontier device, which already
+	// accounts for the first hop.
+	for range hops - 1 {
+		if len(frontier) == 0 {
+			break
+		}
 		var next []*swtele.Device
 		for _, d := range frontier {
 			for _, l := range s.v.Graph.LinksOf(d) {
@@ -114,27 +119,42 @@ func expand(s *session, hops int) []*swtele.Device {
 				}
 			}
 		}
-		if len(next) == 0 {
-			break
-		}
 		out = append(out, next...)
 		frontier = next
 	}
 	return out
 }
 
-func nodeID(name string) string {
-	return "n_" + strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
-			return r
-		}
-		return '_'
-	}, name)
+// Graph labels can repeat. Only devices and advertisements with a common
+// identity share a graph node; a name alone identifies a local sighting.
+type graphNodes map[string]string
+
+func (nodes graphNodes) id(end topology.End, link topology.Link) string {
+	var key string
+	switch {
+	case end.Device != nil:
+		key = "managed:" + end.Device.Identity.Mgmt.String()
+	case link.Neighbor.MgmtAddr.IsValid():
+		key = "address:" + link.Neighbor.MgmtAddr.Unmap().String()
+	case !link.Neighbor.ChassisMAC.IsZero():
+		key = "mac:" + link.Neighbor.ChassisMAC.String()
+	case link.Neighbor.ChassisID != "":
+		key = "chassis:" + link.Neighbor.ChassisID
+	default:
+		key = fmt.Sprintf("neighbor:%q/%q/%q", link.A.Device.Identity.Mgmt, link.A.Port, end.Name)
+	}
+	if nodes[key] == "" {
+		nodes[key] = fmt.Sprintf("n%d", len(nodes)+1)
+	}
+	return nodes[key]
 }
+
+var mermaidEscapes = strings.NewReplacer("#", "#35;", "\"", "#quot;", "|", "#124;", "<", "#60;", ">", "#62;", "\r", " ", "\n", " ")
 
 func mermaid(rows []query.LinkRow) string {
 	var b strings.Builder
 	b.WriteString("graph LR\n")
+	nodes := graphNodes{}
 	for _, r := range rows {
 		a, z := r.Link.A.Device.Name(), peerName(r.Link.B)
 		var style, direction string
@@ -146,7 +166,7 @@ func mermaid(rows []query.LinkRow) string {
 		case topology.Shared, topology.Unmanaged:
 			style, direction = "-.-", "–"
 		}
-		fmt.Fprintf(&b, "  %s[\"%s\"] %s|%s %s %s| %s[\"%s\"]\n", nodeID(a), a, style, r.Link.A.Port, direction, r.Link.B.Port, nodeID(z), z)
+		fmt.Fprintf(&b, "  %s[\"%s\"] %s|%s %s %s| %s[\"%s\"]\n", nodes.id(r.Link.A, r.Link), mermaidEscapes.Replace(a), style, mermaidEscapes.Replace(r.Link.A.Port), direction, mermaidEscapes.Replace(r.Link.B.Port), nodes.id(r.Link.B, r.Link), mermaidEscapes.Replace(z))
 	}
 	return b.String()
 }
@@ -154,6 +174,8 @@ func mermaid(rows []query.LinkRow) string {
 func dot(rows []query.LinkRow) string {
 	var b strings.Builder
 	b.WriteString("graph swtele {\n  node [shape=box];\n")
+	nodes := graphNodes{}
+	declared := map[string]bool{}
 	for _, r := range rows {
 		style := "solid"
 		if r.Link.State != topology.Confirmed {
@@ -163,7 +185,14 @@ func dot(rows []query.LinkRow) string {
 		if r.Link.State == topology.OneWay {
 			direction = "forward"
 		}
-		fmt.Fprintf(&b, "  %q -- %q [label=%q, style=%s, dir=%s];\n", r.Link.A.Device.Name(), peerName(r.Link.B), r.Link.A.Port+" - "+r.Link.B.Port, style, direction)
+		local, remote := nodes.id(r.Link.A, r.Link), nodes.id(r.Link.B, r.Link)
+		for _, end := range []struct{ id, label string }{{local, r.Link.A.Device.Name()}, {remote, peerName(r.Link.B)}} {
+			if !declared[end.id] {
+				fmt.Fprintf(&b, "  %s [label=%q];\n", end.id, end.label)
+				declared[end.id] = true
+			}
+		}
+		fmt.Fprintf(&b, "  %s -- %s [label=%q, style=%s, dir=%s];\n", local, remote, r.Link.A.Port+" - "+r.Link.B.Port, style, direction)
 	}
 	b.WriteString("}\n")
 	return b.String()
@@ -174,22 +203,13 @@ func (a *app) discoverCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "discover [选择器...]", Aliases: []string{"发现"}, Short: shortDiscover,
 		Example: "  swtele discover                       # LLDP/CDP 看到但不在台账中的网络设备\n" +
-			"  swtele discover --format yaml >> ~/.gatework/swtele/inventory.yml",
+			"  swtele discover --format yaml > candidates.yml  # 核对后合入清单",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := a.session(cmd, args, false)
 			if err != nil {
 				return err
 			}
-			in := map[*swtele.Device]bool{}
-			for _, d := range s.devs {
-				in[d] = true
-			}
-			var rows []topology.Candidate
-			for _, c := range s.v.Graph.Discover(s.v.Ledger) {
-				if slices.ContainsFunc(c.SeenBy, func(e topology.End) bool { return in[e.Device] }) {
-					rows = append(rows, c)
-				}
-			}
+			rows := s.v.Graph.DiscoverFrom(s.v.Ledger, s.devs)
 			t := &report.Table{Columns: []string{"名称", "管理地址", "推断平台", "型号", "见于", "端口数"}}
 			for _, c := range rows {
 				mgmt := "-"
@@ -210,7 +230,7 @@ func (a *app) discoverCmd() *cobra.Command {
 			return emitRows(a, &o, "待纳管设备", t, rows, fmt.Sprintf("共 %d 台；--format yaml 输出清单片段（无管理地址的以注释列出）", len(rows)), s.dataNote())
 		},
 	}
-	o.add(cmd, 300)
+	o.add(cmd, 300, "yaml")
 	return cmd
 }
 
@@ -218,7 +238,12 @@ func (a *app) discoverCmd() *cobra.Command {
 // without a management address are listed as comments to fill in.
 func inventoryYAML(cs []topology.Candidate) string {
 	var b strings.Builder
-	b.WriteString("# swtele discover：LLDP/CDP 发现、尚未纳管的设备，核对后并入 devices:\n")
+	b.WriteString("# swtele discover：核对候选设备及推断平台后合入设备清单\n")
+	if slices.ContainsFunc(cs, func(c topology.Candidate) bool { return c.Mgmt.IsValid() }) {
+		b.WriteString("devices:\n")
+	} else {
+		b.WriteString("devices: []\n")
+	}
 	for _, c := range cs {
 		platform := cmp.Or(c.Platform, "unknown")
 		if !c.Mgmt.IsValid() {

@@ -15,10 +15,16 @@ import (
 )
 
 type opticFilters struct {
+	opticThresholds
+
 	abnormal, dark, noDOM, idle, nonOriginal, swapped bool
 	level, vendor, kind, speed, port                  string
-	margin, spread, marginBelow                       float64
+	marginBelow                                       float64
 }
+
+type opticThresholds struct{ margin, spread float64 }
+
+var defaultOpticThresholds = opticThresholds{margin: 2, spread: 3}
 
 func (f *opticFilters) add(cmd *cobra.Command) {
 	fl := cmd.Flags()
@@ -34,11 +40,11 @@ func (f *opticFilters) add(cmd *cobra.Command) {
 	fl.StringVar(&f.kind, "type", "", flagModuleType)
 	fl.StringVar(&f.speed, "speed", "", flagSpeed)
 	fl.Float64Var(&f.marginBelow, "margin-below", 0, flagMarginBelow)
-	fl.Float64Var(&f.margin, "abnormal-margin", 2, flagAbnormalMargin)
-	fl.Float64Var(&f.spread, "abnormal-spread", 3, flagAbnormalSpread)
+	fl.Float64Var(&f.margin, "abnormal-margin", defaultOpticThresholds.margin, flagAbnormalMargin)
+	fl.Float64Var(&f.spread, "abnormal-spread", defaultOpticThresholds.spread, flagAbnormalSpread)
 }
 
-func (f *opticFilters) predicate() (query.Optic, error) {
+func (f *opticFilters) predicate(cmd *cobra.Command) (query.Optic, error) {
 	var ps []query.Optic
 	add := func(on bool, p query.Optic) {
 		if on {
@@ -57,7 +63,7 @@ func (f *opticFilters) predicate() (query.Optic, error) {
 	add(f.swapped, query.Swapped())
 	add(f.vendor != "", query.Vendor(f.vendor))
 	add(f.kind != "", query.Type(f.kind))
-	add(f.marginBelow > 0, query.MarginBelow(f.marginBelow))
+	add(cmd.Flags().Changed("margin-below"), query.MarginBelow(f.marginBelow))
 	switch f.level {
 	case "":
 	case "alarm":
@@ -79,15 +85,20 @@ func (f *opticFilters) predicate() (query.Optic, error) {
 
 // opticLevel renders the grade of a module: only up ports with
 // diagnostics are graded.
-func opticLevel(r query.OpticRow) string {
+func (thresholds opticThresholds) opticLevel(r query.OpticRow) string {
 	switch {
 	case !r.Port.Up():
 		return "端口未 up，不评级"
+	case query.NoDOM()(r):
+		return "模块不支持诊断"
 	case !query.Graded(r):
-		return "无诊断"
+		return "未取得诊断读数"
 	}
-	issues := query.Issues(r, 2, 3)
+	issues := query.Issues(r, thresholds.margin, thresholds.spread)
 	if len(issues) == 0 {
+		if query.Worst(r) == swtele.LevelUnknown {
+			return "有读数，缺少评级阈值"
+		}
 		return "正常"
 	}
 	var parts []string
@@ -124,14 +135,14 @@ func (a *app) opticsCmd() *cobra.Command {
 		Use: "optics [选择器...]", Aliases: []string{"光模块"}, Short: shortOptics,
 		Example: "  swtele optics --abnormal              # 端口 up 的异常光模块\n" +
 			"  swtele optics role=core --margin-below 2 --sort 余量dB\n" +
-			"  swtele optics --idle-module           # 插在 down 口上、可回收的模块\n" +
+			"  swtele optics --idle-module           # 查看 down 或管理关闭口上的模块\n" +
 			"  swtele optics --non-original          # 非原厂模块",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := a.session(cmd, args, f.swapped)
+			pred, err := f.predicate(cmd)
 			if err != nil {
 				return err
 			}
-			pred, err := f.predicate()
+			s, err := a.session(cmd, args, f.swapped)
 			if err != nil {
 				return err
 			}
@@ -140,7 +151,7 @@ func (a *app) opticsCmd() *cobra.Command {
 			t := &report.Table{Columns: []string{"设备", "端口", "端口状态", "厂商", "类型", "序列号", "温度℃", "收光dBm", "发光dBm", "余量dB", "评估"}}
 			for _, r := range rows {
 				x, rx, tx, margin := r.Optic, "-", "-", "-"
-				if query.Graded(r) {
+				if query.Graded(r) && len(x.Lanes) > 0 {
 					rx, tx = reading(x.Lanes[0].RxPower), reading(x.Lanes[0].TxPower)
 					if m, ok := query.RxMargin(r); ok {
 						margin = strconv.FormatFloat(m, 'f', 2, 64)
@@ -151,9 +162,18 @@ func (a *app) opticsCmd() *cobra.Command {
 					temp = reading(x.Temp)
 				}
 				t.Add(r.Device.Name(), r.Port.Name, stateText(r.Port, r.Device.Config.Port(r.Port.Name)), dash(x.Inventory.Vendor), dash(x.Inventory.Type), dash(x.Inventory.Serial),
-					temp, rx, tx, margin, opticLevel(r))
+					temp, rx, tx, margin, f.opticLevel(r))
 			}
-			return emitRows(a, &o, "光模块", t, rows, opticSummary(all, rows), s.dataNote())
+			type result struct {
+				query.OpticRow
+				Assessment string        `json:"assessment"`
+				Issues     []query.Issue `json:"issues,omitempty"`
+			}
+			results := make([]result, 0, len(rows))
+			for _, row := range rows {
+				results = append(results, result{row, f.opticLevel(row), query.Issues(row, f.margin, f.spread)})
+			}
+			return emitRows(a, &o, "光模块", t, results, f.opticSummary(all, rows), s.dataNote())
 		},
 	}
 	f.add(cmd)
@@ -161,18 +181,23 @@ func (a *app) opticsCmd() *cobra.Command {
 	return cmd
 }
 
-func opticSummary(all, rows []query.OpticRow) string {
-	var up, abnormal, dark, noDOM, idle int
+func (thresholds opticThresholds) opticSummary(all, rows []query.OpticRow) string {
+	var up, abnormal, dark, noDOM, missing, idle int
 	for _, r := range all {
-		switch {
-		case !r.Port.Up():
+		if query.IdleModule()(r) {
 			idle++
-		case !query.Graded(r):
-			up++
+		}
+		if !r.Port.Up() {
+			continue
+		}
+		up++
+		switch {
+		case query.NoDOM()(r):
 			noDOM++
+		case !query.Graded(r):
+			missing++
 		default:
-			up++
-			if query.Abnormal(2, 3)(r) {
+			if query.Abnormal(thresholds.margin, thresholds.spread)(r) {
 				abnormal++
 			}
 			if query.Dark()(r) {
@@ -180,14 +205,14 @@ func opticSummary(all, rows []query.OpticRow) string {
 			}
 		}
 	}
-	return fmt.Sprintf("%s；在位 %d，端口 up %d（异常 %d，其中无光 %d；无诊断 %d），插在未用端口上 %d",
-		matched(len(rows), len(all), "个模块"), len(all), up, abnormal, dark, noDOM, idle)
+	return fmt.Sprintf("%s；在位 %d，端口 up %d（异常 %d，其中无光 %d；不支持诊断 %d，缺读数 %d），down 或管理关闭口的在位模块 %d",
+		matched(len(rows), len(all), "个模块"), len(all), up, abnormal, dark, noDOM, missing, idle)
 }
 
 // printOptic is the optics section of a port view.
 func printOptic(a *app, r query.OpticRow) {
 	w, x := a.out(), r.Optic
-	fmt.Fprintf(w, "光模块：%s %s %s SN %s，级别 %s\n", dash(x.Inventory.Vendor), dash(x.Inventory.Type), dash(x.Inventory.PartNumber), dash(x.Inventory.Serial), opticLevel(r))
+	fmt.Fprintf(w, "光模块：%s %s %s SN %s，级别 %s\n", dash(x.Inventory.Vendor), dash(x.Inventory.Type), dash(x.Inventory.PartNumber), dash(x.Inventory.Serial), defaultOpticThresholds.opticLevel(r))
 	if !query.Graded(r) {
 		return
 	}

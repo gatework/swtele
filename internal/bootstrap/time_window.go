@@ -11,6 +11,7 @@ import (
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/metrics"
 )
@@ -70,4 +71,52 @@ func observedWindow(v *workflow.View, rows []locate.Sighting, cutoff time.Time) 
 		}
 		return !slices.ContainsFunc(s.Ports, func(p locate.Port) bool { return fresh(p.Mgmt, swtele.DimMAC) })
 	})
+}
+
+// EndpointRecords applies the publication cutoff before grouping sightings into moves.
+func (a ArchiveReader) EndpointRecords(ctx context.Context, through ledger.Manifest) ([]locate.Record, error) {
+	points, err := a.points(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var fallback []archivePoint
+	for _, p := range points {
+		if p.At.After(through.At) || p.At.Equal(through.At) && p.ID > through.Batch {
+			break
+		}
+		if !p.indexed && p.Detail {
+			fallback = append(fallback, p)
+		}
+	}
+	events, err := archiveRead(ctx, a.r.Data, func(h *sqlite.History) ([]sqlite.PublishedSighting, error) { return h.SightingsThrough(ctx, through) })
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range fallback {
+		v, err := a.view(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range v.Sightings(locate.Options{TrunkLimit: a.r.Config.TrunkLimit, MaxSkew: v.Manifest.ObservationSkew}) {
+			if !s.ObservedAt.After(through.At) {
+				events = append(events, sqlite.PublishedSighting{Batch: p.ID, Published: p.At, Sighting: s})
+			}
+		}
+	}
+	slices.SortStableFunc(events, func(x, y sqlite.PublishedSighting) int {
+		return cmp.Or(x.Sighting.ObservedAt.Compare(y.Sighting.ObservedAt), x.Published.Compare(y.Published), cmp.Compare(x.Batch, y.Batch))
+	})
+	index := map[locate.EndpointKey]int{}
+	var records []locate.Record
+	for _, event := range events {
+		k := event.Sighting.Key()
+		i, ok := index[k]
+		if !ok {
+			i = len(records)
+			index[k] = i
+			records = append(records, locate.Record{})
+		}
+		records[i].Observe(event.Sighting, event.Batch)
+	}
+	return records, nil
 }

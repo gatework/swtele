@@ -25,7 +25,7 @@ import (
 //go:embed history_archive.sql
 var schema string
 
-const historySchemaVersion = 3
+const historySchemaVersion = 4
 
 // History shares the caller's database and does not close it.
 type History struct{ db *sql.DB }

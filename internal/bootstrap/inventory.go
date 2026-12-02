@@ -89,13 +89,33 @@ func (r *Resources) openInventoryWriter(ctx context.Context) (*store.Store, *sql
 }
 
 // EditDevice changes local enrollment in this environment.
-func (r *Resources) EditDevice(ctx context.Context, action string, addr netip.Addr, fields []string, patch func(*device.Device)) error {
+func (r *Resources) EditDevice(ctx context.Context, action string, addr netip.Addr, fields []string, patch func(*device.Device), inherit ...string) error {
 	st, db, err := r.openInventoryWriter(ctx)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	return st.EditDevice(ctx, action, addr, fields, patch)
+	return st.EditDevice(ctx, action, addr, fields, patch, inherit...)
+}
+
+// InventoryDetail combines the current environment YAML with saved source and override rows.
+func (r *Resources) InventoryDetail(ctx context.Context, addr netip.Addr) (store.DeviceDetail, error) {
+	var result store.DeviceDetail
+	found := false
+	err := sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
+		st, err := store.Open(ctx, db, false)
+		if err != nil {
+			return err
+		}
+		result, err = st.DeviceDetail(ctx, addr, r.yamlDevices)
+		found = true
+		return err
+	})
+	if err != nil || found {
+		return result, err
+	}
+	var st store.Store
+	return st.DeviceDetail(ctx, addr, r.yamlDevices)
 }
 
 // SyncInventory imports a complete, fresh Netdisco inventory into this environment.

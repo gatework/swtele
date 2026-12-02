@@ -43,38 +43,105 @@ func guessPlatform(n swtele.Neighbor) string {
 	return ""
 }
 
-// Discover returns the unmanaged network devices neighbors advertise,
-// merged by chassis or name, ordered by how many ports see them.
-func (g *Graph) Discover(l *ledger.Ledger) []Candidate {
-	by := map[string]*Candidate{}
-	var order []string
+// discoveryAliases are the advertised identifiers usable when an address is missing.
+func discoveryAliases(n swtele.Neighbor) (chassis, name string) {
+	if !n.ChassisMAC.IsZero() {
+		chassis = n.ChassisMAC.String()
+	} else {
+		chassis = strings.TrimSpace(n.ChassisID)
+	}
+	if chassis != "" {
+		chassis = "chassis:" + chassis
+	}
+	if k := ledger.NameKey(n.System); k != "" {
+		name = "name:" + k
+	}
+	return chassis, name
+}
+
+// A zero address in owners means multiple addresses advertised this alias.
+func discoveryKey(n swtele.Neighbor, owners map[string]netip.Addr) string {
+	if n.MgmtAddr.IsValid() {
+		return n.MgmtAddr.Unmap().String()
+	}
+	chassis, name := discoveryAliases(n)
+	// Prefer the chassis when present. A known name alone cannot establish that
+	// a different, previously unseen chassis is the same physical device.
+	alias := cmp.Or(chassis, name)
+	if addr := owners[alias]; addr.IsValid() {
+		return addr.String()
+	}
+	return alias
+}
+
+// discoveryLinks indexes address ownership before resolving addressless sightings.
+func (g *Graph) discoveryLinks(l *ledger.Ledger) ([]Link, map[string]netip.Addr) {
+	var links []Link
+	owners := map[string]netip.Addr{}
 	for _, link := range g.Links {
 		n := link.Neighbor
 		if link.State != Unmanaged || unmanagedRole(n) != RoleInfra {
 			continue
 		}
-		if n.MgmtAddr.IsValid() && l.Device(n.MgmtAddr.String()) != nil {
-			continue // known by address under another name
+		if n.MgmtAddr.IsValid() {
+			addr := n.MgmtAddr.Unmap()
+			if l.Device(addr.String()) != nil {
+				continue
+			}
+			chassis, name := discoveryAliases(n)
+			for _, k := range []string{chassis, name} {
+				if k == "" {
+					continue
+				}
+				if previous, ok := owners[k]; ok && previous != addr {
+					owners[k] = netip.Addr{}
+				} else {
+					owners[k] = addr
+				}
+			}
 		}
-		key := swtele.HostnameKey(n.System)
-		if key == "" {
-			key = n.ChassisID
+		links = append(links, link)
+	}
+	return links, owners
+}
+
+// Discover groups unmanaged infrastructure observations by management address.
+// An addressless advertisement can join a known candidate through a unique alias.
+func (g *Graph) Discover(l *ledger.Ledger) []Candidate {
+	return g.DiscoverFrom(l, l.Devices())
+}
+
+// DiscoverFrom limits candidate details, port counts and ordering to the selected observers.
+// The whole ledger still identifies known devices and ambiguous aliases.
+func (g *Graph) DiscoverFrom(l *ledger.Ledger, observers []*swtele.Device) []Candidate {
+	selected := make(map[*swtele.Device]bool, len(observers))
+	for _, d := range observers {
+		selected[d] = true
+	}
+	links, owners := g.discoveryLinks(l)
+	by := map[string]*Candidate{}
+	var order []string
+	for _, link := range links {
+		if !selected[link.A.Device] {
+			continue
 		}
+		n := link.Neighbor
+		key := discoveryKey(n, owners)
 		if key == "" {
 			continue
 		}
 		c := by[key]
 		if c == nil {
-			c = &Candidate{Name: cmp.Or(n.System, n.ChassisID)}
+			addr, _ := netip.ParseAddr(key)
+			c = &Candidate{Name: cmp.Or(n.System, n.ChassisID, key), Mgmt: addr}
 			by[key] = c
 			order = append(order, key)
 		}
-		if !c.Mgmt.IsValid() {
-			c.Mgmt = n.MgmtAddr
-		}
 		c.Platform = cmp.Or(c.Platform, guessPlatform(n))
 		c.Model = cmp.Or(c.Model, model(n))
-		c.SeenBy = append(c.SeenBy, link.A)
+		if !slices.ContainsFunc(c.SeenBy, func(e End) bool { return e.key() == link.A.key() }) {
+			c.SeenBy = append(c.SeenBy, link.A)
+		}
 	}
 	out := make([]Candidate, 0, len(order))
 	for _, k := range order {

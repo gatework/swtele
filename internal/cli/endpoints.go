@@ -34,7 +34,7 @@ func (f *endpointFilters) add(cmd *cobra.Command) {
 	fl.BoolVar(&f.ipConflict, "ip-conflict", false, flagIPConflict)
 }
 
-func (f *endpointFilters) predicate(now time.Time) (query.Endpoint, error) {
+func (f *endpointFilters) predicate(cmd *cobra.Command, now time.Time) (query.Endpoint, error) {
 	var ps []query.Endpoint
 	if f.vlan > 0 {
 		ps = append(ps, query.OnVLAN(f.vlan))
@@ -58,7 +58,7 @@ func (f *endpointFilters) predicate(now time.Time) (query.Endpoint, error) {
 	if f.ipConflict {
 		ps = append(ps, query.IPConflict())
 	}
-	if f.movesAbove > 0 {
+	if cmd.Flags().Changed("moves-above") {
 		ps = append(ps, query.MovesAbove(f.movesAbove))
 	}
 	for _, x := range []struct {
@@ -92,11 +92,16 @@ func (a *app) endpointsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			pred, err := f.predicate(s.v.Ledger.At)
+			pred, err := f.predicate(cmd, s.v.Ledger.At)
 			if err != nil {
 				return err
 			}
-			hist, err := s.r.App.History.All(cmd.Context())
+			var hist []locate.Record
+			if a.batch != "" {
+				hist, err = s.r.Archive().EndpointRecords(cmd.Context(), s.v.Manifest)
+			} else {
+				hist, err = s.r.App.History.All(cmd.Context())
+			}
 			if err != nil {
 				return err
 			}

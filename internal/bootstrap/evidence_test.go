@@ -98,6 +98,8 @@ func TestInterruptedCommandPlanSurvivesRefreshAndReplay(t *testing.T) {
 		cpu.Commands[0].Source != cache.SourceReused || cpu.Commands[0].Digest == "" {
 		t.Fatalf("reused CPU: %+v", cpu)
 	}
+	f.dial.own["display interface brief description"] = answers["display interface brief"]
+	f.dial.own["display interface brief down"] = "Interface Link Cause\n"
 	req.Dims, f.dial.at = dims, at.Add(2*time.Minute)
 	res, _, err = f.app.Refresh(ctx, v, req)
 	if err != nil || len(res.Fresh) != 0 || len(res.Refreshed) != 1 || len(f.dial.asked) != len(original.Commands) ||

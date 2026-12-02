@@ -132,4 +132,21 @@ func TestDiscover(t *testing.T) {
 	if len(got) != 1 || got[0].Name != "edge-9" || got[0].Platform != "h3c" || len(got[0].SeenBy) != 2 || got[0].Mgmt.String() != "192.0.2.9" {
 		t.Errorf("discover %+v", got)
 	}
+	// A second address with the same display name makes the anonymous sighting ambiguous.
+	second := d.Neighbors[0]
+	second.LocalPort = "GE1/0/4"
+	second.MgmtAddr = netip.MustParseAddr("192.0.2.10")
+	d.Neighbors = append(d.Neighbors, second)
+	got = topology.Build(l).Discover(l)
+	if len(got) != 3 {
+		t.Fatalf("distinct discovery candidates: %+v", got)
+	}
+	addresses := map[netip.Addr]bool{}
+	for _, candidate := range got {
+		if len(candidate.SeenBy) != 1 || addresses[candidate.Mgmt] {
+			t.Fatalf("ambiguous observations merged: %+v", got)
+		}
+		addresses[candidate.Mgmt] = true
+	}
+
 }

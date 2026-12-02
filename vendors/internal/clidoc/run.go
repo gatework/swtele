@@ -22,6 +22,8 @@ type Step[S any] struct {
 	// Prefix makes Command match every command that starts with it, for
 	// numbered commands such as "show lacp aggregate1".
 	Prefix bool
+	// AllowEmpty is true only for commands whose CLI uses silence as a valid empty result.
+	AllowEmpty bool
 	// AcceptRejected recognizes a complete answer mislabelled as rejected
 	// by a collector. Transport failures and actual CLI rejections always win.
 	AcceptRejected func(*Doc) bool
@@ -30,6 +32,7 @@ type Step[S any] struct {
 // OutputReport contains only declared syntax and diagnostic counts. Family
 // is the matched Step's command, or empty for an unregistered command.
 type OutputReport struct {
+	Index    int // zero-based position in the input capture, independent of decode order
 	Family   string
 	Status   evidence.Status
 	Failure  failure.Code
@@ -63,7 +66,7 @@ func Run[S any](ctx context.Context, dev *swtele.Device, c capture.Capture, step
 				doc.Issue(IssueUnknownCommand, nil)
 			}
 			status, issues := doc.Finish()
-			on(doc.report("", status, issues))
+			on(doc.report(i, "", status, issues))
 		}
 	}
 	state := newState(dev)
@@ -78,7 +81,7 @@ func Run[S any](ctx context.Context, dev *swtele.Device, c capture.Capture, step
 				target = swtele.New(dev.Identity, out.RecordedAt)
 				st = newState(target)
 			}
-			if err := run(ctx, target, out, steps[j], st, on); err != nil {
+			if err := run(ctx, target, out, i, steps[j], st, on); err != nil {
 				return err
 			}
 		}
@@ -102,13 +105,16 @@ func match[S any](steps []Step[S], command string) int {
 	return best
 }
 
-func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, s Step[S], st S, on Observer) error {
+func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, index int, s Step[S], st S, on Observer) error {
 	doc, err := open(ctx, dev.Identity.Mgmt.String(), out, s.AcceptRejected)
 	if err != nil {
 		return err
 	}
 	if doc.Failed() == "" {
 		s.Decode(doc, st)
+		if doc.Empty() && !s.AllowEmpty && doc.Failed() == "" {
+			doc.Issue(IssueEmptyBody, nil)
+		}
 	}
 	status, issues := doc.Finish()
 	for _, dim := range s.Dims {
@@ -117,7 +123,7 @@ func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, s S
 	}
 	dev.Issues = append(dev.Issues, issues...)
 	if on != nil {
-		on(doc.report(s.Command, status, issues))
+		on(doc.report(index, s.Command, status, issues))
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("clidoc: %w", err)
@@ -125,8 +131,8 @@ func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, s S
 	return nil
 }
 
-func (d *Doc) report(family string, status evidence.Status, issues []evidence.Issue) OutputReport {
-	r := OutputReport{Family: family, Status: status, Failure: d.failure, Unparsed: d.cursor.UnparsedCount()}
+func (d *Doc) report(index int, family string, status evidence.Status, issues []evidence.Issue) OutputReport {
+	r := OutputReport{Index: index, Family: family, Status: status, Failure: d.failure, Unparsed: d.cursor.UnparsedCount()}
 	if len(issues) > 0 {
 		r.Issues = make(map[string]int, len(issues))
 		for _, issue := range issues {
@@ -163,3 +169,6 @@ func Feeds[S any](steps []Step[S], command string) []evidence.Dimension {
 func NewStep[S any](command string, decode func(*Doc, S), dims ...evidence.Dimension) Step[S] {
 	return Step[S]{Command: command, Dims: dims, Decode: decode}
 }
+
+// WithEmptyBody accepts a silent success for commands with no rows.
+func (s Step[S]) WithEmptyBody() Step[S] { s.AllowEmpty = true; return s }

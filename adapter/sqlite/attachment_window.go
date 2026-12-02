@@ -143,3 +143,25 @@ func (h *History) RestoreAttachmentTimes(ctx context.Context, batch string, l *l
 	}
 	return storageError("iterate archived table clocks", rows.Err())
 }
+
+// PublishedSighting keeps an endpoint observation tied to the publication that recorded it.
+type PublishedSighting struct {
+	Batch     string
+	Published time.Time
+	Sighting  locate.Sighting
+}
+
+// SightingsThrough excludes observations from later publications, even when their samples are older.
+func (h *History) SightingsThrough(ctx context.Context, through ledger.Manifest) ([]PublishedSighting, error) {
+	return scanRows(ctx, h.db, func(row *sql.Rows) (PublishedSighting, error) {
+		var s PublishedSighting
+		var at int64
+		var raw []byte
+		if err := row.Scan(&s.Batch, &at, &raw); err != nil {
+			return s, storageError("read endpoint publication", err)
+		}
+		s.Published = stamp(at)
+		err := json.Unmarshal(raw, &s.Sighting)
+		return s, storageError("decode endpoint observation", err)
+	}, `SELECT e.batch,b.at,e.payload FROM hist_endpoint e JOIN hist_batch b ON b.batch=e.batch WHERE (b.at,b.batch)<=(?,?) AND e.sampled<=? ORDER BY e.sampled,b.at,b.batch,e.ip,e.mac,e.host,e.port`, through.At.UnixNano(), through.Batch, through.At.UnixNano())
+}

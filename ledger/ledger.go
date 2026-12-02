@@ -75,9 +75,10 @@ type Manifest struct {
 // Ledger is the devices of one batch with their indexes. Build it with
 // New; it is immutable afterwards and safe for concurrent reads.
 type Ledger struct {
-	Batch   string
-	At      time.Time
-	devices []*swtele.Device
+	addressView bool
+	Batch       string
+	At          time.Time
+	devices     []*swtele.Device
 
 	byMgmt     map[netip.Addr]*swtele.Device
 	identities neighborIdentities
@@ -126,6 +127,19 @@ func newLedger(batch string, at time.Time, devices []*swtele.Device, scope *neig
 	}
 	l.findRouters()
 	l.enrichModels()
+	return l
+}
+
+// NewAddressView builds a ledger containing only the requested address rows,
+// with the true distinct MAC counts of their ports in the full forwarding table.
+func NewAddressView(batch string, at time.Time, devices []*swtele.Device, portCounts map[string]map[string]int) *Ledger {
+	l := New(batch, at, devices)
+	for _, d := range l.devices {
+		for port, n := range portCounts[d.Identity.Mgmt.String()] {
+			l.ports[portKey{d, port}] = n
+		}
+	}
+	l.addressView = true
 	return l
 }
 

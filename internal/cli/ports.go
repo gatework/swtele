@@ -49,14 +49,26 @@ func (f *portFilters) add(cmd *cobra.Command) {
 
 // predicate builds the conjunction of the given filters.
 func (f *portFilters) predicate(cmd *cobra.Command) (query.Port, error) {
+	for _, opt := range []struct {
+		value, key string
+		allowed    []string
+	}{
+		{f.kind, "kind", []string{"crc", "giants", "runts", "discards", "pause"}},
+		{f.mode, "mode", []string{"access", "trunk", "hybrid", "routed"}},
+		{f.role, "role", []string{"edge", "infra", "stack", "unused", "unknown"}},
+	} {
+		if opt.value != "" && !slices.Contains(opt.allowed, opt.value) {
+			return nil, invalid("无效的 --%s %q（可选 %s）", opt.key, opt.value, strings.Join(opt.allowed, "、"))
+		}
+	}
 	var ps []query.Port
 	if f.port != "" {
 		k := swtele.InterfaceKey(f.port)
 		ps = append(ps, func(r query.PortRow) bool { return r.Port.Key() == k })
 	}
 	if f.status != "" {
-		if !slices.Contains([]string{"up", "down", "admin-down", "err-disabled", "stp-down"}, f.status) {
-			return nil, invalid("无效的状态 %q（可选 up、down、admin-down、err-disabled、stp-down）", f.status)
+		if !slices.Contains(strings.Split(portStatuses, "、"), f.status) {
+			return nil, invalid("无效的状态 %q（可选 %s）", f.status, portStatuses)
 		}
 		ps = append(ps, query.Status(f.status))
 	}
@@ -90,11 +102,11 @@ func (f *portFilters) predicate(cmd *cobra.Command) (query.Port, error) {
 	add(f.role != "", query.Role(f.role))
 	add(f.desc != "", query.Desc(f.desc))
 	add(f.vlan > 0, query.VLAN(f.vlan))
-	add(f.macsAbove > 0, query.MACsAbove(f.macsAbove))
+	add(cmd.Flags().Changed("macs-above"), query.MACsAbove(f.macsAbove))
 	add(cmd.Flags().Changed("util-above"), query.UtilAbove(f.utilAbove))
 	add(cmd.Flags().Changed("rate-above"), query.RateAbove(f.rateAbove))
 	add(f.errors, query.Errors())
-	add(f.growing, query.Growing())
+	add(f.growing, func(r query.PortRow) bool { n, ok := query.KindGrowth(r, f.kind); return ok && n > 0 })
 	add(f.halfDuplex, query.HalfDuplex())
 	add(f.noDesc, query.NoDesc())
 	add(f.descMismatch, query.DescMismatch())
@@ -114,17 +126,17 @@ func (a *app) portCmd() *cobra.Command {
 			"  swtele port --role edge --macs-above 5 # 疑似私接交换机的接入口\n" +
 			"  swtele port --no-desc                  # up 但缺描述的端口",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := a.session(cmd, args, f.growing || f.port != "")
+			pred, err := f.predicate(cmd)
 			if err != nil {
 				return err
 			}
-			pred, err := f.predicate(cmd)
+			s, err := a.session(cmd, args, f.growing || f.port != "")
 			if err != nil {
 				return err
 			}
 			all := s.q.Ports(s.devs)
 			rows := query.Filter(all, pred)
-			if f.port != "" && len(rows) == 1 && !a.json {
+			if f.port != "" && len(rows) == 1 && a.human(&o) {
 				return a.printPort(cmd, s, rows[0])
 			}
 			t := &report.Table{Columns: []string{"设备", "端口", "状态", "速率", "模式", "VLAN", "描述", "聚合", "角色", "邻居", "终端", "CRC"}}
@@ -271,12 +283,12 @@ func (a *app) errorsCmd() *cobra.Command {
 			"  swtele errors --growing             # 较上一批次仍在增长\n" +
 			"  swtele errors role=core --kind crc  # 核心设备的 CRC",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := a.session(cmd, args, true)
+			f.errors = f.kind == "" && !f.growing
+			pred, err := f.predicate(cmd)
 			if err != nil {
 				return err
 			}
-			f.errors = f.kind == "" && !f.growing
-			pred, err := f.predicate(cmd)
+			s, err := a.session(cmd, args, true)
 			if err != nil {
 				return err
 			}
@@ -285,11 +297,15 @@ func (a *app) errorsCmd() *cobra.Command {
 			// Up ports first: errors on a dead port are history; then the
 			// growing ones, then the worst share of errored packets.
 			slices.SortStableFunc(rows, func(x, y query.PortRow) int {
-				gx, _ := query.Growth(x)
-				gy, _ := query.Growth(y)
+				gx, _ := query.KindGrowth(x, f.kind)
+				gy, _ := query.KindGrowth(y, f.kind)
 				return cmp.Or(cmp.Compare(boolRank(y.Port.Up()), boolRank(x.Port.Up())), cmp.Compare(gy, gx),
 					cmp.Compare(y.Port.Counters.InboundErrorRate().Or(-1), x.Port.Counters.InboundErrorRate().Or(-1)))
 			})
+			if f.kind != "" {
+				return a.emitCounterKind(&o, s, rows, f.kind, len(all))
+			}
+
 			t := &report.Table{Columns: []string{"设备", "端口", "状态", "CRC", "输入错误", "入包", "错误率", "较上批增长", "描述", "邻居"}}
 			for _, r := range rows {
 				i, grow := r.Port, "-"
@@ -316,4 +332,37 @@ func boolRank(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+var counterNames = map[string]string{"crc": "CRC", "giants": "超长帧", "runts": "短帧", "in_discards": "入向丢弃", "out_discards": "出向丢弃", "in_pause": "入向暂停帧", "out_pause": "出向暂停帧"}
+
+func (a *app) emitCounterKind(o *outFlags, s *session, rows []query.PortRow, kind string, total int) error {
+	type entry struct {
+		query.PortRow
+		Counters []query.CounterReading `json:"counters"`
+	}
+	t := &report.Table{Columns: []string{"设备", "端口", "状态"}}
+	for _, name := range query.CounterNames(kind) {
+		label := counterNames[name]
+		t.Columns = append(t.Columns, label, label+"增长")
+	}
+	data := make([]entry, 0, len(rows))
+	for _, r := range rows {
+		e := entry{r, query.ReadCounters(r, kind)}
+		cells := []string{r.Device.Name(), r.Port.Name, stateText(r.Port, r.Config)}
+		for _, v := range e.Counters {
+			delta := count(v.Delta)
+			if v.Reset {
+				delta = "计数清零或重启"
+			}
+			cells = append(cells, count(v.Total), delta)
+		}
+		t.Add(cells...)
+		data = append(data, e)
+	}
+	notes := []string{matched(len(rows), total, "个端口"), s.dataNote()}
+	if s.v.Prev == nil {
+		notes = append(notes, "提示：没有上一批次，无法判断计数是否仍在增长")
+	}
+	return emitRows(a, o, "端口计数", t, data, notes...)
 }

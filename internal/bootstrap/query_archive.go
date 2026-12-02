@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
@@ -54,6 +55,38 @@ func archiveRead[T any](ctx context.Context, root string, query func(*sqlite.His
 	return value, err
 }
 
+// AddressView replays the verified projection for this file manifest. An
+// unindexed or expired projection lets the caller read the exact file batch.
+func (r *Resources) AddressView(ctx context.Context, m ledger.Manifest, targets []string) (*workflow.View, error) {
+	b, err := archiveRead(ctx, r.Data, func(h *sqlite.History) (workflow.HistoricalBatch, error) {
+		row, _, err := h.SelectBatch(ctx, m.Batch, time.Time{})
+		return row, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !b.Detail {
+		return nil, ledger.ErrNoBatch
+	}
+	l, stored, err := sqlite.LoadAddressBatch(ctx, r.Data, b.Batch, b.At, targets)
+	if err != nil {
+		return nil, err
+	}
+	// Receipts are encoded separately by both stores.
+	file, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	indexed, err := json.Marshal(stored)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(file, indexed) {
+		return nil, errors.New("历史索引与所选台账不一致")
+	}
+	return &workflow.View{Ledger: l, Manifest: stored, Graph: topology.Build(l)}, nil
+}
+
 // SelectBatch selects an explicit publication or the latest one at a cutoff.
 func (a ArchiveReader) SelectBatch(ctx context.Context, batch string, at time.Time) (workflow.HistoricalBatch, bool, error) {
 	rows, err := a.Batches(ctx, time.Time{}, time.Time{})
@@ -76,6 +109,70 @@ func (a ArchiveReader) Lookup(ctx context.Context, id string, ip netip.Addr, mac
 // DeviceEntries reads one reporting device’s archived address table.
 func (a ArchiveReader) DeviceEntries(ctx context.Context, id, device string, dim evidence.Dimension) ([]workflow.AddressEvidence, error) {
 	return a.address(ctx, id, device, dim, netip.Addr{}, swtele.MAC{})
+}
+
+// DeviceTable preserves observation status even when filtering produces no rows.
+func (a ArchiveReader) DeviceTable(ctx context.Context, id, owner string, dim evidence.Dimension, ip netip.Addr, mac swtele.MAC) (workflow.TableEvidence, []workflow.AddressEvidence, error) {
+	var meta workflow.TableEvidence
+	points, err := a.points(ctx)
+	if err != nil {
+		return meta, nil, err
+	}
+	for _, p := range points {
+		if p.ID != id {
+			continue
+		}
+		if p.indexed {
+			rows, err := archiveRead(ctx, a.r.Data, func(h *sqlite.History) ([]workflow.AddressEvidence, error) {
+				var rows []workflow.AddressEvidence
+				var err error
+				meta, rows, err = h.DeviceTable(ctx, id, owner, dim, ip, mac)
+				return rows, err
+			})
+			return meta, rows, err
+		}
+		v, err := a.view(ctx, p)
+		if err != nil {
+			return meta, nil, err
+		}
+		d, err := reporter(v.Ledger, owner)
+		if err != nil {
+			return meta, nil, err
+		}
+		meta = workflow.TableEvidence{Name: d.Name(), DeviceID: d.Identity.Normalize().ID, Mgmt: d.Identity.Mgmt.String(), Batch: id, ObservedAt: d.CollectedAt(dim), Coverage: d.Coverage.Status(dim)}
+		row := workflow.AddressEvidence{Name: meta.Name, DeviceID: meta.DeviceID, Mgmt: meta.Mgmt, Batch: id}
+		return meta, appendModelAddresses([]workflow.AddressEvidence{}, d, row, dim, ip, mac, resolvedMACs(v.Ledger, ip)), nil
+	}
+	return meta, nil, ledger.ErrNoBatch
+}
+
+func reporter(l *ledger.Ledger, owner string) (*swtele.Device, error) {
+	if addr, err := netip.ParseAddr(owner); err == nil {
+		if d := l.ByMgmt(addr); d != nil {
+			return d, nil
+		}
+	}
+	var matches []*swtele.Device
+	for _, d := range l.Devices() {
+		if d.Identity.Normalize().ID == owner {
+			matches = append(matches, d)
+		}
+	}
+	if len(matches) == 0 {
+		for _, d := range l.Devices() {
+			if strings.EqualFold(owner, d.Name()) {
+				matches = append(matches, d)
+			}
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return nil, fmt.Errorf("%w: %s", workflow.ErrNoDevice, owner)
+	case 1:
+		return matches[0], nil
+	default:
+		return nil, fmt.Errorf("设备名称 %q 在批次 %s 中不唯一，请用管理地址", owner, l.Batch)
+	}
 }
 
 // Risks returns the recorded assessments without running current rules.
