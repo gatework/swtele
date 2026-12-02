@@ -34,7 +34,7 @@ func (a *app) historyCmd() *cobra.Command {
 			clk := clock{loc: r.Location}
 			ip, mac := "", ""
 			if a, err := netip.ParseAddr(args[0]); err == nil {
-				ip = a.String()
+				ip = a.Unmap().String()
 			} else if m, err := swtele.ParseMAC(args[0]); err == nil {
 				mac = m.String()
 			} else {
@@ -43,7 +43,7 @@ func (a *app) historyCmd() *cobra.Command {
 			if window.active() {
 				return a.attachmentWindow(cmd, r, window, ip, mac, &o)
 			}
-			recs, err := r.App.History.Find(cmd.Context(), ip, mac)
+			recs, err := r.EndpointRecords(cmd.Context(), a.batch, ip, mac)
 			if err != nil {
 				return err
 			}

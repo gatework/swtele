@@ -16,24 +16,27 @@ import (
 
 // WindowAttachments serves published observations directly. For older indexes it
 // reconstructs the queried observations from retained models without backfilling.
-func (h *History) WindowAttachments(ctx context.Context, ip, mac string, from, to time.Time, replay func(BatchPoint) ([]locate.Sighting, error)) ([]locate.Sighting, error) {
+func (h *History) WindowAttachments(ctx context.Context, ip, mac string, from, to time.Time, replay func(BatchPoint) ([]locate.Sighting, error), files ...PublishedSighting) ([]locate.Sighting, error) {
 	pending, err := h.pendingAttachmentPoints(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if len(pending) == 0 {
+	if len(pending) == 0 && len(files) == 0 {
 		return h.attachments(ctx, ip, mac, from, to)
 	}
 	lo, hi := bounds(from, to)
-	stored, err := scanRows(ctx, h.db, func(row *sql.Rows) (ownedSighting, error) {
-		var s ownedSighting
+	stored, err := scanRows(ctx, h.db, func(row *sql.Rows) (PublishedSighting, error) {
+		var s PublishedSighting
 		var body []byte
-		err := row.Scan(&s.batch, &s.published, &body)
+		var published int64
+		err := row.Scan(&s.Point.ID, &published, &body)
+		s.Point.At = stamp(published)
 		if err == nil {
-			err = json.Unmarshal(body, &s.s)
+			err = json.Unmarshal(body, &s.Sighting)
+			s.Sighting.IP = s.Sighting.IP.Unmap()
 		}
 		return s, storageError("decode window attachment", err)
-	}, `SELECT e.batch,b.at,e.payload FROM hist_endpoint e JOIN hist_batch b ON b.batch=e.batch WHERE e.sampled>=? AND e.sampled<? AND (?='' OR e.ip=?) AND (?='' OR e.mac=?)`, lo, hi, ip, ip, mac, mac)
+	}, `SELECT e.batch,b.at,e.payload FROM hist_endpoint e JOIN hist_batch b ON b.batch=e.batch WHERE e.sampled>=? AND e.sampled<? AND (?='' OR e.ip IN (?,?)) AND (?='' OR e.mac=?)`, lo, hi, ip, ip, mappedIP(ip), mac, mac)
 	if err != nil {
 		return nil, err
 	}
@@ -41,10 +44,10 @@ func (h *History) WindowAttachments(ctx context.Context, ip, mac string, from, t
 	for _, p := range pending {
 		repairing[p.ID] = true
 	}
-	var result []ownedSighting
+	result := slices.Clone(files)
 	for _, row := range stored {
 		// The persistent repair also preserves frozen cross-domain evidence.
-		if !repairing[row.batch] || len(row.s.Associations) > 0 || row.s.Level == "wireless_ap" || row.s.Level == "vpc" {
+		if !repairing[row.Point.ID] || len(row.Sighting.Associations) > 0 || row.Sighting.Level == "wireless_ap" || row.Sighting.Level == "vpc" {
 			result = append(result, row)
 		}
 	}
@@ -55,33 +58,27 @@ func (h *History) WindowAttachments(ctx context.Context, ip, mac string, from, t
 		}
 		for _, s := range obs {
 			at := s.ObservedAt.UnixNano()
-			if at >= lo && at < hi && (ip == "" || s.IP.String() == ip) && (mac == "" || s.MAC.String() == mac) {
-				result = append(result, ownedSighting{s: s, batch: p.ID, published: p.At.UnixNano()})
+			if at >= lo && at < hi && (ip == "" || s.IP.Unmap().String() == ip) && (mac == "" || s.MAC.String() == mac) {
+				result = append(result, PublishedSighting{Sighting: s, Point: p})
 			}
 		}
 	}
-	return orderedSightings(result), nil
+	return OrderedAttachments(result), nil
 }
 
-type ownedSighting struct {
-	s         locate.Sighting
-	batch     string
-	published int64
-}
-
-// Match the SQLite observation key. When publications share an observation,
+// OrderedAttachments deduplicates by the SQLite observation key. When publications share an observation,
 // the earliest publication owns it. A frozen row wins a tie with its repair.
-func orderedSightings(rows []ownedSighting) []locate.Sighting {
+func OrderedAttachments(rows []PublishedSighting) []locate.Sighting {
 	compareKey := func(a, b locate.Sighting) int {
 		return cmp.Or(a.ObservedAt.Compare(b.ObservedAt), cmp.Compare(a.IP.String(), b.IP.String()), cmp.Compare(a.MAC.String(), b.MAC.String()), cmp.Compare(a.Mgmt, b.Mgmt), cmp.Compare(a.Port, b.Port), cmp.Compare(a.Site, b.Site), cmp.Compare(a.VRF, b.VRF), cmp.Compare(a.VLAN, b.VLAN), cmp.Compare(a.DeviceID, b.DeviceID))
 	}
-	slices.SortStableFunc(rows, func(a, b ownedSighting) int {
-		return cmp.Or(compareKey(a.s, b.s), cmp.Compare(a.published, b.published), cmp.Compare(a.batch, b.batch))
+	slices.SortStableFunc(rows, func(a, b PublishedSighting) int {
+		return cmp.Or(compareKey(a.Sighting, b.Sighting), a.Point.At.Compare(b.Point.At), cmp.Compare(a.Point.ID, b.Point.ID))
 	})
-	rows = slices.CompactFunc(rows, func(a, b ownedSighting) bool { return compareKey(a.s, b.s) == 0 })
+	rows = slices.CompactFunc(rows, func(a, b PublishedSighting) bool { return compareKey(a.Sighting, b.Sighting) == 0 })
 	out := make([]locate.Sighting, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, r.s)
+		out = append(out, r.Sighting)
 	}
 	return out
 }
@@ -94,8 +91,8 @@ func (h *History) pendingAttachmentPoints(ctx context.Context) ([]BatchPoint, er
 	query := "SELECT b.batch,b.at FROM hist_batch b WHERE b.detail=1"
 	var args []any
 	if indexed {
-		query += " AND NOT EXISTS (SELECT 1 FROM hist_endpoint_revision e WHERE e.batch=b.batch AND e.revision>=?)"
 		args = append(args, endpointRevision)
+		query += " AND " + pendingEndpointProjection
 	}
 	return scanRows(ctx, h.db, func(row *sql.Rows) (BatchPoint, error) {
 		p := BatchPoint{Detail: true, legacy: true}

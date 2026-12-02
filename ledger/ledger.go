@@ -79,14 +79,15 @@ type Ledger struct {
 	At      time.Time
 	devices []*swtele.Device
 
-	byMgmt     map[netip.Addr]*swtele.Device
-	identities neighborIdentities
-	scope      *neighborIdentities // complete fleet identity evidence for a restricted view
-	arp        map[netip.Addr][]ARPRef
-	arpMAC     map[swtele.MAC][]ARPRef
-	macs       map[swtele.MAC][]MACRef
-	ports      map[portKey]int // distinct local forwarding MACs per port
-	router     map[*swtele.Device]bool
+	byMgmt      map[netip.Addr]*swtele.Device
+	identities  neighborIdentities
+	scope       *neighborIdentities // complete fleet identity evidence for a restricted view
+	arp         map[netip.Addr][]ARPRef
+	arpMAC      map[swtele.MAC][]ARPRef
+	macs        map[swtele.MAC][]MACRef
+	addressView bool
+	ports       map[portKey]int // distinct local forwarding MACs per port
+	router      map[*swtele.Device]bool
 	// gateway are the devices other devices use as their default gateway.
 	gateway map[*swtele.Device]bool
 }
@@ -126,6 +127,19 @@ func newLedger(batch string, at time.Time, devices []*swtele.Device, scope *neig
 	}
 	l.findRouters()
 	l.enrichModels()
+	return l
+}
+
+// NewAddressView builds a ledger containing only the requested address rows,
+// with the true distinct MAC counts of their ports in the full forwarding table.
+func NewAddressView(batch string, at time.Time, devices []*swtele.Device, portCounts map[string]map[string]int) *Ledger {
+	l := New(batch, at, devices)
+	for _, d := range l.devices {
+		for port, n := range portCounts[d.Identity.Mgmt.String()] {
+			l.ports[portKey{d, port}] = n
+		}
+	}
+	l.addressView = true
 	return l
 }
 
@@ -209,7 +223,7 @@ func (l *Ledger) Remote(n swtele.Neighbor) *swtele.Device {
 func (l *Ledger) Owner(mac swtele.MAC) *swtele.Device { return l.identities.macs[mac].unique() }
 
 // ARP returns every ARP entry for ip across the fleet.
-func (l *Ledger) ARP(ip netip.Addr) []ARPRef { return slices.Clone(l.arp[ip]) }
+func (l *Ledger) ARP(ip netip.Addr) []ARPRef { return slices.Clone(l.arp[ip.Unmap()]) }
 
 // ARPByMAC returns every ARP entry resolving to mac.
 func (l *Ledger) ARPByMAC(mac swtele.MAC) []ARPRef { return slices.Clone(l.arpMAC[mac]) }
@@ -368,6 +382,7 @@ func (l *Ledger) index(d *swtele.Device) {
 		}
 	}
 	for _, e := range d.L3.ARP {
+		e.IP = e.IP.Unmap()
 		ref := ARPRef{Device: d, Entry: e}
 		l.arp[e.IP] = append(l.arp[e.IP], ref)
 		if !e.MAC.IsZero() {

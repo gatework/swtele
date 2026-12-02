@@ -1,6 +1,7 @@
 package locate
 
 import (
+	"net/netip"
 	"slices"
 	"time"
 
@@ -52,11 +53,17 @@ type EndpointKey struct {
 
 // Key identifies the scoped endpoint observed here.
 func (s Sighting) Key() EndpointKey {
-	return EndpointKey{s.IP.String(), s.MAC.String(), s.Site, s.VRF, s.VLAN}
+	return EndpointKey{s.IP.Unmap().String(), s.MAC.String(), s.Site, s.VRF, s.VLAN}
 }
 
 // Key identifies the scoped endpoint represented by this retained record.
-func (r *Record) Key() EndpointKey { return EndpointKey{r.IP, r.MAC, r.Site, r.VRF, r.Place.VLAN} }
+func (r *Record) Key() EndpointKey {
+	ip := r.IP
+	if a, err := netip.ParseAddr(ip); err == nil {
+		ip = a.Unmap().String()
+	}
+	return EndpointKey{ip, r.MAC, r.Site, r.VRF, r.Place.VLAN}
+}
 
 // Observe merges one time-ordered observation. Only two consecutive unique
 // attachments can establish a move. Alternative members are retained together.
@@ -71,7 +78,7 @@ func (r *Record) Observe(s Sighting, batch string) bool {
 	}
 	moved := false
 	if r.Last.IsZero() {
-		r.First, r.Site, r.VRF, r.IP, r.MAC = s.ObservedAt, s.Site, s.VRF, s.IP.String(), s.MAC.String()
+		r.First, r.Site, r.VRF, r.IP, r.MAC = s.ObservedAt, s.Site, s.VRF, s.IP.Unmap().String(), s.MAC.String()
 	} else {
 		known, same := r.Place.sameAttachment(p)
 		if known {

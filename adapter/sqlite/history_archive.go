@@ -173,7 +173,12 @@ func writeAnalysis(ctx context.Context, tx *sql.Tx, p workflow.ArchiveBatch) err
 }
 
 // Bump this revision when the deterministic endpoint projection changes.
-const endpointRevision = 3
+const endpointRevision = 4
+
+// The schema-1 writer already included external and ambiguous attachments at
+// revision 3. The file-schema-3 writer used the same marker for wired-only rows.
+const pendingEndpointProjection = `NOT EXISTS (SELECT 1 FROM hist_endpoint_revision e WHERE e.batch=b.batch
+	AND (e.revision>=? OR (e.revision=3 AND coalesce(json_extract(CAST(b.manifest AS TEXT),'$.schema'),0)<3)))`
 
 // PendingEndpoints lists repairable publications in sampling order.
 func (h *History) PendingEndpoints(ctx context.Context) ([]string, error) {
@@ -181,14 +186,14 @@ func (h *History) PendingEndpoints(ctx context.Context) ([]string, error) {
 		var batch string
 		err := rows.Scan(&batch)
 		return batch, storageError("read pending endpoint index", err)
-	}, "SELECT b.batch FROM hist_batch b LEFT JOIN hist_endpoint_revision e ON e.batch=b.batch WHERE b.detail=1 AND coalesce(e.revision,0)<? ORDER BY b.at,b.batch", endpointRevision)
+	}, "SELECT b.batch FROM hist_batch b WHERE b.detail=1 AND "+pendingEndpointProjection+" ORDER BY b.at,b.batch", endpointRevision)
 }
 
 // RepairEndpoints atomically replaces an obsolete projection for a retained batch.
 func (h *History) RepairEndpoints(ctx context.Context, batch string, rows []locate.Sighting) error {
 	return h.transaction(ctx, false, func(tx *sql.Tx) error {
 		var pending bool
-		err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hist_batch b LEFT JOIN hist_endpoint_revision e ON e.batch=b.batch WHERE b.batch=? AND b.detail=1 AND coalesce(e.revision,0)<?)", batch, endpointRevision).Scan(&pending)
+		err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hist_batch b WHERE b.batch=? AND b.detail=1 AND "+pendingEndpointProjection+")", batch, endpointRevision).Scan(&pending)
 		if err != nil || !pending {
 			return storageError("check endpoint revision", err)
 		}
@@ -212,6 +217,7 @@ func writeEndpoints(ctx context.Context, tx *sql.Tx, batch string, rows []locate
 			FROM hist_batch incoming, hist_batch owner
 			WHERE incoming.batch=excluded.batch AND owner.batch=hist_endpoint.batch)`
 	for _, s := range rows {
+		s.IP = s.IP.Unmap()
 		b, err := json.Marshal(s)
 		if err != nil {
 			return storageError("insert endpoint", err)
@@ -307,7 +313,7 @@ func addr(a netip.Addr) any {
 	if !a.IsValid() {
 		return nil
 	}
-	return a.String()
+	return a.Unmap().String()
 }
 func nanos(t time.Time) any {
 	if t.IsZero() {

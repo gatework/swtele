@@ -73,7 +73,7 @@ func (a *app) accessView(cmd *cobra.Command, f locationFilter, targets ...string
 	var at time.Time
 	var err error
 	if f.at == "" {
-		s, err = a.session(cmd, nil, false)
+		s, err = a.querySession(cmd, nil, false, targets)
 	} else {
 		spec := a.refresh[cmd]
 		if a.batch != "" || spec != nil && (spec.live || spec.collect) {
@@ -85,7 +85,7 @@ func (a *app) accessView(cmd *cobra.Command, f locationFilter, targets ...string
 		}
 		at, err = queryTime(f.at, r.Location)
 		if err == nil {
-			s, err = a.accessSession(cmd, r, at)
+			s, err = a.accessSession(cmd, r, at, targets)
 		}
 	}
 	if err != nil {
@@ -106,13 +106,13 @@ func (a *app) bindAccessView(ctx context.Context, s *session, f locationFilter, 
 		return nil, invalid("找不到网络范围 %q，请用 swtele network scope list 查看", f.scope)
 	}
 	var batch string
-	if s.v.Manifest.ExternalDigest != "" {
+	if s.v.Manifest.ExternalDigest != "" || len(s.v.Manifest.ExternalSources) > 0 {
 		batch = s.v.Manifest.Batch
 	}
 	return &accessView{s, manual, batch, f}, nil
 }
-func (a *app) accessSession(cmd *cobra.Command, r *bootstrap.Resources, at time.Time) (*session, error) {
-	view, err := r.HistoricalBatch(cmd.Context(), at)
+func (a *app) accessSession(cmd *cobra.Command, r *bootstrap.Resources, at time.Time, targets []string) (*session, error) {
+	view, err := r.Archive().PathView(cmd.Context(), "", at, targets, false)
 	if err != nil {
 		return nil, friendly(err)
 	}

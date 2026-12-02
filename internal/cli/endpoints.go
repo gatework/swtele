@@ -1,7 +1,8 @@
 package cli
 
 import (
-	"net/netip"
+	"context"
+	"slices"
 	"strconv"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/gatework/netops/report"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/catalog"
 	"github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/query"
 )
@@ -34,17 +36,17 @@ func (f *endpointFilters) add(cmd *cobra.Command) {
 	fl.BoolVar(&f.ipConflict, "ip-conflict", false, flagIPConflict)
 }
 
-func (f *endpointFilters) predicate(now time.Time) (query.Endpoint, error) {
+func (f *endpointFilters) predicate(cmd *cobra.Command) (query.Endpoint, error) {
 	var ps []query.Endpoint
 	if f.vlan > 0 {
 		ps = append(ps, query.OnVLAN(f.vlan))
 	}
 	if f.subnet != "" {
-		p, err := netip.ParsePrefix(f.subnet)
+		p, err := catalog.ParsePrefix(f.subnet)
 		if err != nil {
 			return nil, invalid("无效的网段 %q（形如 192.0.2.0/24）", f.subnet)
 		}
-		ps = append(ps, query.InSubnet(p.Masked()))
+		ps = append(ps, query.InSubnet(p))
 	}
 	if f.oui != "" {
 		ps = append(ps, query.OUIPrefix(f.oui))
@@ -58,23 +60,31 @@ func (f *endpointFilters) predicate(now time.Time) (query.Endpoint, error) {
 	if f.ipConflict {
 		ps = append(ps, query.IPConflict())
 	}
-	if f.movesAbove > 0 {
+	if cmd.Flags().Changed("moves-above") {
 		ps = append(ps, query.MovesAbove(f.movesAbove))
 	}
-	for _, x := range []struct {
-		text string
-		mk   func(time.Duration, time.Time) query.Endpoint
-	}{{f.newSince, query.NewSince}, {f.movedSince, query.MovedSince}} {
-		if x.text == "" {
-			continue
-		}
-		d, err := parseAge(x.text)
-		if err != nil {
-			return nil, err
-		}
-		ps = append(ps, x.mk(d, now))
-	}
 	return query.All(ps...), nil
+}
+
+func (f *endpointFilters) historyPredicate() (func(time.Time) query.Endpoint, error) {
+	newAge, err := parseAge(f.newSince)
+	if err != nil {
+		return nil, err
+	}
+	movedAge, err := parseAge(f.movedSince)
+	if err != nil {
+		return nil, err
+	}
+	return func(at time.Time) query.Endpoint {
+		var ps []query.Endpoint
+		if f.newSince != "" {
+			ps = append(ps, query.NewSince(newAge, at))
+		}
+		if f.movedSince != "" {
+			ps = append(ps, query.MovedSince(movedAge, at))
+		}
+		return query.All(ps...)
+	}, nil
 }
 
 func (a *app) endpointsCmd() *cobra.Command {
@@ -88,36 +98,28 @@ func (a *app) endpointsCmd() *cobra.Command {
 			"  swtele endpoints --new-since 1d          # 一天内首次出现的终端\n" +
 			"  swtele endpoints --ip-conflict           # 同一 IP 有多个 MAC",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			pred, err := f.predicate(cmd)
+			if err != nil {
+				return err
+			}
+			historyFilter, err := f.historyPredicate()
+			if err != nil {
+				return err
+			}
 			s, err := a.session(cmd, args, false)
 			if err != nil {
 				return err
 			}
-			pred, err := f.predicate(s.v.Ledger.At)
+			if s.runtime && (f.newSince != "" || f.movedSince != "" || cmd.Flags().Changed("moves-above")) {
+				return invalid("终端历史筛选需要已保存的批次，请指定 --batch")
+			}
+			all, err := s.endpointRows(cmd.Context())
 			if err != nil {
 				return err
 			}
-			hist, err := s.r.App.History.All(cmd.Context())
-			if err != nil {
-				return err
-			}
-			in := map[string]bool{}
-			for _, d := range s.devs {
-				in[d.Identity.Mgmt.String()] = true
-			}
-			var seen []locate.Sighting
-			for _, x := range s.v.Sightings(locate.Options{TrunkLimit: s.r.Config.TrunkLimit}) {
-				if in[x.Mgmt] {
-					seen = append(seen, x)
-				}
-			}
-			all := s.q.Endpoints(seen, hist, s.r.OUI)
-			rows := query.Filter(all, pred)
-			t := &report.Table{Columns: []string{"IP", "MAC", "厂商", "VLAN", "接入设备", "端口", "端口描述", "结论", "首次出现", "迁移"}}
+			rows := query.Filter(all, query.All(pred, historyFilter(s.v.Ledger.At)))
+			t := &report.Table{Columns: []string{"IP", "MAC", "厂商", "VLAN", "接入设备与端口", "对端", "端口描述", "结论", "首次出现", "迁移"}}
 			for _, r := range rows {
-				vendor := r.Vendor
-				if vendor == "" {
-					vendor = r.MAC.OUI()
-				}
 				first, moves := "-", "-"
 				if r.Record != nil {
 					first = s.clk.time(r.Record.First)
@@ -125,19 +127,82 @@ func (a *app) endpointsCmd() *cobra.Command {
 						moves = strconv.Itoa(n)
 					}
 				}
-				t.Add(r.IP.String(), r.MAC.String(), vendor, vlanNum(r.VLAN), r.Sighting.Device, r.Sighting.Port, portDesc(r.Port),
-					confidenceText[r.Confidence], first, moves)
+				t.Add(r.IP.String(), r.MAC.String(), endpointVendor(r), vlanNum(r.VLAN), attachmentPorts(r.Sighting.Device, r.Sighting.Port, r.Ports), attachmentPeers(r.Peers, r.Associations, r.Level), portDesc(r.Port),
+					locationLevel(r.Level, r.Confidence), first, moves)
 			}
 			notes := []string{matched(len(rows), len(all), "个终端")}
 			if s.r.OUI == nil {
-				notes = append(notes, "未配置 oui_file，厂商列显示 OUI 前缀")
+				notes = append(notes, "未配置 oui_file，全球单播地址显示 OUI 前缀")
 			}
-			return emitRows(a, &o, "终端清单", t, rows, append(notes, s.dataNote())...)
+			return emitProjected(a, &o, "终端清单", t, rows, endpointResult, append(notes, s.dataNote())...)
 		},
 	}
 	f.add(cmd)
 	o.add(cmd, 300)
 	return cmd
+}
+
+func (s *session) endpointRows(ctx context.Context) ([]query.EndpointRow, error) {
+	var hist []locate.Record
+	var err error
+	if !s.runtime {
+		hist, err = s.r.EndpointRecords(ctx, s.v.Manifest.Batch, "", "")
+	}
+	if err != nil {
+		return nil, err
+	}
+	in := map[string]bool{}
+	for _, d := range s.devs {
+		in[d.Identity.Mgmt.String()] = true
+	}
+	var seen []locate.Sighting
+	rowsAtBatch, err := s.r.EndpointObservations(ctx, s.v)
+	if err != nil {
+		return nil, err
+	}
+	for _, x := range rowsAtBatch {
+		if selectedEndpoint(x, in, len(s.devs) == len(s.v.Ledger.Devices())) {
+			seen = append(seen, x)
+		}
+	}
+	return s.q.Endpoints(seen, hist, s.r.OUI), nil
+}
+
+func endpointVendor(r query.EndpointRow) string {
+	if r.MAC.LocallyAdministered() && !r.MAC.Multicast() {
+		return "本地管理地址"
+	}
+	if r.Vendor != "" {
+		return r.Vendor
+	}
+	return dash(r.MAC.OUI())
+}
+
+func selectedEndpoint(s locate.Sighting, hosts map[string]bool, all bool) bool {
+	if s.Mgmt == "" && len(s.Ports) == 0 {
+		return all || slices.ContainsFunc(s.Bindings, func(b locate.Binding) bool { return hosts[b.Mgmt] }) || slices.ContainsFunc(s.Associations, func(e locate.Association) bool { return hosts[e.Device.String()] })
+	}
+	return hosts[s.Mgmt] || slices.ContainsFunc(s.Ports, func(p locate.Port) bool { return hosts[p.Mgmt] })
+}
+
+type endpointDTO struct {
+	locate.Sighting
+	Vendor       string    `json:"vendor,omitempty"`
+	First        time.Time `json:"first,omitzero"`
+	Last         time.Time `json:"last,omitzero"`
+	Moves        int       `json:"moves"`
+	SameIP       int       `json:"same_ip"`
+	BindingCount int       `json:"binding_count"`
+}
+
+func endpointResult(row query.EndpointRow) endpointDTO {
+	result := endpointDTO{Sighting: row.Sighting, Vendor: row.Vendor, SameIP: row.SameIP}
+	result.BindingCount = len(result.Bindings)
+	result.Bindings = nil
+	if row.Record != nil {
+		result.First, result.Last, result.Moves = row.Record.First, row.Record.Last, len(row.Record.Moves)
+	}
+	return result
 }
 
 func vlanNum(v int) string {

@@ -27,7 +27,7 @@ func (a *app) pathCmd() *cobra.Command {
 		Use: "path <源 IP|MAC> <目的 IP|MAC>", Aliases: []string{"路径"}, Short: shortPath, Args: cobra.ExactArgs(2),
 		Example: "  swtele path 192.0.2.10 192.0.2.20\n  swtele path 192.0.2.10 198.51.100.7 --format json",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := a.session(cmd, nil, detail)
+			s, err := a.querySession(cmd, nil, detail, args)
 			if err != nil {
 				return err
 			}

@@ -203,7 +203,7 @@ func roundCoverage(d *swtele.Device, refreshed *ledger.Refreshed, rc *cache.Rece
 	return c
 }
 
-// ProjectArchive freezes risk, differences, and observations against the actual comparison batch.
+// ProjectArchive binds the assessments and differences to their actual comparison batch.
 func ProjectArchive(ctx context.Context, v *View, previous *View, policy assess.Policy, source string, snap metrics.Snapshot) (ArchiveBatch, error) {
 	p := ArchiveBatch{View: v, Snapshot: snap, PolicySource: source}
 	b, err := json.Marshal(policy)
@@ -222,23 +222,5 @@ func ProjectArchive(ctx context.Context, v *View, previous *View, policy assess.
 		p.Changes = delta.Compare(delta.Batch{Ledger: previous.Ledger, Manifest: previous.Manifest}, delta.Batch{Ledger: v.Ledger, Manifest: v.Manifest}, nil, nil).Changes
 	}
 	p.Risks, err = archiveAssess(ctx, v, policy)
-	if err != nil {
-		return p, err
-	}
-	p.Sightings = ArchiveSightings(v)
-	return p, nil
-}
-
-// ArchiveSightings includes observed endpoint timestamps from the current acquisition.
-func ArchiveSightings(v *View) []locate.Sighting {
-	rows := v.Sightings(locate.Options{})
-	return slices.DeleteFunc(rows, func(s locate.Sighting) bool {
-		if s.ObservedAt.IsZero() {
-			return true
-		}
-		if r := v.Manifest.Refreshed; r != nil && s.Mgmt != "" {
-			return !slices.Contains(r.Hosts, s.Mgmt) || len(r.Dims) > 0 && !slices.Contains(r.Dims, swtele.DimMAC)
-		}
-		return false
-	})
+	return p, err
 }

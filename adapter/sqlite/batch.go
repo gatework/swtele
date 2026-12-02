@@ -76,6 +76,19 @@ func BatchAt(ctx context.Context, root string, cutoff time.Time) (BatchPoint, er
 
 // LoadBatch reconstructs a published batch, including tables separated from older SQLite device models.
 func LoadBatch(ctx context.Context, root string, p BatchPoint) (*ledger.Ledger, ledger.Manifest, error) {
+	return loadBatch(ctx, root, p, nil)
+}
+
+// LoadAddressBatch reconstructs topology and routing models with just the address rows
+// needed by a location query. The archived port counts still describe the whole FDB.
+func LoadAddressBatch(ctx context.Context, root string, p BatchPoint, targets []string) (*ledger.Ledger, ledger.Manifest, error) {
+	if len(targets) == 0 {
+		return nil, ledger.Manifest{}, errors.New("sqlite: missing address targets")
+	}
+	return loadBatch(ctx, root, p, targets)
+}
+
+func loadBatch(ctx context.Context, root string, p BatchPoint, targets []string) (*ledger.Ledger, ledger.Manifest, error) {
 	var m ledger.Manifest
 	var l *ledger.Ledger
 	if !p.Detail {
@@ -104,8 +117,10 @@ func LoadBatch(ctx context.Context, root string, p BatchPoint) (*ledger.Ledger, 
 				return fmt.Errorf("sqlite: missing archived member %s", h)
 			}
 		}
+		var counts map[string]map[string]int
 		if p.legacy {
-			if err := restoreAddresses(ctx, tx, p.ID, devs); err != nil {
+			counts, err = loadAddressTables(ctx, tx, p.ID, devs, targets)
+			if err != nil {
 				return err
 			}
 		}
@@ -113,7 +128,11 @@ func LoadBatch(ctx context.Context, root string, p BatchPoint) (*ledger.Ledger, 
 		for _, h := range m.Devices {
 			devices = append(devices, devs[h])
 		}
-		l = ledger.New(m.Batch, m.At, devices)
+		if counts != nil {
+			l = ledger.NewAddressView(m.Batch, m.At, devices, counts)
+		} else {
+			l = ledger.New(m.Batch, m.At, devices)
+		}
 		return nil
 	})
 	if err == nil && l == nil {

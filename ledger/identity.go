@@ -124,7 +124,16 @@ func (l *Ledger) Scope(devices []*swtele.Device, inventory []device.Device) (*Le
 		ids = *l.scope
 	}
 	ids = ids.withInventory(inventory)
-	return newLedger(l.Batch, l.At, devices, &ids), func(n swtele.Neighbor) bool { return ids.remote(n) != nil }
+	sub := newLedger(l.Batch, l.At, devices, &ids)
+	if l.addressView {
+		sub.addressView = true
+		for key := range sub.ports {
+			if d := l.ByMgmt(key.dev.Identity.Mgmt); d != nil {
+				sub.ports[key] = l.ports[portKey{d, key.port}]
+			}
+		}
+	}
+	return sub, func(n swtele.Neighbor) bool { return ids.remote(n) != nil }
 }
 
 func (ids neighborIdentities) withInventory(inventory []device.Device) neighborIdentities {

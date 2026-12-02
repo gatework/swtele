@@ -330,7 +330,8 @@ func (x *Locator) sightings(includeCandidates bool, ip netip.Addr, mac swtele.MA
 	var out []Sighting
 	for _, d := range x.l.Devices() {
 		for _, e := range d.L3.ARP {
-			if ip.IsValid() && e.IP != ip || !mac.IsZero() && e.MAC != mac {
+			e.IP = e.IP.Unmap()
+			if ip.IsValid() && e.IP != ip.Unmap() || !mac.IsZero() && e.MAC != mac {
 				continue
 			}
 			ref := ledger.ARPRef{Device: d, Entry: e}

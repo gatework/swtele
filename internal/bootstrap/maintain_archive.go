@@ -111,30 +111,37 @@ func (r *Resources) backfillPoint(ctx context.Context, h *sqlite.History, p arch
 }
 
 func (r *Resources) repairArchive(ctx context.Context, h *sqlite.History, byID map[string]archivePoint, preview bool, result *workflow.BackfillResult) error {
-	if h != nil {
-		pending, err := h.PendingEndpoints(ctx)
-		if err != nil {
-			return err
+	if h == nil {
+		return nil
+	}
+	pending, err := h.PendingEndpoints(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range pending {
+		if !preview {
+			p, ok := byID[id]
+			if !ok || !p.Detail {
+				continue
+			}
+			v, err := r.Archive().view(ctx, p)
+			if err != nil {
+				return err
+			}
+			if err := h.RestoreAttachmentTimes(ctx, p.ID, v.Ledger); err != nil {
+				return err
+			}
+			sightings, err := r.archiveEndpointRows(ctx, v, "", "", time.Time{})
+			if err != nil {
+				return err
+			}
+			if err := h.RepairEndpoints(ctx, id, sightings); err != nil {
+				return err
+			}
 		}
-		for _, id := range pending {
-			if !preview {
-				p, ok := byID[id]
-				if !ok || !p.Detail {
-					continue
-				}
-				v, err := r.Archive().view(ctx, p)
-				if err != nil {
-					return err
-				}
-				sightings := workflow.ArchiveSightings(v)
-				if err := h.RepairEndpoints(ctx, id, sightings); err != nil {
-					return err
-				}
-			}
-			result.Repaired++
-			if byID[id].file {
-				result.Skipped--
-			}
+		result.Repaired++
+		if byID[id].file {
+			result.Skipped--
 		}
 	}
 	return nil
@@ -196,6 +203,10 @@ func (r *Resources) projectArchive(ctx context.Context, h *sqlite.History, v, pa
 	}
 	snap := metrics.From(v.Ledger.Batch, v.Ledger.At, v.Ledger.Devices())
 	projection, err := workflow.ProjectArchive(ctx, v, parent, r.Policy, source, snap)
+	if err != nil {
+		return err
+	}
+	projection.Sightings, err = r.archiveEndpointRows(ctx, v, "", "", time.Time{})
 	if err != nil {
 		return err
 	}

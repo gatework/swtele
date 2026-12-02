@@ -127,7 +127,7 @@ func (r *Resources) readObservationID(ctx context.Context, batch string, indexed
 		return frozen(nil)
 	}
 	m, err := r.App.Ledgers.Manifest(ctx, batch)
-	if errors.Is(err, ledger.ErrNoBatch) {
+	if errors.Is(err, ledger.ErrNoBatch) || errors.Is(err, ledger.ErrRebuildRequired) {
 		points, err := sqlite.BatchPoints(ctx, r.Data)
 		if err != nil {
 			return err

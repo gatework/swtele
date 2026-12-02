@@ -163,7 +163,7 @@ func (a ArchiveReader) view(ctx context.Context, p archivePoint) (*workflow.View
 	}
 	if p.file {
 		v, err := a.r.App.Open(ctx, p.ID, false)
-		if !errors.Is(err, ledger.ErrNoBatch) {
+		if !errors.Is(err, ledger.ErrNoBatch) && !errors.Is(err, ledger.ErrRebuildRequired) {
 			return v, err
 		}
 	}

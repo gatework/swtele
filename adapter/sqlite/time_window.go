@@ -38,8 +38,9 @@ func (h *History) attachments(ctx context.Context, ip, mac string, from, to time
 			return s, storageError("decode attachment", err)
 		}
 		err := json.Unmarshal(b, &s)
+		s.IP = s.IP.Unmap()
 		return s, storageError("decode attachment", err)
-	}, "SELECT payload FROM hist_endpoint WHERE sampled>=? AND sampled<? AND (?='' OR ip=?) AND (?='' OR mac=?) ORDER BY sampled,ip,mac,host,port", lo, hi, ip, ip, mac, mac)
+	}, "SELECT payload FROM hist_endpoint WHERE sampled>=? AND sampled<? AND (?='' OR ip IN (?,?)) AND (?='' OR mac=?) ORDER BY sampled,ip,mac,host,port", lo, hi, ip, ip, mappedIP(ip), mac, mac)
 }
 
 // Both series queries use the same exact device and canonical port constraints.

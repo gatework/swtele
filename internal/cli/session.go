@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/netip"
 	"slices"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -62,6 +63,7 @@ type session struct {
 }
 
 type queryFreshness struct {
+	Assessment  *ruleCoverage     `json:"assessment,omitempty"`
 	Mode        string            `json:"mode"`
 	Environment string            `json:"environment,omitempty"`
 	Batch       string            `json:"batch,omitempty"`
@@ -75,6 +77,10 @@ func (a *app) writeQuery(result any) error {
 }
 
 func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*session, error) {
+	return a.querySession(cmd, args, withPrev, nil)
+}
+
+func (a *app) querySession(cmd *cobra.Command, args []string, withPrev bool, targets []string) (*session, error) {
 	sel, err := selectDevices(cmd, args)
 	if err != nil {
 		return nil, err
@@ -92,7 +98,7 @@ func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*sessio
 	if r.Environment != nil && a.batch == "" && sp != nil {
 		return a.runtimeSession(cmd, s, sel, sp, withPrev)
 	}
-	v, err := s.openView(cmd, sel, sp != nil && sp.live, a.batch, withPrev, a.json)
+	v, err := s.openView(cmd, sel, sp != nil && sp.live, a.batch, withPrev, a.json, targets)
 	if err != nil {
 		return nil, friendly(err)
 	}
@@ -125,7 +131,10 @@ func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*sessio
 	return s, nil
 }
 
-func (s *session) openView(cmd *cobra.Command, sel selection, live bool, batch string, withPrev, json bool) (*workflow.View, error) {
+func (s *session) openView(cmd *cobra.Command, sel selection, live bool, batch string, withPrev, json bool, targets []string) (*workflow.View, error) {
+	if (len(targets) > 0 || cmd.Name() == "endpoints") && !live {
+		return s.r.Archive().PathView(cmd.Context(), batch, time.Time{}, targets, withPrev)
+	}
 	if s.selected && !live {
 		if scope, whole := indexedSelection(cmd, sel, json); !whole {
 			return s.r.App.OpenSelected(cmd.Context(), batch, withPrev, scope)
