@@ -56,29 +56,6 @@ func (t *tally[T]) sorted() []string {
 	})
 }
 
-// emit preserves each command's released JSON shape. Limits apply to the visible groups.
-func (t *tally[T]) emit(a *app, o *outFlags, title string, table *report.Table, data any, notes ...string) error {
-	if a.outputFormat(o.format) != "json" || o.sort == "" && !o.command.Flags().Changed("limit") {
-		return a.emit(o, title, table, data, notes...)
-	}
-	keys, err := selectedRows(o, table, t.sorted())
-	if err != nil {
-		return err
-	}
-	if _, flat := data.([]T); flat {
-		var rows []T
-		for _, key := range keys {
-			rows = append(rows, t.rows[key]...)
-		}
-		return a.writeQuery(rows)
-	}
-	groups := make(map[string][]T, len(keys))
-	for _, key := range keys {
-		groups[key] = t.rows[key]
-	}
-	return a.writeQuery(groups)
-}
-
 func (a *app) assetOpticsCmd() *cobra.Command {
 	var o outFlags
 	cmd := &cobra.Command{
@@ -95,6 +72,7 @@ func (a *app) assetOpticsCmd() *cobra.Command {
 				tl.add(r, dash(strings.TrimSpace(inv.Vendor)), dash(cmp.Or(inv.PartNumber, inv.ProductID)), dash(inv.Type), speed(r.Port.Speed))
 			}
 			t := &report.Table{Columns: []string{"厂商", "料号", "类型", "端口速率", "数量", "端口 up", "非原厂", "无诊断", "设备数"}}
+			var groups []opticAsset
 			var nonOrig, noDOM int
 			for _, k := range tl.sorted() {
 				key, rs := tl.keys[k], tl.rows[k]
@@ -113,9 +91,10 @@ func (a *app) assetOpticsCmd() *cobra.Command {
 					}
 				}
 				nonOrig, noDOM = nonOrig+no, noDOM+nd
+				groups = append(groups, opticAsset{key[0], key[1], key[2], key[3], len(rs), up, no, nd, len(devs)})
 				t.Add(key[0], key[1], key[2], key[3], strconv.Itoa(len(rs)), strconv.Itoa(up), strconv.Itoa(no), strconv.Itoa(nd), strconv.Itoa(len(devs)))
 			}
-			return tl.emit(a, &o, "光模块资产", t, rows,
+			return emitSummaries(a, &o, "光模块资产", t, groups,
 				fmt.Sprintf("共 %d 个模块、%d 种规格；非原厂 %d，无诊断 %d", len(rows), len(tl.order), nonOrig, noDOM), s.dataNote())
 		},
 	}
@@ -151,10 +130,13 @@ func (a *app) assetSoftwareCmd() *cobra.Command {
 				}
 				tl.add(d, platformText(d.Identity.Platform), dash(d.System.Version), dash(verdicts[d]))
 			}
+			var groups []softwareAsset
 			t := &report.Table{Columns: []string{"平台", "版本", "合规", "设备数", "型号", "示例设备"}}
 			for _, k := range tl.sorted() {
 				key, ds := tl.keys[k], tl.rows[k]
-				t.Add(key[0], key[1], key[2], strconv.Itoa(len(ds)), models(ds), examples(ds))
+				group := softwareAsset{key[0], key[1], key[2], len(ds), models(ds), examples(ds)}
+				groups = append(groups, group)
+				t.Add(group.Platform, group.Version, group.Compliance, strconv.Itoa(group.Devices), group.Models, group.Examples)
 			}
 			n := 0
 			for _, ds := range tl.rows {
@@ -164,7 +146,7 @@ func (a *app) assetSoftwareCmd() *cobra.Command {
 			if s.r.Lifecycle == nil {
 				notes = append(notes, "未配置 lifecycle 策略文件，合规列为空")
 			}
-			return tl.emit(a, &o, "软件版本", t, tl.rows, append(notes, s.dataNote())...)
+			return emitSummaries(a, &o, "软件版本", t, groups, append(notes, s.dataNote())...)
 		},
 	}
 	cmd.Flags().BoolVar(&nonCompliant, "non-compliant", false, flagNonCompliant)
@@ -185,6 +167,7 @@ func (a *app) assetHardwareCmd() *cobra.Command {
 			for _, d := range s.devs {
 				tl.add(d, platformText(d.Identity.Platform), modelText(d))
 			}
+			var groups []hardwareAsset
 			t := &report.Table{Columns: []string{"平台", "型号", "设备数", "版本数", "示例设备"}}
 			for _, k := range tl.sorted() {
 				key, ds := tl.keys[k], tl.rows[k]
@@ -192,9 +175,11 @@ func (a *app) assetHardwareCmd() *cobra.Command {
 				for _, d := range ds {
 					vers[d.System.Version] = true
 				}
-				t.Add(key[0], key[1], strconv.Itoa(len(ds)), strconv.Itoa(len(vers)), examples(ds))
+				group := hardwareAsset{key[0], key[1], len(ds), len(vers), examples(ds)}
+				groups = append(groups, group)
+				t.Add(group.Platform, group.Model, strconv.Itoa(group.Devices), strconv.Itoa(group.Versions), group.Examples)
 			}
-			return tl.emit(a, &o, "硬件型号", t, tl.rows, fmt.Sprintf("共 %d 台设备、%d 种型号", len(s.devs), len(tl.order)), s.dataNote())
+			return emitSummaries(a, &o, "硬件型号", t, groups, fmt.Sprintf("共 %d 台设备、%d 种型号", len(s.devs), len(tl.order)), s.dataNote())
 		},
 	}
 	o.add(cmd, 200)
@@ -225,4 +210,33 @@ func examples(ds []*swtele.Device) string {
 		names = append(names, d.Name())
 	}
 	return strings.Join(names, "、")
+}
+
+type opticAsset struct {
+	Vendor      string `json:"vendor"`
+	Part        string `json:"part"`
+	Type        string `json:"type"`
+	Speed       string `json:"port_speed"`
+	Count       int    `json:"count"`
+	Up          int    `json:"up"`
+	NonOriginal int    `json:"non_original"`
+	NoDOM       int    `json:"no_dom"`
+	Devices     int    `json:"devices"`
+}
+
+type softwareAsset struct {
+	Platform   string `json:"platform"`
+	Version    string `json:"version"`
+	Compliance string `json:"compliance"`
+	Devices    int    `json:"devices"`
+	Models     string `json:"models"`
+	Examples   string `json:"examples"`
+}
+
+type hardwareAsset struct {
+	Platform string `json:"platform"`
+	Model    string `json:"model"`
+	Devices  int    `json:"devices"`
+	Versions int    `json:"versions"`
+	Examples string `json:"examples"`
 }

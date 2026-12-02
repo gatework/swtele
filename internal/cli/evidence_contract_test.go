@@ -101,15 +101,13 @@ func TestReadOnlyLedgerQueryAndRowOrder(t *testing.T) {
 	if len(rows) != 3 || rows[2].Mgmt.String() != "192.0.2.2" {
 		t.Fatal("unlimited descending order lost")
 	}
-	var groups map[string][]swtele.Device
-	payload(t, f.run(t, 0, "assets", "hardware", "--batch", m.Batch, "--sort", "型号", "--desc-order", "--limit", "1", "--json"), &groups)
-	if len(groups) != 1 {
-		t.Fatalf("wrong number of hardware groups: %d", len(groups))
+	var groups []struct {
+		Model   string
+		Devices int
 	}
-	for _, ds := range groups {
-		if len(ds) != 1 || ds[0].System.Model != "model-11" {
-			t.Fatalf("wrong hardware group: %+v", ds)
-		}
+	payload(t, f.run(t, 0, "assets", "hardware", "--batch", m.Batch, "--sort", "型号", "--desc-order", "--limit", "1", "--json"), &groups)
+	if len(groups) != 1 || groups[0].Model != "model-11" || groups[0].Devices != 1 {
+		t.Fatalf("wrong hardware groups: %+v", groups)
 	}
 	dir := filepath.Join(root, "ledger", m.Batch)
 	index := filepath.Join(dir, "metrics-index.json")
