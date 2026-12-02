@@ -12,11 +12,13 @@ import (
 
 	"github.com/spf13/cobra"
 
+	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/report"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/delta"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 )
 
 func (a *app) historyCmd() *cobra.Command {
@@ -24,7 +26,7 @@ func (a *app) historyCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "history <IP|MAC>", Aliases: []string{"轨迹"}, Short: shortHistory, Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			r, err := a.load(cmd.Context())
+			r, err := a.resources(cmd.Context(), true, true)
 			if err != nil {
 				return err
 			}
@@ -60,7 +62,7 @@ func (a *app) historyCmd() *cobra.Command {
 }
 
 var changeText = map[delta.Kind]string{
-	delta.DeviceAdded: "新增设备", delta.DeviceRemoved: "设备消失", delta.PortState: "端口状态", delta.PortSpeed: "端口速率",
+	delta.PortState: "端口状态", delta.PortSpeed: "端口速率",
 	delta.PortDesc: "端口描述", delta.OpticsSwapped: "光模块", delta.Neighbor: "邻居", delta.Peer: "路由邻居",
 	delta.StackRole: "堆叠", delta.Aggregate: "聚合成员", delta.VLAN: "VLAN", delta.Version: "软件版本",
 }
@@ -71,34 +73,44 @@ func (a *app) diffCmd() *cobra.Command {
 	var kinds []string
 	var o outFlags
 	cmd := &cobra.Command{
-		Use: "diff [旧批次] [新批次]", Aliases: []string{"变化"}, Short: shortDiff, Args: cobra.MaximumNArgs(2),
-		Example: "  swtele diff                 # 最新批次与上一批次\n  swtele diff --kind port_state --kind neighbor",
+		Use: "diff [旧批次] [新批次]", Short: shortDiff, Args: cobra.MaximumNArgs(2),
+		Example: "  swtele ledger diff                 # 最新批次与上一批次\n  swtele ledger diff --kind port_state --kind neighbor",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			r, err := a.load(cmd.Context())
+			r, err := a.resources(cmd.Context(), true, true)
 			if err != nil {
 				return err
 			}
-			from, to := "", ""
+			from, to := "", a.batch
 			if len(args) > 0 {
 				from = args[0]
 			}
 			if len(args) > 1 {
+				if to != "" && to != args[1] {
+					return invalid("--batch 与目标批次冲突")
+				}
 				to = args[1]
 			}
-			changes, fromB, toB, err := r.App.Changes(cmd.Context(), from, to)
+			var requested []delta.Kind
+			for _, name := range kinds {
+				kind := delta.Kind(name)
+				if _, ok := changeText[kind]; !ok {
+					return invalid("未知变化类型 %q", name)
+				}
+				requested = append(requested, kind)
+			}
+			sel, err := ncli.DeviceSelector(cmd)
+			if err != nil {
+				return err
+			}
+			result, err := r.App.Changes(cmd.Context(), from, to, requested, sel)
 			if errors.Is(err, workflow.ErrNoPrevious) {
-				return fmt.Errorf("批次 %s 之前没有可比较的批次", toB)
+				return fmt.Errorf("批次 %s 之前没有可比较的批次", result.To)
 			}
 			if err != nil {
 				return friendly(err)
 			}
-			if len(kinds) > 0 {
-				changes = slices.DeleteFunc(changes, func(c delta.Change) bool { return !slices.Contains(kinds, string(c.Kind)) })
-			}
-			if changes == nil {
-				changes = []delta.Change{}
-			}
-			if len(changes) == 0 && a.outputFormat(o.format) == "table" {
+			changes, fromB, toB := result.Changes, result.From, result.To
+			if len(result.Gaps) == 0 && len(changes) == 0 && a.outputFormat(o.format) == "table" {
 				fmt.Fprintf(a.out(), "%s → %s：无变化\n", fromB, toB)
 				return nil
 			}
@@ -108,24 +120,49 @@ func (a *app) diffCmd() *cobra.Command {
 				byKind[c.Kind]++
 				t.Add(c.Device, changeText[c.Kind], opText[string(c.Op)], dash(c.Key), dash(c.Before), dash(c.After))
 			}
+			for _, g := range result.Gaps {
+				t.Add(g.Mgmt, cmp.Or(changeText[g.Kind], string(g.Dimension)), "不可比较", strings.TrimSpace(g.Key+" "+gapText(g.Reason)), g.Batch, "")
+				a.readErr = errors.New("批次存在不可比较的观测")
+			}
 			var sum []string
 			for _, k := range slices.SortedFunc(maps.Keys(byKind), func(x, y delta.Kind) int { return cmp.Compare(byKind[y], byKind[x]) }) {
 				sum = append(sum, fmt.Sprintf("%s %d", changeText[k], byKind[k]))
 			}
-			return a.emit(&o, "批次变化", t, changes, fmt.Sprintf("%s → %s：共 %d 处变化（%s）", fromB, toB, len(changes), strings.Join(sum, "，")))
+			return a.emit(&o, "批次变化", t, result, fmt.Sprintf("%s → %s：共 %d 处变化（%s）", fromB, toB, len(changes), strings.Join(sum, "，")))
 		},
 	}
 	cmd.Flags().StringSliceVar(&kinds, "kind", nil, flagChangeKind)
 	o.add(cmd, 300)
-	return cmd
+	return selectable(cmd)
+}
+
+func gapText(reason string) string {
+	switch reason {
+	case "out_of_scope":
+		return "未纳入本次范围"
+	case "observation_failed", "failed":
+		return "观测失败"
+	case "identity_changed":
+		return "设备身份或配置视图已变更"
+	case "unsupported":
+		return "平台不支持"
+	case "partial":
+		return "观测不完整"
+	case "not_requested":
+		return "未采集该维度"
+	case "missing_sample":
+		return "缺少该项测量"
+	default:
+		return "缺少可比较的观测"
+	}
 }
 
 func (a *app) batchesCmd() *cobra.Command {
 	var o outFlags
 	cmd := &cobra.Command{
-		Use: "batches", Aliases: []string{"批次"}, Short: shortBatches, Args: cobra.NoArgs,
+		Use: "list", Short: shortBatches, Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			r, err := a.load(cmd.Context())
+			r, err := a.resources(cmd.Context(), true, true)
 			if err != nil {
 				return err
 			}
@@ -134,18 +171,27 @@ func (a *app) batchesCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			latest, _ := r.App.Ledgers.Latest(cmd.Context())
-			t := &report.Table{Columns: []string{"批次", "时间", "设备", "来源", "最新"}}
-			var data []any
+			latest, err := r.App.Ledgers.Latest(cmd.Context())
+			if err != nil && !errors.Is(err, ledger.ErrNoBatch) {
+				return err
+			}
+			t := &report.Table{Columns: []string{"批次", "时间", "设备", "物理端口（up/总数）", "失败", "来源", "最新"}}
+			data := []ledger.Summary{}
 			for _, b := range slices.Backward(list) {
 				m, err := r.App.Ledgers.Manifest(cmd.Context(), b)
 				if err != nil {
+					if cmd.Context().Err() != nil {
+						return err
+					}
+					data = append(data, ledger.Summary{Batch: b, At: m.At, Latest: b == latest, Error: err.Error()})
+					t.Add(b, clk.time(m.At), "-", "-", "-", err.Error(), "-")
+					a.readErr = errors.Join(a.readErr, err)
 					continue
 				}
 				src := dash(m.Source)
 				switch {
-				case m.ReplayedFrom != "":
-					src = "重放自 " + m.ReplayedFrom
+				case m.SnapshotID != "":
+					src = m.SnapshotID
 				case m.Parent != "":
 					src = "派生自 " + m.Parent
 				}
@@ -153,8 +199,9 @@ func (a *app) batchesCmd() *cobra.Command {
 				if b == latest {
 					mark = "是"
 				}
-				t.Add(b, clk.time(m.At), strconv.Itoa(len(m.Devices)), src, mark)
-				data = append(data, m)
+				s := m.Summary(latest)
+				t.Add(b, clk.time(m.At), strconv.Itoa(s.Devices), fmt.Sprintf("%d/%d", s.PortsUp, s.Ports), strconv.Itoa(s.Failed), src, mark)
+				data = append(data, s)
 			}
 			return a.emit(&o, "台账批次", t, data, "时间均为 "+clk.zone())
 		},

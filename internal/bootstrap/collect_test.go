@@ -27,6 +27,7 @@ import (
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/vendors"
 )
 
@@ -209,7 +210,7 @@ func TestRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.Import(t.Context(), seed, nil, device.Selector{}); err != nil {
+	if _, err := app.Build(t.Context(), seed, nil, device.Selector{}, ledger.Manifest{}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := app.Open(t.Context(), "", false)

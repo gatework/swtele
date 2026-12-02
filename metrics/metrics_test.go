@@ -13,6 +13,9 @@ import (
 
 func snap(batch string, at time.Time, crc uint64, rx, cpu float64) metrics.Snapshot {
 	d := swtele.New(device.Device{Name: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+	d.Collect(swtele.DimCounters, at)
+	d.Collect(swtele.DimOptics, at)
+	d.Collect(swtele.DimCPU, at)
 	i := d.Interfaces.Ensure("GE1/0/1")
 	i.Kind, i.Oper = swtele.KindPhysical, swtele.StateUp
 	i.Counters.CRC = swtele.Some(crc)

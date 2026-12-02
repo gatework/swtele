@@ -1,0 +1,207 @@
+{
+  "candidate": "v0.9.0",
+  "reference": "v0.8.0",
+  "verified_on": "2026-12-02",
+  "method": {
+    "platform": "darwin/arm64",
+    "go": "go1.27.4",
+    "candidate_dependencies": "parent go.work",
+    "reference_dependencies": "v0.8.0 go.mod",
+    "benchmark": "Five alternating pairs. Each query used a fresh process and the same immutable runtime input. The operating system page cache was left warm.",
+    "measurements": "Median wall seconds and median process maximum RSS in MiB, from macOS /usr/bin/time -lp.",
+    "queries": {
+      "ledger_list": "ledger list --json",
+      "single_software": "assets software --select ID --batch B --limit 0 --format csv",
+      "single_device": "device --select ID --batch B --json",
+      "fleet_software": "assets software --batch B --limit 0 --format csv"
+    },
+    "correctness": "Checked the selected identity, ledger provenance, and software counts by platform, version, and compliance for every invocation.",
+    "device_file_reads": "Separate builds counted calls to the normal device JSON reader using go build -overlay. Topology reports from both binaries matched row for row."
+  },
+  "private_corpus": {
+    "devices": 830,
+    "vendors": 6,
+    "command_outputs": 20171,
+    "classified_command_failures": 1687,
+    "unknown_outputs": 0,
+    "unparsed_lines": 0,
+    "confirmed_links": 1413
+  },
+  "runtime_import": {
+    "matched": 822,
+    "skipped": 8,
+    "partial": 739,
+    "available": 83
+  },
+  "offline_build": {
+    "decoded": 822,
+    "partial": 739,
+    "unsupported": 0,
+    "failed": 0,
+    "ports": 44672,
+    "ports_up": 10373,
+    "exit": 1,
+    "wall_s": 10.83,
+    "peak_rss_mib": 1004.0
+  },
+  "release_directory_import": {
+    "decoded": 822,
+    "exit": 0,
+    "wall_s": 17.36,
+    "peak_rss_mib": 1036.6
+  },
+  "benchmarks": {
+    "ledger_list": {
+      "v0.8.0": {
+        "runs": 5,
+        "wall_s_median": 0.01,
+        "peak_rss_mib_median": 26.0,
+        "exit_codes": [
+          0
+        ]
+      },
+      "candidate": {
+        "runs": 5,
+        "wall_s_median": 0.02,
+        "peak_rss_mib_median": 30.8,
+        "exit_codes": [
+          0
+        ]
+      }
+    },
+    "single_software": {
+      "v0.8.0": {
+        "runs": 5,
+        "wall_s_median": 1.62,
+        "peak_rss_mib_median": 598.7,
+        "exit_codes": [
+          0
+        ]
+      },
+      "candidate": {
+        "runs": 5,
+        "wall_s_median": 0.02,
+        "peak_rss_mib_median": 33.5,
+        "exit_codes": [
+          0
+        ]
+      }
+    },
+    "fleet_software": {
+      "v0.8.0": {
+        "runs": 5,
+        "wall_s_median": 1.59,
+        "peak_rss_mib_median": 599.6,
+        "exit_codes": [
+          0
+        ]
+      },
+      "candidate": {
+        "runs": 5,
+        "wall_s_median": 1.69,
+        "peak_rss_mib_median": 585.6,
+        "exit_codes": [
+          0
+        ]
+      }
+    },
+    "single_device": {
+      "v0.8.0": {
+        "runs": 5,
+        "wall_s_median": 1.6,
+        "peak_rss_mib_median": 598.6,
+        "exit_codes": [
+          0
+        ]
+      },
+      "candidate": {
+        "runs": 5,
+        "wall_s_median": 0.02,
+        "peak_rss_mib_median": 34.3,
+        "exit_codes": [
+          0
+        ]
+      }
+    }
+  },
+  "device_file_reads": {
+    "ledger_list": {
+      "v0.8.0": 0,
+      "candidate": 0
+    },
+    "single_software": {
+      "v0.8.0": 822,
+      "candidate": 1
+    },
+    "single_device": {
+      "v0.8.0": 822,
+      "candidate": 1
+    },
+    "direct_topology": {
+      "v0.8.0": 822,
+      "candidate": 4
+    },
+    "one_hop_topology": {
+      "v0.8.0": 822,
+      "candidate": 27
+    },
+    "fleet_software": {
+      "v0.8.0": 822,
+      "candidate": 822
+    }
+  },
+  "real_query_results": {
+    "direct_topology_rows": 3,
+    "one_hop_topology_rows": 49,
+    "same_batch_port_state": {
+      "changes": 0,
+      "gaps": 0,
+      "exit": 0
+    }
+  },
+  "integration": {
+    "workspace_gate": "passed",
+    "architecture_packages": 28,
+    "architecture_rules": 17,
+    "lint_issues": 0,
+    "reported_vulnerabilities": 0,
+    "cross_builds": [
+      "darwin/arm64",
+      "linux/amd64"
+    ],
+    "snapshot_replay": {
+      "runtime_missing": "failed member",
+      "configuration_missing": "partial with runtime preserved",
+      "configuration_unsupported": "partial with runtime preserved",
+      "rewritten_body_and_sidecar": "rejected, previous latest preserved",
+      "source_directories_removed": "runtime and configuration replay succeeded"
+    },
+    "comparison": {
+      "selected_or_failed_round": "attributed to the affected batch",
+      "missing_optical_lane": "indeterminate in both directions",
+      "missing_port_measurement": "indeterminate in both directions"
+    },
+    "cli": {
+      "analysis_reference": "--batch",
+      "ledger_build_reference": "--snapshot",
+      "retired_option_usage_exit": 2,
+      "release_exit_codes": {
+        "invalid_runtime": 2,
+        "invalid_configuration": 2,
+        "unavailable_runtime": 1,
+        "missing_import_source": 2,
+        "invalid_shared_show": 2
+      }
+    },
+    "standalone_release_gate": {
+      "command": "make check",
+      "GOWORK": "off",
+      "result": "passed",
+      "dependencies": {
+        "expect": "v0.6.0",
+        "net-connector": "v0.17.0",
+        "netops": "v0.18.1"
+      }
+    }
+  }
+}

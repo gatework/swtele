@@ -24,16 +24,6 @@ func observationFrom(observation cache.DimensionReceipt, source cache.Source) ca
 	return observation
 }
 
-func storedFailure(rc *cache.Receipt) cache.Receipt {
-	out := *rc
-	out.Source = cache.SourceUnavailable
-	out.Dimensions = slices.Clone(rc.Dimensions)
-	for i, dim := range rc.Dimensions {
-		out.Dimensions[i] = observationFrom(dim, cache.SourceStored)
-	}
-	return out
-}
-
 // refreshAcquisition keeps the current query and the combined historical
 // model separate. A command may also supply a dimension outside the request.
 func (a *App) refreshAcquisition(full, current *swtele.Device, previous map[evidence.Dimension]cache.DimensionReceipt, attempt *cache.Receipt, combined, fresh capture.Capture) {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 )
 
 func TestRefreshVerifiesNumberedParentInput(t *testing.T) {
@@ -38,7 +39,7 @@ func TestRefreshVerifiesNumberedParentInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.app.Import(ctx, src, nil, device.Selector{}); err != nil {
+	if _, err := f.app.Build(ctx, src, nil, device.Selector{}, ledger.Manifest{}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := f.app.Open(ctx, "", false)

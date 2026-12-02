@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,7 +36,7 @@ var ErrNoBatch = ledger.ErrNoBatch
 // largest part.
 const deviceLimit = 256 << 20
 
-// manifestLimit includes one short input fingerprint per device.
+// manifestLimit bounds the fleet index, neighbor claims and input fingerprints.
 const manifestLimit = 16 << 20
 
 // Store is the ledger area of the data directory.
@@ -106,13 +107,12 @@ func (s *Store) Previous(batch string) (string, error) {
 
 // Load reads a batch ("" for the latest) into a ledger.
 func (s *Store) Load(ctx context.Context, batch string) (*ledger.Ledger, ledger.Manifest, error) {
-	lock, err := s.lockPublished(ctx)
-	if err != nil {
-		return nil, ledger.Manifest{}, err
-	}
-	// Hold through the device reads: retention can unlink the entire batch.
-	defer lock.Close()
-	return s.loadBatch(ctx, batch)
+	return s.load(ctx, batch, nil)
+}
+
+// LoadSelected reads only selected device observations and any requested direct peers.
+func (s *Store) LoadSelected(ctx context.Context, batch string, sel ledger.Selection) (*ledger.Ledger, ledger.Manifest, error) {
+	return s.load(ctx, batch, &sel)
 }
 
 // Prune removes the oldest batches beyond keep (keep <= 0 keeps all) and
@@ -170,6 +170,16 @@ func (s *Store) SaveDerived(ctx context.Context, parent ledger.Manifest, at time
 	return s.Publish(ctx, parent.Batch, m, fresh, nil)
 }
 
+func (s *Store) load(ctx context.Context, batch string, sel *ledger.Selection) (*ledger.Ledger, ledger.Manifest, error) {
+	lock, err := s.lockPublished(ctx)
+	if err != nil {
+		return nil, ledger.Manifest{}, err
+	}
+	// Hold through the device reads: retention can unlink the entire batch.
+	defer lock.Close()
+	return s.loadBatch(ctx, batch, sel)
+}
+
 // lockPublished serializes a named read or cache migration with the commit
 // point. Callers already holding the writer lock use the read helpers directly.
 func (s *Store) lockPublished(ctx context.Context) (io.Closer, error) {
@@ -184,7 +194,7 @@ func (s *Store) lockPublished(ctx context.Context) (io.Closer, error) {
 	return lock, nil
 }
 
-func (s *Store) loadBatch(ctx context.Context, batch string) (*ledger.Ledger, ledger.Manifest, error) {
+func (s *Store) loadBatch(ctx context.Context, batch string, sel *ledger.Selection) (*ledger.Ledger, ledger.Manifest, error) {
 	if batch == "" {
 		var err error
 		if batch, err = s.readLatest(ctx); err != nil {
@@ -198,31 +208,49 @@ func (s *Store) loadBatch(ctx context.Context, batch string) (*ledger.Ledger, le
 	if err := s.readReceipts(ctx, batch, &m); err != nil {
 		return nil, ledger.Manifest{}, err
 	}
-	legacy, err := s.legacyAcquisition(ctx, m)
-	if err != nil {
-		return nil, ledger.Manifest{}, err
+	hosts := m.Devices
+	if sel != nil {
+		hosts = m.ReadHosts(*sel)
 	}
-	devs := make([]*swtele.Device, 0, len(m.Devices))
-	for _, f := range m.Devices {
+	devs := make([]*swtele.Device, 0, len(hosts))
+	for _, f := range hosts {
 		d := &swtele.Device{}
 		if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/devices/"+f+".json", deviceLimit, d); err != nil {
 			return nil, ledger.Manifest{}, fmt.Errorf("store: %w", err)
 		}
-		if obs, ok := legacy[f]; ok {
-			obs.apply(d)
+		if d.Identity.Mgmt.String() != f {
+			return nil, ledger.Manifest{}, fmt.Errorf("store: device identity mismatch in %s/%s", batch, f)
 		}
 		devs = append(devs, d)
+	}
+	if sel != nil {
+		return m.IndexedLedger(devs), m, nil
 	}
 	return ledger.New(m.Batch, m.At, devs), m, nil
 }
 
 func (s *Store) readManifest(ctx context.Context, batch string) (ledger.Manifest, error) {
 	var m ledger.Manifest
+	if batch == "" || batch != filepath.Base(batch) || strings.HasPrefix(batch, ".") {
+		return m, fmt.Errorf("store: invalid batch %q", batch)
+	}
 	if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/manifest.json", manifestLimit, &m); err != nil {
 		if errors.Is(err, nstore.ErrNotFound) {
 			return m, fmt.Errorf("%w: %s", ErrNoBatch, batch)
 		}
 		return m, fmt.Errorf("store: %w", err)
+	}
+	if m.Schema != swtele.Schema {
+		return m, fmt.Errorf("%w: %s (schema %d)", ledger.ErrRebuildRequired, batch, m.Schema)
+	}
+	if m.Batch != batch || m.Index == nil || len(m.Devices) != len(m.Index) || m.Totals.Devices != len(m.Devices) {
+		return m, fmt.Errorf("store: invalid device index in %s", batch)
+	}
+	for i, h := range m.Devices {
+		ip, err := netip.ParseAddr(h)
+		if err != nil || m.Index[h].Identity.Mgmt != ip || (i > 0 && m.Devices[i-1] >= h) {
+			return m, fmt.Errorf("store: invalid indexed device %q in %s", h, batch)
+		}
 	}
 	return m, nil
 }

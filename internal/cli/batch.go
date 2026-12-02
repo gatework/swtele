@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"path/filepath"
+
 	"strconv"
 
 	ncli "github.com/gatework/netops/cli"
@@ -15,8 +15,9 @@ import (
 	"github.com/gatework/netops/report"
 
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/internal/bootstrap"
+
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/topology"
 )
 
@@ -28,40 +29,57 @@ func (a *app) publishedError(err error, result, freshness any) error {
 	return err
 }
 
-func (a *app) importCmd() *cobra.Command {
-	var configs string
-	cmd := &cobra.Command{
-		Use: "import <快照目录>", Aliases: []string{"导入"}, Short: shortImport, Args: cobra.ExactArgs(1),
-		Example: "  swtele import ~/Documents/Snapshots/devices --configs ~/Documents/2026-10-14",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			r, err := a.load(cmd.Context())
+func (a *app) buildCmd() *cobra.Command {
+	var snapshotID, configs string
+	cmd := &cobra.Command{Use: "build --snapshot ID", Short: "从环境的固定运行态快照生成台账批次",
+		Args: cobra.MatchAll(cobra.NoArgs, func(cmd *cobra.Command, _ []string) error {
+			return a.validateLedgerSources(snapshotID, configs, cmd.Flags().Changed("config-snapshot"))
+		}),
+		Example: "  swtele ledger build --snapshot ID --select site=hq",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			r, err := a.resources(cmd.Context(), true, true)
 			if err != nil {
 				return err
 			}
-			src, err := bootstrap.Source(args[0])
-			if err != nil {
-				return err
-			}
-			cfg, _, err := a.configs(cmd.Context(), r, configs)
-			if err != nil {
-				return err
+			if r.Environment == nil {
+				return invalid("ledger build 需要设备环境，请指定 --environment")
 			}
 			sel, err := ncli.DeviceSelector(cmd)
 			if err != nil {
 				return err
 			}
-			res, err := r.App.Import(cmd.Context(), src, cfg, sel)
+			res, err := r.BuildLedger(cmd.Context(), snapshotID, configs, sel)
+			result := struct {
+				SnapshotID       string          `json:"snapshot_id"`
+				ConfigSnapshotID string          `json:"config_snapshot_id,omitempty"`
+				Batch            *ledger.Summary `json:"batch,omitempty"`
+				Decoded          int             `json:"decoded"`
+				Configured       int             `json:"configured"`
+				Failed           []string        `json:"failed,omitempty"`
+				Partial          []string        `json:"partial,omitempty"`
+				Unsupported      []string        `json:"unsupported,omitempty"`
+			}{SnapshotID: snapshotID, ConfigSnapshotID: configs, Decoded: res.Decoded, Configured: res.Configured, Failed: res.Failed, Partial: res.Manifest.Partial, Unsupported: res.Unsupported}
+			if res.Manifest.Batch != "" {
+				summary := res.Manifest.Summary(res.Manifest.Batch)
+				result.Batch = &summary
+			}
 			if err != nil {
-				if res.Manifest.Batch != "" {
-					return a.publishedError(err, res, nil)
+				if res.Manifest.Batch != "" || len(res.Failed)+len(res.Unsupported) > 0 {
+					return a.publishedError(err, result, nil)
 				}
 				return err
 			}
+			if len(res.Failed)+len(res.Unsupported)+len(res.Manifest.Partial) > 0 {
+				a.readErr = errors.New("快照中部分设备的证据不完整")
+			}
 			if a.json {
-				return a.invocation.WriteResult(res, nil)
+				return a.invocation.WriteResult(result, nil)
 			}
 			fmt.Fprintf(a.out(), "批次 %s：解析 %d 台设备（其中 %d 台叠加了配置），暂不支持的平台 %d 台，失败 %d 台\n",
 				res.Manifest.Batch, res.Decoded, res.Configured, len(res.Unsupported), len(res.Failed))
+			for _, h := range res.Manifest.Partial {
+				fmt.Fprintf(a.out(), "  部分观测：%s\n", h)
+			}
 			for _, h := range res.Failed {
 				fmt.Fprintf(a.out(), "  未解析：%s\n", h)
 			}
@@ -76,50 +94,22 @@ func (a *app) importCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
+	cmd.Flags().StringVar(&snapshotID, "snapshot", "", "环境中的运行态快照 ID")
+	cmd.Flags().StringVar(&configs, "config-snapshot", "", "用于叠加配置的固定配置快照 ID")
 	return selectable(cmd)
 }
 
-func (a *app) rebuildCmd() *cobra.Command {
-	var configs string
-	cmd := &cobra.Command{
-		Use: "rebuild", Aliases: []string{"重建"}, Short: shortRebuild, Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			v, r, err := a.view(cmd.Context(), false)
-			if err != nil {
-				return err
-			}
-			if v.Manifest.Source == "" {
-				return fmt.Errorf("批次 %s 没有记录来源目录，无法重建", v.Manifest.Batch)
-			}
-			cache, err := bootstrap.RawSource(filepath.Join(r.Data, "raw"))
-			if err != nil {
-				return err
-			}
-			cfg, _, err := a.configs(cmd.Context(), r, configs)
-			if err != nil {
-				return err
-			}
-			sel, err := ncli.DeviceSelector(cmd)
-			if err != nil {
-				return err
-			}
-			res, err := r.App.Rebuild(cmd.Context(), v, cache, cfg, sel)
-			if err != nil {
-				if res.Manifest.Batch != "" {
-					return a.publishedError(err, res, nil)
-				}
-				return err
-			}
-			if a.json {
-				return a.invocation.WriteResult(res, nil)
-			}
-			fmt.Fprintf(a.out(), "由 %s 的来源重建为批次 %s：解析 %d 台设备\n", v.Manifest.Batch, res.Manifest.Batch, res.Decoded)
-			return nil
-		},
+func (a *app) validateLedgerSources(runtimeID, configID string, hasConfig bool) error {
+	if runtimeID == "" || a.batch != "" {
+		return invalid("ledger build 需要 --snapshot ID，且与 --batch 冲突")
 	}
-	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
-	return selectable(cmd)
+	if err := ncli.ValidateSnapshotID(runtimeID); err != nil {
+		return err
+	}
+	if hasConfig {
+		return ncli.ValidateSnapshotID(configID)
+	}
+	return nil
 }
 
 func (a *app) reportCmd() *cobra.Command {

@@ -1,8 +1,11 @@
 package check
 
 import (
+	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/evidence"
@@ -34,6 +37,8 @@ func (t *Target) Comparable(f assess.Finding) bool {
 	case "stack.member_lost":
 		return t.Prev != nil && t.Prev.Coverage.Complete(swtele.DimStack) &&
 			t.Device.SampleInterval(t.Prev, swtele.DimStack) > 0
+	case "optics.rx_power", "optics.rx_margin", "optics.module", "optics.lane_imbalance":
+		return t.measuredOptics(f)
 	case "optics.swapped":
 		i, p := t.Device.Interfaces.Get(f.Subject.Key()), prevInterface(t, f.Subject.Key())
 		return t.Prev != nil && t.Prev.Coverage.Complete(swtele.DimOpticsInv) && t.Device.SampleInterval(t.Prev, swtele.DimOpticsInv) > 0 &&
@@ -54,6 +59,70 @@ func (t *Target) Comparable(f assess.Finding) bool {
 	default:
 		return true
 	}
+}
+
+func findingValue(f assess.Finding, key string) string {
+	for _, field := range f.Fields {
+		if field.Key == key {
+			return field.Value
+		}
+	}
+	return ""
+}
+
+func (t *Target) measuredOptics(f assess.Finding) bool {
+	p := t.Device.Interfaces.Get(f.Subject.Key())
+	if p == nil || p.Kind != swtele.KindPhysical || !p.Up() || p.Optics == nil || !p.Optics.Present || p.Optics.DOM == swtele.DOMUnsupported {
+		return false
+	}
+	x := p.Optics
+	if f.Rule == "optics.module" {
+		return measuredComponent(x, findingValue(f, "component"))
+	}
+	if f.Rule == "optics.lane_imbalance" {
+		for idx := range strings.SplitSeq(findingValue(f, "lanes"), ",") {
+			if !slices.ContainsFunc(x.Lanes, func(l swtele.Lane) bool { return strconv.Itoa(l.Index) == idx && l.RxPower.Value.OK }) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, lane := range x.Lanes {
+		if strconv.Itoa(lane.Index) != findingValue(f, "lane") {
+			continue
+		}
+		r := lane.RxPower
+		if f.Rule == "optics.rx_margin" {
+			return r.Value.OK && (r.Th.LowWarn.OK || r.Th.LowAlarm.OK)
+		}
+		switch findingValue(f, "criterion") {
+		case "no_light":
+			return r.Value.OK
+		case "high":
+			return r.Value.OK && (r.Th.HighWarn.OK || r.Th.HighAlarm.OK)
+		default:
+			return r.Value.OK && (r.Th.LowWarn.OK || r.Th.LowAlarm.OK)
+		}
+	}
+	return false
+}
+
+func measuredComponent(x *swtele.Transceiver, component string) bool {
+	switch component {
+	case "模块温度":
+		return x.Temp.Value.OK && !x.Temp.Th.IsZero()
+	case "供电电压":
+		return x.Voltage.Value.OK && !x.Voltage.Th.IsZero()
+	}
+	for _, lane := range x.Lanes {
+		if component == fmt.Sprintf("通道 %d 偏置电流", lane.Index) {
+			return lane.Bias.Value.OK && !lane.Bias.Th.IsZero()
+		}
+		if component == fmt.Sprintf("通道 %d 发光功率", lane.Index) {
+			return lane.TxPower.Value.OK && !lane.TxPower.Th.IsZero()
+		}
+	}
+	return false
 }
 
 func (t *Target) comparableLink(f assess.Finding, mgmt string) bool {

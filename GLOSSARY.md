@@ -1,7 +1,8 @@
 # 术语
 
 - **台账（Ledger）**：一个采集批次中全部设备的运行态及其索引。
-- **批次（Batch）**：一次导入或采集，存放在 `ledger/<时间>/` 下。
+- **快照（Snapshot）** 是环境内由 `cache import` 固定的设备身份与证据集，由内容摘要标识。
+- **批次（Batch）**：一次快照构建或在线采集的台账结果，使用 `--batch` 查询，存放在 `ledger/<时间>/` 下。
 - **维度（Dimension）**：独立采集的一类事实，如 interfaces、optics、arp。每个维度都有覆盖状态。
 - **覆盖状态**：complete、partial、failed、not_requested。规则只在所需维度 complete 时运行。
 - **接入口（edge）**：面向终端的端口。

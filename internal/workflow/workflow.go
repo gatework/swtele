@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"runtime"
 	"slices"
@@ -57,13 +58,13 @@ type Ledgers interface {
 	// the manifest, and retains the verified online inputs in the raw cache.
 	Publish(ctx context.Context, expectedLatest string, m ledger.Manifest, devs []*swtele.Device, inputs []capture.Capture) (ledger.Manifest, error)
 	Load(ctx context.Context, batch string) (*ledger.Ledger, ledger.Manifest, error)
+	LoadSelected(ctx context.Context, batch string, sel ledger.Selection) (*ledger.Ledger, ledger.Manifest, error)
 	Previous(batch string) (string, error)
 	Batches() ([]string, error)
 	Latest(ctx context.Context) (string, error)
 	Manifest(ctx context.Context, batch string) (ledger.Manifest, error)
 	Prune(ctx context.Context, keep int) (int, error)
-	// Metrics returns the current schema, rebuilding a missing or old cache
-	// from the owning batch.
+	// Metrics returns stored metrics or re-derives a missing sidecar from this batch.
 	Metrics(ctx context.Context, batch string) (metrics.Snapshot, error)
 }
 
@@ -194,11 +195,11 @@ type App struct {
 
 // ImportResult summarizes an import.
 type ImportResult struct {
-	Manifest ledger.Manifest
-	Decoded  int
+	Manifest ledger.Manifest `json:"manifest"`
+	Decoded  int             `json:"decoded"`
 	// Configured counts devices whose configuration was overlaid.
-	Configured int
-	Failed     []string
+	Configured int      `json:"configured"`
+	Failed     []string `json:"failed,omitempty"`
 	// Unsupported lists hosts of platforms without a decoder yet.
 	Unsupported []string `json:"unsupported,omitempty"`
 	// Endpoints is how many endpoints were placed on an access port, and
@@ -207,28 +208,74 @@ type ImportResult struct {
 	Moves     []locate.Move `json:"moves,omitempty"`
 }
 
-// Import decodes a source into a new batch. A scoped import records the exact
-// source addresses it admitted so later rebuilds retain the same fleet.
-func (a *App) Import(ctx context.Context, src Source, cfg Configs, sel device.Selector) (ImportResult, error) {
-	return a.importSource(ctx, src, cfg, sel, nil)
+// Build publishes the exact admitted membership and the IDs of its source snapshots.
+func (a *App) Build(ctx context.Context, src Source, cfg Configs, sel device.Selector, m ledger.Manifest) (ImportResult, error) {
+	expected, err := a.latest(ctx)
+	if err != nil {
+		return ImportResult{}, err
+	}
+	hosts, err := src.Hosts(ctx)
+	if err != nil {
+		return ImportResult{}, err
+	}
+	m.Source = src.Name()
+	results := a.decodeSelected(ctx, src, cfg, hosts, sel)
+	for _, r := range results {
+		m.SourceHosts = append(m.SourceHosts, r.host.String())
+		if r.partial {
+			m.Partial = append(m.Partial, r.host.String())
+		}
+	}
+	out, err := a.publish(ctx, expected, m, results, nil, nil)
+	return out.ImportResult, err
 }
 
 // Changes compares two batches ("" for the latest and the one before it).
-func (a *App) Changes(ctx context.Context, from, to string) ([]delta.Change, string, string, error) {
-	cur, err := a.Open(ctx, to, from == "")
-	if err != nil {
-		return nil, "", "", err
-	}
-	prev := cur.Prev
-	if from != "" {
-		if prev, _, err = a.Ledgers.Load(ctx, from); err != nil {
-			return nil, "", "", fmt.Errorf("workflow: %w", err)
+func (a *App) Changes(ctx context.Context, from, to string, kinds []delta.Kind, sel device.Selector) (delta.Comparison, error) {
+	if to == "" {
+		var err error
+		to, err = a.Ledgers.Latest(ctx)
+		if err != nil {
+			return delta.Comparison{}, err
 		}
 	}
-	if prev == nil {
-		return nil, "", cur.Ledger.Batch, ErrNoPrevious
+	cm, err := a.Ledgers.Manifest(ctx, to)
+	if err != nil {
+		return delta.Comparison{}, err
 	}
-	return delta.Compare(prev, cur.Ledger), prev.Batch, cur.Ledger.Batch, nil
+	if from == "" {
+		from, err = a.previousBatch(cm)
+		if err != nil {
+			return delta.Comparison{}, err
+		}
+		if from == "" {
+			return delta.Comparison{To: to}, ErrNoPrevious
+		}
+	}
+	var selection *ledger.Selection
+	var hosts map[string]bool
+	if !sel.Empty() {
+		pm, err := a.Ledgers.Manifest(ctx, from)
+		if err != nil {
+			return delta.Comparison{}, err
+		}
+		filter := ledger.Selection{Selectors: []device.Selector{sel}}
+		hosts = cm.SelectedHosts(filter)
+		maps.Copy(hosts, pm.SelectedHosts(filter))
+		if len(hosts) == 0 {
+			return delta.Comparison{}, ErrNoDevice
+		}
+		selection = &ledger.Selection{Hosts: hosts}
+	}
+	prev, pm, err := a.load(ctx, from, selection)
+	if err != nil {
+		return delta.Comparison{}, err
+	}
+	cur, cm, err := a.load(ctx, to, selection)
+	if err != nil {
+		return delta.Comparison{}, err
+	}
+	return delta.Compare(delta.Batch{Ledger: prev, Manifest: pm}, delta.Batch{Ledger: cur, Manifest: cm}, kinds, hosts), nil
 }
 
 // Snapshots returns the metrics snapshots of the last n batches up to
@@ -269,19 +316,20 @@ var ErrNoPrevious = errors.New("workflow: no previous batch")
 // View is a loaded batch with its derived topology, and the previous
 // batch when there is one.
 type View struct {
-	Ledger   *ledger.Ledger
-	Manifest ledger.Manifest
-	Graph    *topology.Graph
-	Prev     *ledger.Ledger
-	previous *View
-	withPrev bool
+	Ledger    *ledger.Ledger
+	Manifest  ledger.Manifest
+	Graph     *topology.Graph
+	Prev      *ledger.Ledger
+	previous  *View
+	withPrev  bool
+	selection *ledger.Selection
 	// latestAtOpen distinguishes a deliberately selected historical batch
 	// from a view overtaken by another publisher during collection.
 	latestAtOpen string
 }
 
 // ErrUnsupported is what a Decoder returns for a platform it cannot
-// decode; Import lists such hosts apart from failures.
+// decode; Build lists those hosts separately.
 var ErrUnsupported = errors.New("workflow: unsupported platform")
 
 // ErrNoCaptures reports a source without any decodable capture.
@@ -293,27 +341,12 @@ var ErrNoDevice = errors.New("workflow: no such device")
 // Open loads batch ("" for the latest) with its topology. withPrev also
 // loads the batch before it, for growth checks.
 func (a *App) Open(ctx context.Context, batch string, withPrev bool) (*View, error) {
-	latest := batch
-	if batch != "" {
-		var err error
-		if latest, err = a.latest(ctx); err != nil {
-			return nil, err
-		}
-	}
-	l, m, err := a.Ledgers.Load(ctx, batch)
-	if err != nil {
-		return nil, fmt.Errorf("workflow: %w", err)
-	}
-	if batch == "" {
-		latest = m.Batch
-	}
-	v := &View{Ledger: l, Manifest: m, Graph: topology.Build(l), latestAtOpen: latest}
-	if withPrev {
-		if err := a.loadPrevious(ctx, v); err != nil {
-			return nil, err
-		}
-	}
-	return v, nil
+	return a.open(ctx, batch, withPrev, nil)
+}
+
+// OpenSelected reads the observations needed for this query.
+func (a *App) OpenSelected(ctx context.Context, batch string, withPrev bool, sel ledger.Selection) (*View, error) {
+	return a.open(ctx, batch, withPrev, &sel)
 }
 
 // PreviousView prepares the previous assessment with its own baseline.
@@ -341,34 +374,6 @@ func (a *App) CollectionBase(ctx context.Context, withPrev bool) (*View, error) 
 	}
 	l := ledger.New("", a.now().UTC(), nil)
 	return &View{Ledger: l, Graph: topology.Build(l), withPrev: withPrev}, nil
-}
-
-// ReadSnapshot decodes an external snapshot in memory, preserving the source observation times.
-func (a *App) ReadSnapshot(ctx context.Context, src Source, sel device.Selector) (*View, error) {
-	hosts, err := src.Hosts(ctx)
-	if err != nil {
-		return nil, err
-	}
-	m := ledger.Manifest{Source: src.Name(), Batch: "snapshot"}
-	var devs []*swtele.Device
-	for _, r := range a.decodeSelected(ctx, src, nil, hosts, sel) {
-		if r.err != nil {
-			m.Failed = append(m.Failed, r.host.String())
-			continue
-		}
-		devs = append(devs, r.dev)
-		if r.dev.Observed.After(m.At) {
-			m.At = r.dev.Observed
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(devs) == 0 {
-		return nil, ErrNoCaptures
-	}
-	l := ledger.New(m.Batch, m.At, devs)
-	return &View{Manifest: m, Ledger: l, Graph: topology.Build(l)}, nil
 }
 
 // WithPrevious attaches the exact comparison batch to a transient query view.
@@ -464,60 +469,66 @@ func (v *View) Assess(ctx context.Context, policy assess.Policy, keep func(*swte
 	return out, nil
 }
 
-// loadPrevious resolves the declared parent first. Legacy imports have only
-// their place in the batch sequence. A pruned parent is an unknown baseline.
+func (a *App) load(ctx context.Context, batch string, sel *ledger.Selection) (*ledger.Ledger, ledger.Manifest, error) {
+	if sel != nil {
+		return a.Ledgers.LoadSelected(ctx, batch, *sel)
+	}
+	return a.Ledgers.Load(ctx, batch)
+}
+
+func (a *App) open(ctx context.Context, batch string, withPrev bool, sel *ledger.Selection) (*View, error) {
+	latest := batch
+	if batch != "" {
+		var err error
+		if latest, err = a.latest(ctx); err != nil {
+			return nil, err
+		}
+	}
+	l, m, err := a.load(ctx, batch, sel)
+	if err != nil {
+		return nil, fmt.Errorf("workflow: %w", err)
+	}
+	if batch == "" {
+		latest = m.Batch
+	}
+	v := &View{Ledger: l, Manifest: m, Graph: topology.Build(l), latestAtOpen: latest}
+	if sel != nil {
+		v.selection = &ledger.Selection{Hosts: m.SelectedHosts(*sel), PeerHops: sel.PeerHops}
+	}
+	if withPrev {
+		if err := a.loadPrevious(ctx, v); err != nil {
+			return nil, err
+		}
+	}
+	return v, nil
+}
+
+func (a *App) previousBatch(m ledger.Manifest) (string, error) {
+	if m.Parent != "" {
+		return m.Parent, nil
+	}
+	return a.Ledgers.Previous(m.Batch)
+}
+
+// loadPrevious resolves the declared parent before using batch chronology.
 func (a *App) loadPrevious(ctx context.Context, v *View) error {
 	v.withPrev = true
-	name := v.Manifest.Parent
-	if name == "" {
-		var err error
-		if name, err = a.Ledgers.Previous(v.Manifest.Batch); err != nil {
-			return fmt.Errorf("workflow: %w", err)
-		}
+	name, err := a.previousBatch(v.Manifest)
+	if err != nil {
+		return err
 	}
 	if name == "" {
 		return nil
 	}
-	l, m, err := a.Ledgers.Load(ctx, name)
-	if errors.Is(err, ledger.ErrNoBatch) {
+	l, m, err := a.load(ctx, name, v.selection)
+	if errors.Is(err, ledger.ErrNoBatch) || errors.Is(err, ledger.ErrRebuildRequired) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("workflow: %w", err)
 	}
-	v.Prev, v.previous = l, &View{Ledger: l, Manifest: m}
+	v.Prev, v.previous = l, &View{Ledger: l, Manifest: m, selection: v.selection}
 	return nil
-}
-
-func (a *App) importSource(ctx context.Context, src Source, cfg Configs, sel device.Selector, recorded []string) (ImportResult, error) {
-	expected, err := a.latest(ctx)
-	if err != nil {
-		return ImportResult{}, err
-	}
-	var hosts []netip.Addr
-	if recorded == nil {
-		hosts, err = src.Hosts(ctx)
-		if err != nil {
-			return ImportResult{}, fmt.Errorf("workflow: %w", err)
-		}
-	} else {
-		for _, raw := range recorded {
-			h, err := netip.ParseAddr(raw)
-			if err != nil {
-				return ImportResult{}, fmt.Errorf("workflow: %w", err)
-			}
-			hosts = append(hosts, h)
-		}
-	}
-	results := a.decodeSelected(ctx, src, cfg, hosts, sel)
-	m := ledger.Manifest{Source: src.Name()}
-	if !sel.Empty() || recorded != nil {
-		for _, r := range results {
-			m.SourceHosts = append(m.SourceHosts, r.host.String())
-		}
-	}
-	out, err := a.publish(ctx, expected, m, results, nil, nil)
-	return out.ImportResult, err
 }
 
 func (a *App) now() time.Time {
@@ -528,11 +539,12 @@ func (a *App) now() time.Time {
 }
 
 type decoded struct {
-	dev   *swtele.Device
-	host  netip.Addr
-	err   error
-	input evidence.Digest
-	macAt time.Time
+	dev     *swtele.Device
+	host    netip.Addr
+	err     error
+	input   evidence.Digest
+	macAt   time.Time
+	partial bool
 }
 
 func (a *App) sourceIdentity(addr netip.Addr) device.Device {
@@ -599,7 +611,14 @@ func (a *App) decodeOne(ctx context.Context, src Source, cfg Configs, h netip.Ad
 		r.err = ErrNoCaptures
 		return r
 	}
-	return a.decodeCapture(ctx, c, cfg, nil)
+	r = a.decodeCapture(ctx, c, cfg, nil)
+	if r.err == nil && !observed(r.dev, nil) {
+		r.err = ErrNoCaptures
+	}
+	if r.err == nil {
+		r.partial = r.partial || len(c.Failures()) > 0
+	}
+	return r
 }
 
 func (a *App) decodeCapture(ctx context.Context, c capture.Capture, cfg Configs, parent *swtele.Device) decoded {
@@ -628,21 +647,37 @@ func (a *App) decodeCapture(ctx context.Context, c capture.Capture, cfg Configs,
 		r.macAt = r.dev.Collected[swtele.DimMAC]
 	}
 	if cfg != nil {
-		text, at, ok, err := cfg.Config(ctx, h)
-		if err == nil && ok {
-			err = a.Decoder.Overlay(ctx, r.dev, text, at)
-			if err == nil && r.dev.Config != nil {
-				r.dev.Collect(swtele.DimConfig, at)
+		if err := a.overlayConfig(ctx, r.dev, cfg); err != nil {
+			status, code := evidence.StatusFailed, "config_unreadable"
+			if errors.Is(err, ErrUnsupported) {
+				status, code = evidence.StatusUnsupported, "config_unsupported"
 			}
-		}
-		if err != nil && !errors.Is(err, ErrUnsupported) {
-			r.dev.Issues = append(r.dev.Issues, evidence.Issue{Code: "config_unreadable"})
+			r.dev.Observe(swtele.DimConfig, status, evidence.Issue{Code: code})
+			r.partial = true
 		}
 	}
-	if r.dev.Config == nil && parent != nil && parent.Config != nil {
+	if !r.partial && r.dev.Config == nil && parent != nil && parent.Config != nil {
 		inheritConfig(r.dev, parent)
 	}
 	return r
+}
+
+func (a *App) overlayConfig(ctx context.Context, d *swtele.Device, cfg Configs) error {
+	host := d.Identity.Mgmt
+	text, at, ok, err := cfg.Config(ctx, host)
+	if err != nil || !ok {
+		return err
+	}
+	if err := a.Decoder.Overlay(ctx, d, text, at); err != nil || d.Config == nil {
+		return err
+	}
+	if source, ok := cfg.(interface{ TimeBasis(host netip.Addr) string }); ok {
+		d.Config.TimeBasis = source.TimeBasis(host)
+	}
+	if d.Config.TimeBasis != "file_mtime" {
+		d.Collect(swtele.DimConfig, at)
+	}
+	return nil
 }
 
 func inheritConfig(d, parent *swtele.Device) {

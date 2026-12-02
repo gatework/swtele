@@ -19,6 +19,8 @@ func setup(t *testing.T) (query.Context, *swtele.Device) {
 	at := time.Date(2026, 1, 31, 0, 0, 0, 0, time.UTC)
 	d := swtele.New(device.Device{Name: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}, at)
 	prev := swtele.New(d.Identity, at.Add(-time.Hour))
+	d.Collect(swtele.DimCounters, d.Observed)
+	prev.Collect(swtele.DimCounters, prev.Observed)
 	add := func(dev *swtele.Device, name string, f func(*swtele.Interface)) {
 		i := dev.Interfaces.Ensure(name)
 		i.Kind, i.Admin, i.Oper = swtele.KindPhysical, swtele.StateUp, swtele.StateUp

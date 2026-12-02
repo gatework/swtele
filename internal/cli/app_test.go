@@ -14,8 +14,20 @@ func TestOperatorContract(t *testing.T) {
 		code   int
 		schema string
 	}{
+		{[]string{"import", "DIR"}, 2, ""},
+		{[]string{"rebuild"}, 2, ""},
+		{[]string{"diff"}, 2, ""},
+		{[]string{"batches"}, 2, ""},
+		{[]string{"ledger", "import", "DIR"}, 2, ""},
+		{[]string{"ledger", "rebuild"}, 2, ""},
+		{[]string{"--config", "settings.yml", "ledger", "list"}, 2, ""},
+		{[]string{"--workers", "2", "ledger", "list"}, 2, ""},
+		{[]string{"health", "--refresh"}, 2, ""},
+		{[]string{"health", "--max-age", "1h"}, 2, ""},
+		{[]string{"risk", "--snapshot", "ID"}, 2, ""},
+		{[]string{"ledger", "build"}, 2, ""},
 		{[]string{"settings", "misspelled"}, 2, ""},
-		{[]string{"--format", "json", "settings", "validate"}, 0, "settings.validate.v1"},
+		{[]string{"--format", "json", "settings", "validate"}, 0, "swtele.settings.validate.v1"},
 		{[]string{"settings", "validate", "--format", "text", "--json"}, 2, ""},
 		{[]string{"--json", "watch", "--once"}, 1, "swtele.watch.v1"},
 	} {

@@ -20,6 +20,7 @@ func dev(at time.Time) *swtele.Device {
 	d := swtele.New(device.Device{Name: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
 	for _, dim := range []evidence.Dimension{swtele.DimInterfaces, swtele.DimOptics, swtele.DimCounters, swtele.DimStack, swtele.DimMAD} {
 		d.Observe(dim, evidence.StatusComplete)
+		d.Collect(dim, d.Observed)
 	}
 	return d
 }

@@ -14,23 +14,24 @@ swtele 是网络设备运行态台账。它解析 H3C Comware、Cisco NX-OS、Ci
 使用 Go 1.26 或更高版本安装。
 
 ```sh
-go install github.com/gatework/swtele/cmd/swtele@v0.3.0
+go build ./cmd/swtele
 ```
 
 ## 使用
 
 ```
-swtele import ~/Documents/Snapshots/devices   # 导入快照，生成台账批次
+swtele cache import DIR --environment lab     # 导入回显，记下快照 ID
+swtele ledger build --environment lab --snapshot ID
 swtele device SW01                            # 设备 360
-swtele port SW01 GE1/0/1                      # 端口台账（含光模块与口下终端）
+swtele port SW01 --port GE1/0/1                      # 端口台账（含光模块与口下终端）
 swtele locate 192.0.2.10 --why                # IP 定位
 swtele topology SW01                          # 互联拓扑
 swtele risk --severity high                   # 风险
 swtele report --format markdown               # 汇总报表
 swtele capacity --detail                      # 端口使用率、可回收闲置口、热点口
 swtele errors | flap | health                 # 错包、抖动、设备运行专项
-swtele rebuild                                # 解析器升级后按来源重放生成新批次
-swtele diff                                   # 与上一批次比较
+swtele ledger list --environment lab          # 查看设备和端口数量
+swtele ledger diff BEFORE AFTER --environment lab
 swtele history 192.0.2.10                     # 终端接入轨迹
 swtele collect site=hq                        # 在线采集（需 inventory 与凭据）
 swtele watch --every '@every 4h'              # 定时采集、评估、输出事件
@@ -43,11 +44,11 @@ timezone: 8              # 设备时间未带时区时按 UTC+8 解释
 inventory: inventory.yml # netops 清单：按管理地址补设备名、平台、站点
 policy: policy.yml       # netops assess 策略：启停规则、调整阈值
 trunk_limit: 32          # 无邻居通告的 trunk 口学到多少 MAC 视为上联
-configs: ~/Documents/backups  # 配置备份目录（主机名-管理地址.txt），自动叠加
+configs: ~/Documents/backups  # 配置备份目录（主机名-管理地址.txt），在线采集时叠加
 history_days: 90         # 终端轨迹保留天数
 retention_batches: 30    # 保留的台账批次数
 ssh: {host_key_policy: strict, connect_retries: 1}
-workers: 16
+parallel: 16
 extra_commands: false    # 联机采集时是否发送额外探针
 schedule: "@every 4h"    # watch 的计划
 events_file: ~/.local/share/gatework/swtele/events.jsonl
@@ -58,6 +59,8 @@ events_file: ~/.local/share/gatework/swtele/events.jsonl
 设计见 [docs/design.md](docs/design.md)。
 
 ## 工具设置
+
+设备选择、缓存与快照、输出格式和退出码遵循[网络运维 CLI 契约](https://github.com/gatework/netops/blob/v0.18.0/docs/cli-contract.md)。
 
 `swtele settings show --json` 显示配置来源和路径。用 `swtele settings validate FILE` 检查 YAML 字段及类型。
 
@@ -82,4 +85,12 @@ JSON 的 `.result` 保存业务结果。`.freshness.devices[]` 按设备列出�
 
 例如，已导入 H3C 的 `display version` 后，`swtele assets software --environment lab` 可以直接使用已验证的版本回显。需要联机刷新这条可选命令时，在 `swtele.yml` 中设置 `extra_commands: true`，然后执行 `swtele assets software --environment lab --live`。
 
-`ledger import DIR --environment lab --offline` 创建可重放的历史批次。`--batch ID` 按该批次内的身份和观测查询。`--refresh` 在核验父批次的输入后主动派生新批次，`--max-age` 允许沿用满足时限的父批次观测。显式离线或固定批次与在线刷新冲突时，命令返回退出码 2。未配置环境时，普通查询沿用最新台账。`trend`、`history` 和 `diff` 使用已保存的历史记录。
+用 `swtele ledger build --environment lab --snapshot ID` 从固定运行态快照生成批次。Comware 和 NX-OS 支持配置叠加。先用 `cache import` 导入备份，再加上 `--config-snapshot CONFIG_ID`。批次记录两个来源 ID、设备身份和本次纳入范围。`--snapshot` 用于 `ledger build`，分析命令使用该构建返回的批次 ID。构建无需设备凭据。
+
+`--batch BATCH` 按该批次的身份和观测查询。按选择器查询设备明细或软件资产时，只打开命中设备的数据文件。互联分析还会读取直接邻居，终端定位和路径分析需要全网 ARP 和转发表。`--collect` 采集所选设备并保存台账，配合 `--max-age` 可沿用满足时限的观测。固定批次与在线刷新冲突时返回 2。
+
+`swtele ledger diff BEFORE AFTER --kind port_state --json` 返回 `result.from`、`result.to`、`result.changes` 和 `result.not_comparable`。“未纳入本次范围”表示该侧没有观察该设备。采集失败、维度缺失和其他设备的实际变化可在同一结果中查看。端口状态、协商速率或光模块序列号缺测时，差异记录指明缺测侧及对象。两侧均有充分证据且一致时输出“无变化”。
+
+`swtele risk --batch AFTER --resolved --rule optics.rx_power --json` 依据该批次与父批次（独立构建取前一批次）判断收光告警是否解除。`--new` 反向核对。缺少同一端口、同一通道的有效测量时，`freshness.not_comparable` 给出批次、对象、通道和原因。比较结果不完整时退出码为 1，JSON 保留可用结果。
+
+设备台账使用 schema 3。升级时保留原始资料，运行 `cache import DIR` 后用返回的快照 ID 执行 `ledger build`。旧批次可在 `ledger list` 中识别。未配置环境时，普通查询使用最新台账。升级步骤及脚本迁移见 [v0.9.0 发布说明](docs/releases/v0.9.0.md)。

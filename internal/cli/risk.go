@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -142,21 +143,40 @@ func (a *app) selectFindings(cmd *cobra.Command, s *session, f *riskFilters) ([]
 	}
 	past := &session{r: s.r, v: prev}
 	for _, d := range prev.Ledger.Devices() {
-		if selected[d.Identity.Mgmt.String()] {
+		if !s.selected || selected[d.Identity.Mgmt.String()] {
 			past.devs = append(past.devs, d)
 		}
 	}
-	if sp := a.refresh[cmd]; cmd.Flags().Changed("exclude") || sp != nil && (sp.on || sp.collect || s.runtime) {
+	if sp := a.refresh[cmd]; cmd.Flags().Changed("exclude") || sp != nil && (sp.collect || s.runtime) {
 		past.v = prev.ForDevices(past.devs, nil)
 	}
 	was, err := past.assess(cmd.Context())
 	if err != nil {
 		return nil, err
 	}
+	current, reference := s.v, prev
 	if f.resolved {
 		res, was = was, res
+		current, reference = reference, current
 	}
-	return changedFindings(res, was, keep), nil
+	catalog, err := check.Catalog()
+	if err != nil {
+		return nil, err
+	}
+	requires := map[assess.RuleID][]evidence.Dimension{}
+	for rule := range catalog.Rules() {
+		m := rule.Meta()
+		requires[m.ID] = m.Requires
+	}
+	fs, gaps := changedFindings(res, assessmentOf(current, res), assessmentOf(reference, was), keep, requires)
+	if len(gaps) > 0 {
+		if a.freshness == nil {
+			a.freshness = ledgerFreshness(s, s.devs, a.refresh[cmd])
+		}
+		a.freshness.Gaps = gaps
+		a.readErr = errors.Join(a.readErr, errors.New("部分风险缺少可比较的观测"))
+	}
+	return fs, nil
 }
 
 func (a *app) riskCmd() *cobra.Command {
@@ -199,6 +219,11 @@ func (a *app) findingsCmd(use, alias, short string, fixed []string, example stri
 			}
 			a.thresholdHit = threshold != assess.SeverityUnset && slices.ContainsFunc(fs, func(x assess.Finding) bool { return x.Severity >= threshold })
 			fs = slices.DeleteFunc(fs, func(x assess.Finding) bool { return x.Severity < floor })
+			if !a.json && a.freshness != nil {
+				for _, g := range a.freshness.Gaps {
+					fmt.Fprintf(a.out(), "不可比较　%s　%s　%s　%s　%s\n", g.Batch, g.Subject, g.Lane, g.Rule, gapText(g.Reason))
+				}
+			}
 			if f.detail {
 				t := &report.Table{Columns: []string{"级别", "设备", "对象", "问题", "说明", "规则"}}
 				for _, x := range fs {

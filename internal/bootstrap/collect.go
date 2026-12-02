@@ -104,7 +104,7 @@ func newCollector(cfg Config, credentials credentialSource, devices *device.Inve
 		}
 		return d.Port(), nil
 	})
-	return &collector{creds: credentials, inv: collectible(devices), raw: raw, snapshots: snapshots, liveDialer: liveDialer, workers: or(cfg.Workers, 16),
+	return &collector{creds: credentials, inv: collectible(devices), raw: raw, snapshots: snapshots, liveDialer: liveDialer, workers: or(cfg.Parallel, 16),
 		timeout: duration(cfg.DeviceTimeout, 15*time.Minute), extra: cfg.ExtraCommands}, nil
 }
 
@@ -215,15 +215,6 @@ func (c *collector) Commands(d device.Device, dim evidence.Dimension) []string {
 
 func (c *collector) Source() workflow.Source {
 	return snapshot.Cached(c.raw)
-}
-
-// RawSource opens the live capture cache used to replay online batches.
-func RawSource(dir string) (workflow.Source, error) {
-	raw, err := nsnap.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("bootstrap: %w", err)
-	}
-	return snapshot.Cached(raw), nil
 }
 
 // collect retains the per-session capture before the real snapshot store

@@ -33,12 +33,13 @@ type PortConfig struct {
 
 // DeviceConfig is the configured intent of a device.
 type DeviceConfig struct {
-	// At is when the configuration was backed up.
-	At       time.Time `json:"at,omitzero"`
-	Source   string    `json:"source,omitempty"`
-	Hostname string    `json:"hostname,omitempty"`
-	Version  string    `json:"version,omitempty"`
-	VLANs    []VLAN    `json:"vlans,omitempty"`
+	// At is the source time. TimeBasis distinguishes an observed backup from a file timestamp.
+	At        time.Time `json:"at,omitzero"`
+	TimeBasis string    `json:"time_basis,omitempty"`
+	Source    string    `json:"source,omitempty"`
+	Hostname  string    `json:"hostname,omitempty"`
+	Version   string    `json:"version,omitempty"`
+	VLANs     []VLAN    `json:"vlans,omitempty"`
 	// STP global settings.
 	STPEnabled     Opt[bool] `json:"stp_enabled,omitzero"`
 	STPMode        string    `json:"stp_mode,omitempty"`

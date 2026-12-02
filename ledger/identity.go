@@ -157,3 +157,8 @@ func (c claim) managedAt(addr netip.Addr) *swtele.Device {
 	}
 	return nil
 }
+
+// SameMember reports whether two observations refer to the same managed identity and view.
+func SameMember(a, b device.Device) bool {
+	return a.Mgmt.Unmap() == b.Mgmt.Unmap() && a.ID == b.ID && a.Platform == b.Platform && a.Labels["view"] == b.Labels["view"]
+}

@@ -3,6 +3,8 @@ package check
 import (
 	"fmt"
 	"math"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/gatework/netops/assess"
@@ -59,13 +61,18 @@ func rxPower(in assess.Input[*Target]) []assess.Finding {
 			if lvl != swtele.LevelAlarm && lvl != swtele.LevelWarn {
 				continue
 			}
-			dir := "偏低"
-			if hi, ok := l.RxPower.Th.HighWarn.Get(); ok && l.RxPower.Value.V > hi {
+			criterion, dir := "low", "偏低"
+			if th := l.RxPower.Th; (th.HighWarn.OK && l.RxPower.Value.V > th.HighWarn.V) || (th.HighAlarm.OK && l.RxPower.Value.V > th.HighAlarm.V) {
+				criterion = "high"
 				dir = "偏高（过载，短距链路宜加衰减器或换模块）"
 			}
 			f := finding(t, portSubject(t.Device, i.Name), "端口 up 但收光越限",
 				fmt.Sprintf("通道 %d 收光 %.2f dBm %s（%s）", l.Index, l.RxPower.Value.V, dir, levelName(lvl)),
 				field("rx_dbm", l.RxPower.Value.V), field("level", lvl), field("lane", l.Index))
+			if l.RxPower.Dark() {
+				criterion = "no_light"
+			}
+			f.Fields = append(f.Fields, field("criterion", criterion))
 			f.Actual = fmt.Sprintf("%.2f dBm", l.RxPower.Value.V)
 			if lo, ok := l.RxPower.Th.LowWarn.Get(); ok {
 				f.Expected = fmt.Sprintf(">= %.2f dBm", lo)
@@ -142,15 +149,18 @@ func laneImbalance(in assess.Input[*Target]) []assess.Finding {
 		if i.Optics == nil || len(i.Optics.Lanes) < 2 {
 			continue
 		}
+		var measured []string
 		lo, hi := math.Inf(1), math.Inf(-1)
 		for _, l := range i.Optics.Lanes {
 			if v, ok := l.RxPower.Value.Get(); ok {
+				measured = append(measured, strconv.Itoa(l.Index))
 				lo, hi = min(lo, v), max(hi, v)
 			}
 		}
 		if hi-lo > spread {
+			slices.Sort(measured)
 			out = append(out, finding(t, portSubject(t.Device, i.Name), "通道收光差异过大",
-				fmt.Sprintf("最强 %.2f dBm，最弱 %.2f dBm，相差 %.2f dB", hi, lo, hi-lo), field("spread_db", round(hi-lo))))
+				fmt.Sprintf("最强 %.2f dBm，最弱 %.2f dBm，相差 %.2f dB", hi, lo, hi-lo), field("spread_db", round(hi-lo)), field("lanes", strings.Join(measured, ","))))
 		}
 	}
 	return out

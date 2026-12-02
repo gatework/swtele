@@ -12,11 +12,14 @@ import (
 	"testing"
 	"time"
 
+	nboot "github.com/gatework/netops/bootstrap"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	nsnap "github.com/gatework/netops/store/snapshot"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
+	"github.com/gatework/swtele/delta"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
 )
@@ -130,7 +133,42 @@ func TestQueryAcquiresManagementAddressEvenWhenOldInterfaceOwnsIt(t *testing.T) 
 	}
 }
 
-func TestDuplicateInventoryIsAUsageErrorBeforeCollectionOrImport(t *testing.T) {
+func TestLedgerDiffReportsOutOfScopeAndFailedDevices(t *testing.T) {
+	t.Parallel()
+	l := newRiskLedger(t)
+	at := time.Unix(1800000000, 0)
+	a, b := cpuSwitch(at, "192.0.2.1", "a", 5), cpuSwitch(at, "192.0.2.2", "b", 5)
+	p := a.Interfaces.Ensure("GE1/0/1")
+	p.Kind, p.Oper = swtele.KindPhysical, swtele.StateUp
+	a.Observe(swtele.DimInterfaces, evidence.StatusComplete)
+	before := l.save(t, a, b)
+	p.Oper = swtele.StateDown
+	for _, reason := range []string{"out_of_scope", "observation_failed"} {
+		m := ledger.Manifest{At: at.Add(time.Hour), Parent: before, Refreshed: &ledger.Refreshed{Dims: []evidence.Dimension{swtele.DimInterfaces}}}
+		if reason == "observation_failed" {
+			m.Failed = []string{b.Identity.Mgmt.String()}
+		}
+		expected, err := l.store.Latest(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := l.store.Publish(t.Context(), expected, m, []*swtele.Device{a}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result delta.Comparison
+		l.run(t, ExitError, &result, "ledger", "diff", before, after.Batch, "--kind", "port_state")
+		if result.From != before || result.To != after.Batch || len(result.Changes) != 1 || len(result.Gaps) != 1 || result.Gaps[0].Mgmt != b.Identity.Mgmt.String() || result.Gaps[0].Reason != reason {
+			t.Fatalf("partial diff: %+v", result)
+		}
+		l.run(t, ExitOK, &result, "ledger", "diff", before, "--batch", after.Batch, "--select", "ip=192.0.2.1", "--kind", "port_state")
+		if len(result.Changes) != 1 || len(result.Gaps) != 0 {
+			t.Fatalf("A-only comparison: %+v", result)
+		}
+	}
+}
+
+func TestDuplicateInventoryIsAUsageErrorBeforeCollection(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ reason, entry string }{
 		{"duplicate_address", "{id: second, mgmt: '::ffff:192.0.2.1', platform: ios}"},
@@ -146,7 +184,7 @@ func TestDuplicateInventoryIsAUsageErrorBeforeCollectionOrImport(t *testing.T) {
 		if err := os.WriteFile(settings, []byte("inventory: inventory.yml\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		for _, args := range [][]string{{"collect"}, {"ledger", "import", dir}} {
+		for _, args := range [][]string{{"collect"}} {
 			var out, diag bytes.Buffer
 			code := Run(t.Context(), append([]string{"--settings", settings}, args...), Env{Home: dir, Stdout: &out, Stderr: &diag})
 			if code != ExitUsage || !strings.Contains(diag.String(), tc.reason) {
@@ -174,7 +212,15 @@ func TestImportReportsBatchOnPostCommitError(t *testing.T) {
 	cmd := a.root()
 	a.invocation = ncli.Configure(cmd)
 	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"ledger", "import", refreshInputs(t, time.Now()).source.Name(), "--json"})
+	src := refreshInputs(t, time.Now()).source
+	cacheDir := t.TempDir()
+	inv, _ := device.New([]device.Device{{ID: "a", Platform: "h3c", Mgmt: netip.MustParseAddr("192.0.2.1")}, {ID: "b", Platform: "h3c", Mgmt: netip.MustParseAddr("192.0.2.2")}})
+	_, set, err := nsnap.ImportSet(t.Context(), cacheDir, "lab", inv, src.Name(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Environment = &nboot.Environment{Name: "lab", CacheDir: cacheDir}
+	cmd.SetArgs([]string{"ledger", "build", "--snapshot", set.ID, "--json"})
 	runErr := cmd.ExecuteContext(t.Context())
 	batch, err := r.App.Ledgers.Latest(t.Context())
 	if err != nil || batch == "" || runErr == nil || !strings.Contains(runErr.Error(), batch) || !strings.Contains(out.String(), batch) {

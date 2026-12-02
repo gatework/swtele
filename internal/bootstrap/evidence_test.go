@@ -88,11 +88,6 @@ func TestInterruptedCommandPlanSurvivesRefreshAndReplay(t *testing.T) {
 		v = open()
 	}
 	f.dial.asked = nil
-	replay, err := f.app.Rebuild(ctx, v, f.c.Source(), nil, sel)
-	if err != nil || len(replay.Manifest.Receipts) != 1 || replay.Manifest.Receipts[0].Source != cache.SourceStored || len(f.dial.asked) > 0 {
-		t.Fatalf("replay receipts %v, commands %v, error %v", replay.Manifest.Receipts, f.dial.asked, err)
-	}
-	v = open()
 	req := workflow.RefreshRequest{Devices: []*swtele.Device{v.Ledger.Device(h.String())}, Dims: []evidence.Dimension{swtele.DimCPU}, MaxAge: time.Hour}
 	res, _, err := f.app.Refresh(ctx, v, req)
 	if err != nil || len(res.Fresh) != 1 || len(f.dial.asked) > 0 {

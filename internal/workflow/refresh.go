@@ -73,9 +73,6 @@ func freshEnough(d *swtele.Device, dims []evidence.Dimension, maxAge time.Durati
 		return false
 	}
 	for _, dim := range dims {
-		if d.UnverifiedPlan && len(d.Acquisition[dim].Commands) == 0 {
-			return false
-		}
 		at := d.Collected[dim]
 		if at.IsZero() || at.After(now) || now.Sub(at) > maxAge {
 			return false
@@ -92,7 +89,7 @@ func freshEnough(d *swtele.Device, dims []evidence.Dimension, maxAge time.Durati
 func verifiedDimensions(rc *cache.Receipt, dims []evidence.Dimension) bool {
 	if rc == nil {
 		return true
-	} // Legacy ledger observations carry their own coverage and timestamps.
+	}
 	if !rc.Stored {
 		return false
 	}
@@ -207,7 +204,7 @@ func (a *App) Refresh(ctx context.Context, v *View, req RefreshRequest) (Refresh
 	if source == "" {
 		source = a.Refresher.Source().Name()
 	}
-	m := ledger.Manifest{Receipts: res.Receipts, Source: source, Parent: v.Manifest.Batch, Failed: res.Failed, Refreshed: &ledger.Refreshed{Dims: req.Dims}}
+	m := ledger.Manifest{Receipts: res.Receipts, Source: source, Parent: v.Manifest.Batch, Failed: res.Failed, Partial: slices.Clone(res.Partial), Refreshed: &ledger.Refreshed{Dims: req.Dims}}
 	out, err := a.publish(ctx, v.latestAtOpen, m, results, inputs, v.Ledger)
 	res.Batch = out.Manifest.Batch
 	for i, rc := range res.Receipts {
@@ -330,9 +327,6 @@ func (a *App) decodeRefresh(ctx context.Context, parent *swtele.Device, base, fr
 			previous = parent.Acquisition
 		}
 		a.refreshAcquisition(full.dev, r.dev, previous, rc, c, fresh)
-	}
-	if full.err == nil && parent != nil && !base.Empty() && parent.UnverifiedPlan {
-		full.dev.MarkUnverifiedPlan()
 	}
 	// A different command on the same device cannot renew its attachments.
 	if r.macAt.IsZero() || parent != nil && !full.macAt.After(parent.CollectedAt(swtele.DimMAC)) {

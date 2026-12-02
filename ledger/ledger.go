@@ -29,20 +29,30 @@ type Refreshed struct {
 // ErrNoBatch reports a ledger without the requested batch.
 var ErrNoBatch = errors.New("ledger: no batch")
 
+// ErrRebuildRequired identifies a ledger that predates the indexed evidence contract.
+var ErrRebuildRequired = errors.New("ledger: incompatible batch; rebuild with ledger build --snapshot ID")
+
 // Manifest describes one stored batch.
 type Manifest struct {
 	Schema int       `json:"schema"`
 	Batch  string    `json:"batch"`
 	At     time.Time `json:"at"`
 	Source string    `json:"source,omitempty"`
+	// Totals summarize the fleet represented by the device index.
+	Totals Totals `json:"summary"`
 	// Parent is the batch a refresh derived this one from, and Refreshed
 	// what the refresh collected again.
-	SourceHosts []string   `json:"source_hosts,omitempty"` // exact input addresses of a scoped offline import
-	Parent      string     `json:"parent,omitempty"`
-	Refreshed   *Refreshed `json:"refreshed,omitempty"`
-	Devices     []string   `json:"devices"`
-	// ReplayedFrom is the online fleet whose exact inputs were decoded again.
-	ReplayedFrom string `json:"replayed_from,omitempty"`
+	SnapshotID       string                 `json:"snapshot_id,omitempty"`
+	SourceHosts      []string               `json:"source_hosts,omitempty"` // exact input addresses of a scoped offline import
+	Parent           string                 `json:"parent,omitempty"`
+	Refreshed        *Refreshed             `json:"refreshed,omitempty"`
+	Devices          []string               `json:"devices"`
+	Index            map[string]DeviceIndex `json:"index"`
+	ConfigSnapshotID string                 `json:"config_snapshot_id,omitempty"`
+	Partial          []string               `json:"partial,omitempty"`
+	Unsupported      []string               `json:"unsupported,omitempty"`
+	// Unavailable retains the selection identity of members without a decoded observation.
+	Unavailable map[string]device.Device `json:"unavailable,omitempty"`
 	// Inputs identifies each device's decoder input without retaining device text.
 	Inputs map[string]evidence.Digest `json:"inputs,omitempty"`
 	// Receipts record this batch's device observations, including partial collection.

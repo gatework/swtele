@@ -21,6 +21,7 @@ import (
 	"github.com/gatework/swtele/adapter/sightings"
 	"github.com/gatework/swtele/adapter/store"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 )
 
 type onlineFixture struct {
@@ -58,7 +59,7 @@ func newOnlineFixture(t *testing.T) onlineFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.Import(t.Context(), source, nil, device.Selector{}); err != nil {
+	if _, err := app.Build(t.Context(), source, nil, device.Selector{}, ledger.Manifest{}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := app.Open(t.Context(), "", false)
@@ -185,7 +186,7 @@ func TestCPURefreshKeepsAttachmentObservationTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.app.Import(ctx, f.source, nil, device.Selector{}); err != nil {
+	if _, err := f.app.Build(ctx, f.source, nil, device.Selector{}, ledger.Manifest{}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := f.app.Open(ctx, "", false)
@@ -230,11 +231,12 @@ func TestRefreshFreshnessRequiresCoveredAndTimedDimensions(t *testing.T) {
 	}
 }
 
-func TestLegacyRefreshVerifiesRuntimeFacts(t *testing.T) {
+func TestRefreshRequiresParentInputDigest(t *testing.T) {
 	t.Parallel()
 	f := newOnlineFixture(t)
 	d := f.parent.Ledger.Devices()[0]
-	f.parent.Manifest.Inputs = nil // pre-fingerprint manifest
+	digests := f.parent.Manifest.Inputs
+	f.parent.Manifest.Inputs = nil
 	c, err := f.source.Load(t.Context(), d.Identity.Mgmt)
 	if err != nil {
 		t.Fatal(err)
@@ -250,6 +252,10 @@ func TestLegacyRefreshVerifiesRuntimeFacts(t *testing.T) {
 		t.Fatalf("unverified legacy input: %v", err)
 	}
 	f.app.OpenSource = openSource
+	if _, _, err := f.app.Refresh(t.Context(), f.parent, req); !errors.Is(err, workflow.ErrNoSource) {
+		t.Fatalf("missing digest allowed source reuse: %v", err)
+	}
+	f.parent.Manifest.Inputs = digests
 	_, next, err := f.app.Refresh(t.Context(), f.parent, req)
 	if err != nil || next.Ledger.Device(d.Identity.Mgmt.String()).Interfaces.Get("GE1/0/1") == nil {
 		t.Fatalf("verified legacy input: %v", err)
@@ -260,7 +266,7 @@ func TestRefreshNamedParentAndConcurrentLatest(t *testing.T) {
 	t.Parallel()
 	f := newOnlineFixture(t)
 	ctx := t.Context()
-	if _, err := f.app.Import(ctx, f.source, nil, device.Selector{}); err != nil {
+	if _, err := f.app.Build(ctx, f.source, nil, device.Selector{}, ledger.Manifest{}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := f.app.Open(ctx, f.parent.Manifest.Batch, true)

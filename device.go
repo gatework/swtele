@@ -12,8 +12,8 @@ import (
 	"github.com/gatework/netops/evidence"
 )
 
-// Schema is the version of the Device JSON encoding.
-const Schema = 2
+// Schema is the storage version for device observations and their batch index.
+const Schema = 3
 
 // Dimensions a device is observed in. Coverage records each one's status
 // so that analyses skip what was not observed instead of reporting a
@@ -64,9 +64,6 @@ type Device struct {
 	// Acquisition records the command plan and its outcomes for dimensions
 	// observed online. Offline captures without a plan retain decoder coverage.
 	Acquisition map[evidence.Dimension]cache.DimensionReceipt `json:"acquisition,omitempty"`
-	// UnverifiedPlan marks legacy online inputs whose full command plan is
-	// unknown. A dimension with its own recorded plan can still be complete.
-	UnverifiedPlan bool `json:"unverified_plan,omitempty"`
 	// Config is the configured intent, when a configuration was read.
 	Config *DeviceConfig    `json:"config,omitempty"`
 	Issues []evidence.Issue `json:"issues,omitempty"`
@@ -173,28 +170,12 @@ func (d *Device) ObserveAcquisition(observation cache.DimensionReceipt) evidence
 	return status
 }
 
-// MarkUnverifiedPlan preserves usable legacy facts while excluding unproven
-// online coverage from completeness checks and freshness-based reuse.
-func (d *Device) MarkUnverifiedPlan() {
-	d.UnverifiedPlan = true
-	for _, dim := range d.Coverage.Dimensions() {
-		if dim != DimConfig && d.Coverage.Status(dim).Complete() && len(d.Acquisition[dim].Commands) == 0 {
-			d.Coverage = d.Coverage.With(dim, evidence.StatusPartial)
-		}
-	}
-}
-
-// CollectedAt returns when dim was collected, falling back to the
-// device's observation time for batches decoded before per-dimension
-// times were kept. A missing dimension in a timestamped batch has zero time.
+// CollectedAt returns the recorded dimension time, or zero when unknown.
 func (d *Device) CollectedAt(dim evidence.Dimension) time.Time {
 	if d == nil {
 		return time.Time{}
 	}
-	if len(d.Collected) > 0 || len(d.Acquisition) > 0 {
-		return d.Collected[dim]
-	}
-	return d.Observed
+	return d.Collected[dim]
 }
 
 // SampleInterval returns the elapsed time between distinct observations of

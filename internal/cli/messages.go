@@ -5,15 +5,16 @@ const (
 	errPrefix    = "错误："
 	errUsageHint = "（运行 swtele --help 查看用法）"
 
-	shortRoot = "网络设备运行态台账：端口、邻居、光模块、错包、IRF、STP 与 IP 定位"
-	longRoot  = `swtele 解析设备运行态回显（及配置），为每台设备建立厂商无关的台账，
-并在全网台账上做 IP/MAC 定位、拓扑、光模块质量、错包增长、抖动与风险评估。
+	shortRoot = "查询设备运行状态、定位终端并比较台账批次"
+	longRoot  = `按环境和设备查询端口、光功率、互联拓扑与风险。--offline 从本地证据读取，--live 读取设备当前状态。
+用 cache import 导入回显，以 ledger build --snapshot ID 生成历史批次。分析命令用 --batch BATCH 读取已解析的批次。`
+	rootExamples = `  swtele cache import DIR --environment lab
+  swtele ledger build --environment lab --snapshot ID
+  swtele assets software --batch BATCH --environment lab --select id=leaf-a
+  swtele ledger diff BEFORE AFTER --environment lab --kind port_state --json
+  swtele health --environment lab --select site=hq --collect --max-age 15m`
 
-数据目录：~/.local/share/gatework/swtele（台账批次为 JSON 文件）
-配置文件：~/.gatework/swtele.yml（可选）`
-
-	flagConfig  = "配置文件路径（默认 ~/.gatework/swtele.yml）"
-	flagBatch   = "台账批次（默认最新）"
+	flagBatch   = "使用指定的历史台账批次"
 	flagJSON    = "以 JSON 输出"
 	flagLimit   = "最多显示的行数（0 不限）"
 	flagFormat  = "输出格式：table、json、csv、markdown（topology 另有 mermaid、dot，discover 另有 yaml）"
@@ -22,7 +23,6 @@ const (
 	flagWhy     = "同时显示定位经过的互联端口"
 	flagConfigs = "配置备份目录（文件名形如 主机名-管理地址.txt），叠加为配置意图"
 
-	shortImport        = "从快照目录导入运行态回显，生成新的台账批次"
 	shortBatches       = "列出台账批次"
 	shortDevice        = "设备 360：系统、堆叠、端口汇总"
 	shortPort          = "端口台账：状态、速率、VLAN、IP、光模块、计数、邻居"
@@ -36,7 +36,6 @@ const (
 	flagEvery          = "计划：@every 4h、@daily 或 5 段 cron（默认取配置 schedule，否则 @every 4h）"
 	flagOnce           = "立即执行一次后退出"
 	shortCapacity      = "端口容量：使用率、可回收闲置口与热点端口"
-	shortRebuild       = "用当前解析器重放批次来源，生成新批次（解析器升级后使用）"
 	shortErrors        = "错包与丢包：增长、历史累计与利用率"
 	shortFlap          = "端口抖动：近期 up/down、日志反复与复位"
 	shortHealth        = "设备运行：CPU、内存、温度、风扇电源、IRF/MAD、聚合、路由邻居"
@@ -51,8 +50,7 @@ const (
 	shortAssetSoftware = "软件版本分布；配置 lifecycle 策略后判定合规"
 	shortAssetHardware = "硬件型号分布"
 	flagNonCompliant   = "只看版本不合规的设备（需配置 lifecycle）"
-	flagRefresh        = "先在线采集本分析所需的命令（只采选中设备及相关设备），合并为新批次再分析"
-	flagMaxAge         = "只刷新数据早于该时长的设备，如 15m、2h（隐含 --refresh）"
+	flagMaxAge         = "配合 --collect，复用此时限内的完整观测，如 15m、2h"
 	shortTrend         = "指标趋势：错包、丢包、利用率、收光、CPU、内存、温度跨批次变化"
 	flagMetric         = "指标：crc、errors、discards、util、rx、cpu、mem、temp"
 	flagBatches        = "最近多少个批次"

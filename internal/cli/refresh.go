@@ -7,14 +7,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/cache"
-
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/locate"
 )
@@ -23,7 +21,7 @@ import (
 // collection is swtele collect.
 const maxRefresh = 50
 
-// refreshSpec is what an analysis command collects again on --refresh:
+// refreshSpec describes the runtime evidence an analysis requires:
 // the dimensions it reads, and the devices beyond the selection its
 // answer depends on.
 type refreshSpec struct {
@@ -31,7 +29,6 @@ type refreshSpec struct {
 	related func(s *session, args []string) []*swtele.Device
 	collect bool
 	live    bool
-	on      bool
 	maxAge  string
 }
 
@@ -50,14 +47,13 @@ var (
 	dimsHealth   = []evidence.Dimension{swtele.DimSystem, swtele.DimCPU, swtele.DimMemory, swtele.DimEnvironment, swtele.DimStack, swtele.DimMAD, swtele.DimAggregates, swtele.DimOSPF, swtele.DimBGP, swtele.DimSTP, swtele.DimInterfaces}
 )
 
-// refreshable adds --refresh and --max-age to cmd.
+// refreshable exposes the runtime read and collection options of cmd.
 func (a *app) refreshable(cmd *cobra.Command, dims []evidence.Dimension, related func(*session, []string) []*swtele.Device) *cobra.Command {
 	sp := &refreshSpec{dims: dims, related: related}
 	cmd.Flags().BoolVar(&sp.collect, "collect", false, "按设备清单采集查询所需维度并保存台账")
 	cmd.Flags().BoolVar(&sp.live, "live", false, "仅使用本次联机采集的运行数据")
-	cmd.Flags().BoolVar(&sp.on, "refresh", false, flagRefresh)
 	cmd.Flags().StringVar(&sp.maxAge, "max-age", "", flagMaxAge)
-	cmd.MarkFlagsMutuallyExclusive("live", "refresh", "collect")
+	cmd.MarkFlagsMutuallyExclusive("live", "collect")
 	cmd.MarkFlagsMutuallyExclusive("live", "max-age")
 	if a.refresh == nil {
 		a.refresh = map[*cobra.Command]*refreshSpec{}
@@ -97,17 +93,11 @@ func endpointDevices(s *session, args []string) []*swtele.Device {
 	return out
 }
 
-// applyRefresh collects the command's dimensions of the session's
-// devices again when --refresh or --max-age asks, and moves the session
-// to the new batch.
-func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error {
+// readLive obtains the selected observations for a live query outside a named environment.
+func (a *app) readLive(cmd *cobra.Command, s *session, args []string) error {
 	sp := a.refresh[cmd]
-	if sp == nil || !sp.live && !sp.on && sp.maxAge == "" {
+	if sp == nil || !sp.live {
 		return nil
-	}
-	maxAge, err := parseAge(sp.maxAge)
-	if err != nil {
-		return err
 	}
 	var targets []*swtele.Device
 	if s.selected {
@@ -125,43 +115,15 @@ func (a *app) applyRefresh(cmd *cobra.Command, s *session, args []string) error 
 	case len(targets) > maxRefresh:
 		return invalid("将刷新 %d 台设备，超过 %d 台上限；请缩小选择范围，或用 swtele collect 全量采集", len(targets), maxRefresh)
 	}
-	if sp.live {
-		v, err := s.r.App.Live(cmd.Context(), targets, sp.dims)
-		if v == nil {
-			return err
-		}
-		a.readErr = err
-		s.replaceView(v)
-		if a.json {
-			a.freshness = ledgerFreshness(s, targets, sp)
-		}
-		return nil
-	}
-	cfg, _, err := a.configs(cmd.Context(), s.r, "")
-	if err != nil {
+	v, err := s.r.App.Live(cmd.Context(), targets, sp.dims)
+	if v == nil {
 		return err
 	}
-	res, nv, err := s.r.App.Refresh(cmd.Context(), s.v, workflow.RefreshRequest{Devices: targets, Dims: sp.dims, MaxAge: maxAge, Configs: cfg})
-	switch {
-	case err != nil && res.Batch != "":
-		return a.publishedError(err, nil, &res)
-	case errors.Is(err, workflow.ErrNoSource):
-		return fmt.Errorf("无法核验父批次回显，%d 台设备沿用原批次：%w", len(res.Failed), err)
-	case errors.Is(err, workflow.ErrNoRefresher):
-		return invalid("刷新需要在线采集：请在配置中设置 inventory，并在 ~/.gatework/.env 提供设备凭据")
-	case errors.Is(err, bootstrap.ErrNoCredentials):
-		return invalid("缺少设备凭据，未连接任何设备：%w", err)
-	case err != nil:
-		return fmt.Errorf("刷新失败：%w", err)
+	a.readErr = err
+	s.replaceView(v)
+	if a.json {
+		a.freshness = ledgerFreshness(s, targets, sp)
 	}
-	a.refreshNote(res, maxAge > 0)
-	if len(res.Failed) != 0 {
-		a.readErr = fmt.Errorf("刷新失败：%d 台设备", len(res.Failed))
-	}
-	if nv == s.v {
-		return nil
-	}
-	s.replaceView(nv)
 	return nil
 }
 
@@ -187,7 +149,7 @@ func (a *app) refreshNote(res workflow.RefreshResult, maxAge bool) {
 		line += fmt.Sprintf("；%d 台在 --max-age 内沿用", len(res.Fresh))
 	}
 	if len(res.Failed) > 0 {
-		line += fmt.Sprintf("；%d 台失败沿用旧数据（%s）", len(res.Failed), strings.Join(res.Failed, "、"))
+		line += fmt.Sprintf("；%d 台未取得本轮观测（%s）", len(res.Failed), strings.Join(res.Failed, "、"))
 	}
 	fmt.Fprintln(w, line)
 }
@@ -203,6 +165,9 @@ func (a *app) collectSession(cmd *cobra.Command, s *session, sel selection, sp *
 	age, err := parseAge(sp.maxAge)
 	if err != nil {
 		return nil, err
+	}
+	if cmd.Flags().Changed("max-age") && age <= 0 {
+		return nil, invalid("--max-age 必须大于零")
 	}
 	base, err := app.CollectionBase(ctx, withPrev)
 	if err != nil {
@@ -239,6 +204,9 @@ func (a *app) collectSession(cmd *cobra.Command, s *session, sel selection, sp *
 	}
 	if err != nil && res.Batch == "" {
 		v = base.Transient(res.Current)
+	}
+	if res.Batch != "" || len(res.Fresh) > 0 {
+		a.refreshNote(res, age > 0)
 	}
 	a.readErr = err
 	if len(res.Partial)+len(res.Failed) > 0 {

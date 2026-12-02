@@ -62,8 +62,7 @@ type Config struct {
 	HistoryDays int `yaml:"history_days"`
 	// RetentionBatches is how many ledger batches to keep (default 30).
 	RetentionBatches *int `yaml:"retention_batches"`
-	// Configs is a directory of configuration backups overlaid on every
-	// import and collection.
+	// Configs supplies configuration backups for online collection.
 	Configs string `yaml:"configs"`
 	// Online collection: SSH settings, concurrency, per-device timeout,
 	// and whether to collect the decoded but not yet lab-verified extra
@@ -71,7 +70,6 @@ type Config struct {
 	// platform-specific NC_<PLATFORM>_* variables) in ~/.gatework/.env.
 	SSH           SSH    `yaml:"ssh"`
 	Parallel      int    `yaml:"parallel,omitempty"`
-	Workers       int    `yaml:"workers,omitempty"`
 	DeviceTimeout string `yaml:"device_timeout"`
 	ExtraCommands bool   `yaml:"extra_commands"`
 	// Lifecycle is a netops lifecycle policy file: target and minimum
@@ -131,8 +129,8 @@ type Settings struct {
 	Path, EnvFile, Environment string
 	Disabled, Pinned, Offline  bool
 	// Query delays credentials until a device actually needs a connection.
-	Query   bool
-	Workers int
+	Query    bool
+	Parallel int
 }
 
 // LoadSettings wires resources with optional settings discovery.
@@ -238,8 +236,8 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 			return Config{}, nil, fmt.Errorf("bootstrap: %s: %w", path, err)
 		}
 	}
-	cfg.Workers = cmp.Or(opts.Workers, cfg.Parallel, cfg.Workers)
-	if cfg.Workers < 0 {
+	cfg.Parallel = cmp.Or(opts.Parallel, cfg.Parallel)
+	if cfg.Parallel < 0 {
 		return Config{}, nil, fmt.Errorf("%w: parallel must be positive", nboot.ErrConfig)
 	}
 	profile, err := env.ReadEnvironment(ctx, opts.Environment, cfg.Environment)

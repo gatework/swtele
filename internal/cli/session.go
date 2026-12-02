@@ -2,7 +2,7 @@ package cli
 
 import (
 	"errors"
-	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 
@@ -66,6 +66,7 @@ type queryFreshness struct {
 	Environment string            `json:"environment,omitempty"`
 	Batch       string            `json:"batch,omitempty"`
 	Comparison  string            `json:"comparison_batch,omitempty"`
+	Gaps        []findingGap      `json:"not_comparable,omitempty"`
 	Devices     []cache.Freshness `json:"devices"`
 }
 
@@ -88,81 +89,116 @@ func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*sessio
 	if sp != nil && sp.collect {
 		return a.collectSession(cmd, s, sel, sp, withPrev)
 	}
-	derive := sp != nil && (sp.on || sp.maxAge != "")
-	if r.Environment != nil && a.batch == "" && sp != nil && !derive {
+	if r.Environment != nil && a.batch == "" && sp != nil {
 		return a.runtimeSession(cmd, s, sel, sp, withPrev)
 	}
-	v, err := r.App.Open(ctx, a.batch, withPrev)
+	var v *workflow.View
+	if s.selected && (sp == nil || !sp.live) {
+		if sel, whole := indexedSelection(cmd, sel, a.json); !whole {
+			v, err = r.App.OpenSelected(ctx, a.batch, withPrev, sel)
+		} else {
+			v, err = r.App.Open(ctx, a.batch, withPrev)
+		}
+	} else {
+		v, err = r.App.Open(ctx, a.batch, withPrev)
+	}
 	if err != nil {
 		return nil, friendly(err)
 	}
 	s.setView(v)
-	missing := s.selectLedger(sel, derive)
+	s.selectLedger(sel)
+	gaps := s.missingDevices(sel)
 	if len(s.devs) == 0 {
-		return nil, errors.New("台账中没有匹配的设备")
+		err := errors.New("台账中没有匹配的设备观测")
+		if a.json && len(gaps) > 0 {
+			a.freshness = ledgerFreshness(s, nil, sp)
+			a.freshness.Devices = gaps
+			return nil, errors.Join(err, a.writeQuery(nil))
+		}
+		return nil, err
 	}
-	if err := a.applyRefresh(cmd, s, cmd.Flags().Args()); err != nil {
+	if err := a.readLive(cmd, s, cmd.Flags().Args()); err != nil {
 		return nil, err
 	}
 	if cmd.Flags().Changed("exclude") || (!sel.flags.Empty() && (cmd.Name() == "locate" || cmd.Name() == "path" || cmd.Name() == "topology")) {
 		// Whole-ledger analyses (locate, path, topology) see the same scope.
 		s.setView(s.v.ForDevices(s.devs, nil))
 	}
-	if len(missing) > 0 {
-		a.readErr = errors.Join(a.readErr, fmt.Errorf("%d 台所选设备缺少用于派生的父批次记录", len(missing)))
-	}
-	if selectedEvidenceIncomplete(s, sel, sp) {
+	if len(gaps) > 0 || selectedEvidenceIncomplete(s, sp) {
 		a.readErr = errors.Join(a.readErr, errors.New("所选设备的证据不完整"))
 	}
 	if a.json && (sp == nil || !sp.live) {
 		a.freshness = ledgerFreshness(s, s.devs, sp)
-		for _, d := range missing {
-			rec := &cache.Receipt{Device: d, Source: cache.SourceUnavailable, Failure: failure.CodeIncomplete}
-			a.freshness.Devices = append(a.freshness.Devices, cache.Freshness{Device: d, Receipt: rec, Failure: rec.Failure})
-		}
+		a.freshness.Devices = append(a.freshness.Devices, gaps...)
 	}
 	return s, nil
 }
 
-// selectLedger keeps an explicitly derived environment selection tied to the current inventory.
-func (s *session) selectLedger(sel selection, derive bool) []device.Device {
-	var missing []device.Device
-	if s.r.Environment != nil && derive && s.selected {
-		for _, d := range sel.inventory(s.r.Inventory) {
-			if member := s.v.Ledger.ByMgmt(d.Mgmt); member != nil {
-				s.devs = append(s.devs, member)
-			} else {
-				missing = append(missing, d)
-			}
-		}
-	} else {
-		s.devs = slices.DeleteFunc(s.v.Ledger.Select(sel.positional), func(d *swtele.Device) bool {
-			id := d.Identity
-			if id.ID == "" {
-				id.ID = id.Mgmt.String()
-			}
-			return !d.Matches(sel.flags, id)
-		})
+// Endpoint and path joins can depend on ARP/FDB tables anywhere in the fleet.
+// Other graph-based reports need only the selected devices and their direct peers.
+func indexedSelection(cmd *cobra.Command, sel selection, json bool) (ledger.Selection, bool) {
+	out := ledger.Selection{Selectors: []device.Selector{sel.positional, sel.flags}}
+	if cmd.Parent().Name() == "assets" {
+		return out, false
 	}
-	return missing
+	switch cmd.Name() {
+	case "path", "locate", "endpoints", "discover":
+		return out, true
+	case "topology":
+		hops, _ := cmd.Flags().GetInt("hops")
+		// Displaying links of the expanded devices also needs their immediate peers.
+		out.PeerHops = min(max(0, hops), math.MaxInt-1) + 1
+		return out, false
+	case "port":
+		if cmd.Flags().Changed("port") && !json {
+			return out, true
+		}
+	case "optics", "trend":
+		return out, false
+	case "device":
+		if json {
+			return out, false
+		}
+	}
+	out.PeerHops = 1
+	return out, false
 }
 
-func selectedEvidenceIncomplete(s *session, sel selection, sp *refreshSpec) bool {
-	for _, h := range s.v.Manifest.Failed {
-		addr, err := netip.ParseAddr(h)
-		if err != nil {
+func (s *session) selectLedger(sel selection) {
+	s.devs = slices.DeleteFunc(s.v.Ledger.Select(sel.positional), func(d *swtele.Device) bool { return !d.Matches(sel.flags, d.Identity) })
+}
+
+func (s *session) missingDevices(sel selection) []cache.Freshness {
+	var out []cache.Freshness
+	failed := slices.Concat(s.v.Manifest.Failed, s.v.Manifest.Unsupported)
+	slices.Sort(failed)
+	for _, h := range slices.Compact(failed) {
+		ip, err := netip.ParseAddr(h)
+		if err != nil || s.v.Ledger.ByMgmt(ip) != nil {
 			continue
 		}
-		d := s.v.Ledger.ByMgmt(addr)
-		id, ok := s.r.Inventory.ByAddr(addr)
+		id, ok := s.v.Manifest.Unavailable[h]
 		if !ok {
-			id = device.Device{Mgmt: addr}
+			id = device.Device{ID: h, Mgmt: ip}
 		}
-		if d.Matches(sel.positional, id) && d.Matches(sel.flags, id) {
+		if !sel.positional.Match(id) || !sel.flags.Match(id) {
+			continue
+		}
+		code := failure.CodeIncomplete
+		if slices.Contains(s.v.Manifest.Unsupported, h) {
+			code = failure.CodeUnsupported
+		}
+		rc := &cache.Receipt{Device: id, Source: cache.SourceUnavailable, Failure: code}
+		out = append(out, cache.Freshness{Device: id, Receipt: rc, Failure: code})
+	}
+	return out
+}
+
+func selectedEvidenceIncomplete(s *session, sp *refreshSpec) bool {
+	for _, d := range s.devs {
+		if slices.Contains(s.v.Manifest.Failed, d.Identity.Mgmt.String()) {
 			return true
 		}
-	}
-	for _, d := range s.devs {
 		var dims []evidence.Dimension
 		if sp != nil {
 			dims = sp.dims
@@ -214,8 +250,8 @@ func (a *app) runtimeSession(cmd *cobra.Command, s *session, sel selection, sp *
 	if withPrev && mode != cache.ModeLive {
 		// A previous ledger is only a comparison sample, never a source of
 		// current devices or evidence. A new environment has no baseline.
-		prev, err := s.r.App.Open(ctx, "", false)
-		if err != nil && !errors.Is(err, ledger.ErrNoBatch) {
+		prev, err := a.runtimeBaseline(cmd, s, targets)
+		if err != nil && !errors.Is(err, ledger.ErrNoBatch) && !errors.Is(err, ledger.ErrRebuildRequired) {
 			return nil, err
 		}
 		if prev != nil {
@@ -228,8 +264,21 @@ func (a *app) runtimeSession(cmd *cobra.Command, s *session, sel selection, sp *
 	return s, nil
 }
 
-// Ledger queries report the stored observation times even when the batch was
-// just derived. Only the legacy live view can claim a new collection here.
+// runtimeBaseline follows the identities selected from today's environment
+// even if their inventory names or sites differed in the historical batch.
+func (a *app) runtimeBaseline(cmd *cobra.Command, s *session, targets []device.Device) (*workflow.View, error) {
+	scope, fleet := indexedSelection(cmd, selection{}, a.json)
+	if !s.selected || fleet {
+		return s.r.App.Open(cmd.Context(), "", false)
+	}
+	scope.Hosts = make(map[string]bool, len(targets))
+	for _, d := range targets {
+		scope.Hosts[d.Mgmt.String()] = true
+	}
+	return s.r.App.OpenSelected(cmd.Context(), "", false, scope)
+}
+
+// Ledger queries retain the original observation times across derived batches.
 func ledgerFreshness(s *session, selected []*swtele.Device, sp *refreshSpec) *queryFreshness {
 	v := s.v
 	out := &queryFreshness{Mode: "ledger", Batch: v.Ledger.Batch}
@@ -273,8 +322,7 @@ func ledgerFreshness(s *session, selected []*swtele.Device, sp *refreshSpec) *qu
 	return out
 }
 
-// collectionSelectors applies the same flags to the legacy collection port,
-// which takes positional expressions. An empty selection must never widen it.
+// collectionSelectors intersects the flags with positional selectors before collection.
 func collectionSelectors(cmd *cobra.Command, args []string, inv *device.Inventory) (device.Selector, error) {
 	sel, err := selectDevices(cmd, args)
 	if err != nil || sel.flags.Empty() {

@@ -109,7 +109,11 @@ func TestRiskReportAndCounterTransitions(t *testing.T) {
 		{1, "--new", 0}, {2, "--new", 0}, {3, "--resolved", 1}, {4, "--new", 1},
 		{5, "--resolved", 0}, {6, "--new", 0}, {7, "--resolved", 0},
 	} {
-		l.run(t, ExitOK, &fs, "risk", "--rule", "counters.error_growth", "--batch", batches[tc.n], tc.flag)
+		code := ExitOK
+		if tc.n == 1 || tc.n >= 5 {
+			code = ExitError
+		}
+		l.run(t, code, &fs, "risk", "--rule", "counters.error_growth", "--batch", batches[tc.n], tc.flag)
 		if len(fs) != tc.want {
 			t.Errorf("batch %d %s: %+v, want %d", tc.n, tc.flag, fs, tc.want)
 		}
@@ -139,7 +143,11 @@ func TestRiskRequiresMeasuredHistoryAndDirection(t *testing.T) {
 		}
 		for _, tc := range []struct{ flag, direction string }{{"--new", "入"}, {"--resolved", "出"}} {
 			var fs []assess.Finding
-			l.run(t, ExitOK, &fs, "risk", "--rule", "counters.error_history,capacity.utilization", "--severity", "low", tc.flag)
+			code := ExitOK
+			if n == 2 && tc.flag == "--resolved" {
+				code = ExitError
+			}
+			l.run(t, code, &fs, "risk", "--rule", "counters.error_history,capacity.utilization", "--severity", "low", tc.flag)
 			if n == 1 && (len(fs) != 1 || findingField(fs[0], "direction") != tc.direction) || n == 2 && len(fs) != 0 {
 				t.Fatalf("sample %d %s: %+v", n, tc.flag, fs)
 			}
@@ -188,7 +196,7 @@ func TestRiskTransitionsUseDeviceAndRuleEvidence(t *testing.T) {
 	at = at.Add(time.Hour)
 	healthy := cpuSwitch(at, b, "renamed", 90)
 	parent := l.save(t, healthy)
-	l.run(t, ExitOK, &fs, "risk", "--rule", "health.cpu", "--new")
+	l.run(t, ExitError, &fs, "risk", "--rule", "health.cpu", "--new")
 	if len(fs) != 0 {
 		t.Fatalf("partial previous CPU reported as new: %+v", fs)
 	}
@@ -234,7 +242,11 @@ func TestRiskComparesBothLifecycleVerdicts(t *testing.T) {
 		{1, "--new", 1}, {2, "--new", 0}, {3, "--resolved", 0}, {4, "--new", 0}, {5, "--resolved", 1},
 	} {
 		var fs []assess.Finding
-		l.run(t, ExitOK, &fs, "risk", "--settings", settings, "--batch", batches[tc.n], "--rule", "lifecycle.blocked", tc.flag)
+		code := ExitOK
+		if tc.n == 3 || tc.n == 4 {
+			code = ExitError
+		}
+		l.run(t, code, &fs, "risk", "--settings", settings, "--batch", batches[tc.n], "--rule", "lifecycle.blocked", tc.flag)
 		if len(fs) != tc.want {
 			t.Fatalf("batch %d %s: %+v, want %d", tc.n, tc.flag, fs, tc.want)
 		}
@@ -281,4 +293,51 @@ func TestWatchAssessesPinnedParentAndLifecycleAfterPrune(t *testing.T) {
 		!slices.Contains(rules, "counters.error_growth") || !slices.Contains(rules, "lifecycle.blocked") {
 		t.Fatalf("retained %v (%v), %s, events %v", batches, err, summary, rules)
 	}
+}
+
+func TestOpticalComparisonRequiresSamePortAndLane(t *testing.T) {
+	t.Parallel()
+	l := newRiskLedger(t)
+	at := time.Unix(1800000000, 0)
+	save := func(lane int, power swtele.Opt[float64], alarm bool) string {
+		at = at.Add(time.Hour)
+		d := counterSwitch(at, 0)
+		d.Observe(swtele.DimOptics, evidence.StatusComplete)
+		d.Collect(swtele.DimOptics, at)
+		val := swtele.Reading{Value: power, Th: swtele.Thresholds{LowWarn: swtele.Some(-10.)}}
+		if alarm {
+			val.Value = swtele.Some(-12.)
+		}
+		d.Interfaces.Get("GE1/0/1").Optics = &swtele.Transceiver{Present: true, DOM: swtele.DOMSupported, Lanes: []swtele.Lane{{Index: lane, RxPower: val}}}
+		return l.save(t, d)
+	}
+	save(0, swtele.Opt[float64]{}, true)
+	missing := save(1, swtele.Some(-4.), false)
+	check := func(batch, flag string, wantCode, wantFindings, wantGaps int) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := Run(t.Context(), []string{"risk", "--batch", batch, "--rule", "optics.rx_power", flag, "--json"}, Env{Home: l.home, Stdout: &stdout, Stderr: &stderr})
+		var doc struct {
+			Result    []assess.Finding
+			Freshness struct {
+				Gaps []findingGap `json:"not_comparable"`
+			}
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil || code != wantCode || len(doc.Result) != wantFindings || len(doc.Freshness.Gaps) != wantGaps {
+			t.Fatalf("exit %d %s %s", code, &stdout, &stderr)
+		}
+		for _, g := range doc.Freshness.Gaps {
+			if g.Lane != "0" || g.Reason != "missing_sample" {
+				t.Fatalf("wrong gap: %+v", g)
+			}
+		}
+	}
+	check(missing, "--resolved", ExitError, 0, 1)
+	again := save(0, swtele.Opt[float64]{}, true)
+	check(again, "--new", ExitError, 0, 1)
+	normal := save(0, swtele.Some(-4.), false)
+	check(normal, "--resolved", ExitOK, 1, 0)
+	same := save(0, swtele.Some(-4.), false)
+	check(same, "--resolved", ExitOK, 0, 0)
+	check(save(0, swtele.Opt[float64]{}, true), "--new", ExitOK, 1, 0)
 }

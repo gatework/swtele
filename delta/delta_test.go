@@ -35,14 +35,25 @@ func TestCompare(t *testing.T) {
 	prev := ledger.New("a", time.Unix(0, 0), []*swtele.Device{dev("192.0.2.1", true, "SN1", true), dev("192.0.2.2", true, "X", false)})
 	cur := ledger.New("b", time.Unix(0, 0), []*swtele.Device{dev("192.0.2.1", false, "SN2", false), dev("192.0.2.3", true, "Y", false)})
 	got := map[delta.Kind]int{}
-	for _, c := range delta.Compare(prev, cur) {
+	before := ledger.Manifest{Batch: "a", Devices: []string{"192.0.2.1", "192.0.2.2"}}
+	after := ledger.Manifest{Batch: "b", Devices: []string{"192.0.2.1", "192.0.2.3"}}
+	comparison := delta.Compare(delta.Batch{Ledger: prev, Manifest: before}, delta.Batch{Ledger: cur, Manifest: after}, nil, nil)
+	if len(comparison.Gaps) != 2 || comparison.Gaps[0].Mgmt != "192.0.2.2" || comparison.Gaps[0].Batch != "b" || comparison.Gaps[0].Reason != "out_of_scope" {
+		t.Fatalf("scope: %+v", comparison)
+	}
+	for _, c := range comparison.Changes {
 		got[c.Kind]++
 	}
-	want := map[delta.Kind]int{delta.DeviceAdded: 1, delta.DeviceRemoved: 1, delta.PortState: 1, delta.OpticsSwapped: 1, delta.Neighbor: 1}
+	want := map[delta.Kind]int{delta.PortState: 1, delta.OpticsSwapped: 1, delta.Neighbor: 1}
 	for k, n := range want {
 		if got[k] != n {
 			t.Errorf("%s = %d, want %d (all %v)", k, got[k], n, got)
 		}
+	}
+	after.Refreshed = &ledger.Refreshed{Hosts: []string{"192.0.2.1"}, Failed: []string{"192.0.2.2"}, Dims: []evidence.Dimension{swtele.DimInterfaces}}
+	focused := delta.Compare(delta.Batch{Ledger: prev, Manifest: before}, delta.Batch{Ledger: cur, Manifest: after}, []delta.Kind{delta.PortState}, map[string]bool{"192.0.2.1": true, "192.0.2.2": true})
+	if len(focused.Gaps) != 1 || focused.Gaps[0].Reason != "observation_failed" || len(focused.Changes) != 1 || focused.Changes[0].Kind != delta.PortState {
+		t.Fatalf("partial round: %+v", focused)
 	}
 	// A dimension that failed in one batch is not compared.
 	broken := dev("192.0.2.1", true, "SN1", false)
@@ -51,5 +62,35 @@ func TestCompare(t *testing.T) {
 		if c.Kind == delta.Neighbor {
 			t.Errorf("neighbor change from a failed dimension: %+v", c)
 		}
+	}
+}
+
+func TestMissingPortSamplesAreNotChanges(t *testing.T) {
+	t.Parallel()
+	before := dev("192.0.2.1", true, "S1", false)
+	after := dev("192.0.2.1", true, "", false)
+	port := before.Interfaces.All()[0]
+	port.Speed = swtele.Some(uint64(1_000_000_000))
+	after.Interfaces.All()[0].Oper = swtele.StateUnknown
+	batch := func(name string, d *swtele.Device) delta.Batch {
+		return delta.Batch{Ledger: ledger.New(name, d.Observed, []*swtele.Device{d}),
+			Manifest: ledger.Manifest{Batch: name, Devices: []string{d.Identity.Mgmt.String()}}}
+	}
+	a, b := batch("a", before), batch("b", after)
+	kinds := []delta.Kind{delta.PortState, delta.PortSpeed, delta.OpticsSwapped}
+	for _, comparison := range []delta.Comparison{delta.Compare(a, b, kinds, nil), delta.Compare(b, a, kinds, nil)} {
+		if len(comparison.Changes) != 0 || len(comparison.Gaps) != 3 {
+			t.Fatalf("incomplete samples: %+v", comparison)
+		}
+		for _, g := range comparison.Gaps {
+			if g.Batch != "b" || g.Reason != "missing_sample" || g.Key != port.Name {
+				t.Fatalf("unattributed gap: %+v", g)
+			}
+		}
+	}
+	after.Interfaces.All()[0].Oper = swtele.StateStandby
+	result := delta.Compare(a, b, []delta.Kind{delta.PortState, delta.PortSpeed}, nil)
+	if len(result.Gaps) != 0 || len(result.Changes) != 1 || result.Changes[0].After != "standby" {
+		t.Fatalf("standby transition: %+v", result)
 	}
 }

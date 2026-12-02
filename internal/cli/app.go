@@ -57,7 +57,7 @@ type app struct {
 	batch        string
 	json         bool
 	res          *bootstrap.Resources
-	// refresh holds the --refresh settings of the analysis commands.
+	// refresh holds runtime query and collection options for each command.
 	refresh map[*cobra.Command]*refreshSpec
 }
 
@@ -69,6 +69,7 @@ func Run(ctx context.Context, args []string, env Env) int {
 	a := &app{env: env}
 	root := a.root() //nolint:contextcheck // cobra hands ctx to every command through cmd.Context()
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return fmt.Errorf("%w: %w", ncli.ErrUsage, err) })
+	(ncli.Groups{Inspect: []string{"capacity", "errors", "flap", "health", "optics", "report", "risk", "trend"}}).Apply(root)
 	a.invocation = ncli.Configure(root)
 	root.SetArgs(args)
 	root.SetOut(env.Stdout)
@@ -102,7 +103,7 @@ func Run(ctx context.Context, args []string, env Env) int {
 
 func (a *app) root() *cobra.Command {
 	root := &cobra.Command{
-		Use: "swtele", Short: shortRoot, Long: longRoot, Version: ncli.Version(),
+		Use: "swtele", Short: shortRoot, Long: longRoot, Example: rootExamples, Version: ncli.Version(),
 		SilenceErrors: true, SilenceUsage: true,
 	}
 	root.PersistentFlags().IntVar(&a.parallel, "parallel", 0, "在线采集并发设备数")
@@ -123,7 +124,7 @@ func (a *app) root() *cobra.Command {
 			return nil
 		}
 		sp := a.refresh[cmd]
-		if cmd.Name() == "collect" || cmd.Name() == "watch" || sp != nil && (sp.live || sp.on || sp.collect || sp.maxAge != "") {
+		if cmd.Name() == "collect" || cmd.Name() == "watch" || sp != nil && (sp.live || sp.collect) {
 			return invalid("在线采集与 --offline 或 --batch 冲突")
 		}
 		return nil
@@ -132,31 +133,27 @@ func (a *app) root() *cobra.Command {
 	root.PersistentFlags().StringVar(&a.envFile, "env-file", "", "凭据文件")
 	root.PersistentFlags().StringVar(&a.config, "settings", "", "工具运行设置 YAML 文件")
 	root.PersistentFlags().BoolVar(&a.noSettings, "no-settings", false, "跳过自动发现的设置与凭据文件")
-	root.PersistentFlags().StringVar(&a.config, "config", "", flagConfig)
 	root.PersistentFlags().StringVar(&a.batch, "batch", "", flagBatch)
 	root.PersistentFlags().BoolVar(&a.json, "json", false, flagJSON)
 	rf := a.refreshable
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
-	root.MarkFlagsMutuallyExclusive("config", "no-settings")
 	ledger := &cobra.Command{Use: "ledger", Short: "管理设备台账批次"}
-	list := a.batchesCmd()
-	list.Use = "list"
-	ledger.AddCommand(a.importCmd(), list, a.rebuildCmd(), a.diffCmd())
+	ledger.AddCommand(a.buildCmd(), a.batchesCmd(), a.diffCmd())
 	root.AddCommand(settings.Command(nboot.Env{App: "swtele", Environ: a.env.Environ, Home: a.env.Home}, settings.Schema[bootstrap.Config]))
-	root.AddCommand(a.cacheCommand(), ledger, a.importCmd(), a.batchesCmd(),
+	root.AddCommand(a.cacheCommand(cachecmd.Command), a.cacheCommand(cachecmd.Snapshots), ledger,
 		rf(a.devicesCmd(), dimsAll, nil), rf(a.deviceCmd(), dimsAll, nil),
 		rf(a.portCmd(), dimsPorts, nil), rf(a.errorsCmd(), dimsErrors, nil), rf(a.opticsCmd(), dimsOptics, nil),
 		rf(a.locateCmd(), dimsLocate, endpointDevices), rf(a.endpointsCmd(), dimsLocate, nil), rf(a.pathCmd(), dimsPath, endpointDevices),
 		rf(a.topologyCmd(), dimsTopology, neighbors), rf(a.discoverCmd(), dimsTopology, nil),
-		rf(a.riskCmd(), dimsAll, nil), rf(a.reportCmd(), dimsAll, nil), a.historyCmd(), a.diffCmd(), selectable(a.trendCmd()), selectable(a.collectCmd()), selectable(a.watchCmd()),
-		rf(a.capacityCmd(), dimsCapacity, nil), a.assetsCmd(), a.rebuildCmd(),
+		rf(a.riskCmd(), dimsAll, nil), rf(a.reportCmd(), dimsAll, nil), a.historyCmd(), selectable(a.trendCmd()), selectable(a.collectCmd()), selectable(a.watchCmd()),
+		rf(a.capacityCmd(), dimsCapacity, nil), a.assetsCmd(),
 		rf(a.findingsCmd("flap [选择器...]", "抖动", shortFlap, []string{"flap."}, "  swtele flap role=core"), dimsFlap, nil),
 		rf(a.findingsCmd("health [选择器...]", "运行", shortHealth, []string{"health.", "stack.", "lag.", "routing.", "stp."}, "  swtele health --severity high"), dimsHealth, nil))
 	return root
 }
 
-func (a *app) cacheCommand() *cobra.Command {
-	parent := cachecmd.Command(func(cmd *cobra.Command) (cachecmd.Scope, error) {
+func (a *app) cacheCommand(group cachecmd.Factory) *cobra.Command {
+	parent := group(func(cmd *cobra.Command) (cachecmd.Scope, error) {
 		if a.batch != "" {
 			return cachecmd.Scope{}, invalid("--batch 指定历史台账，环境缓存操作不能与其同时使用")
 		}
@@ -183,10 +180,14 @@ func (a *app) load(ctx context.Context) (*bootstrap.Resources, error) {
 }
 
 func (a *app) loadResources(ctx context.Context, query bool) (*bootstrap.Resources, error) {
+	return a.resources(ctx, query, a.batch != "")
+}
+
+func (a *app) resources(ctx context.Context, query, pinned bool) (*bootstrap.Resources, error) {
 	if a.res != nil {
 		return a.res, nil
 	}
-	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, bootstrap.Settings{Workers: a.parallel, Path: a.config, EnvFile: a.envFile, Environment: a.environment, Disabled: a.noSettings, Offline: a.offline, Pinned: a.batch != "", Query: query})
+	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, bootstrap.Settings{Parallel: a.parallel, Path: a.config, EnvFile: a.envFile, Environment: a.environment, Disabled: a.noSettings, Offline: a.offline, Pinned: pinned, Query: query})
 	if errors.Is(err, bootstrap.ErrNoDataDir) {
 		return nil, invalid("无法确定数据目录，请设置 HOME 或 data_dir")
 	}
@@ -198,23 +199,11 @@ func (a *app) loadResources(ctx context.Context, query bool) (*bootstrap.Resourc
 	return r, nil
 }
 
-func (a *app) view(ctx context.Context, withPrev bool) (*workflow.View, *bootstrap.Resources, error) {
-	r, err := a.load(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	v, err := r.App.Open(ctx, a.batch, withPrev)
-	if err != nil {
-		return nil, nil, friendly(err)
-	}
-	return v, r, nil
-}
-
 // friendly translates the errors an operator can act on.
 func friendly(err error) error {
 	switch {
 	case errors.Is(err, ledger.ErrNoBatch):
-		return errors.New("还没有台账批次，请先运行 swtele import <快照目录>")
+		return errors.New("还没有台账批次，请先运行 swtele ledger build --snapshot ID")
 	case errors.Is(err, workflow.ErrNoDevice):
 		return fmt.Errorf("台账中找不到设备：%s", strings.TrimPrefix(err.Error(), "workflow: no such device: "))
 	}

@@ -106,6 +106,9 @@ func expand(s *session, hops int) []*swtele.Device {
 				}
 			}
 		}
+		if len(next) == 0 {
+			break
+		}
 		out = append(out, next...)
 		frontier = next
 	}

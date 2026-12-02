@@ -55,7 +55,7 @@ func TestCLIRefreshAndScopedWatch(t *testing.T) {
 	}
 	at := time.Now().Add(-24 * time.Hour).UTC()
 	online := refreshInputs(t, at)
-	dir := online.source.Name()
+
 	run := func(args ...string) string {
 		t.Helper()
 		out.Reset()
@@ -68,10 +68,22 @@ func TestCLIRefreshAndScopedWatch(t *testing.T) {
 		}
 		return out.String()
 	}
-	run("import", dir)
+	if _, err := r.App.Build(ctx, online.source, nil, device.Selector{}, ledger.Manifest{}); err != nil {
+		t.Fatal(err)
+	}
 	r.App.Collector, r.App.Refresher = online, online
-	if got := run("device", "192.0.2.1", "--refresh"); !strings.Contains(got, "已刷新 1 台") {
+	if got := run("device", "192.0.2.1", "--collect"); !strings.Contains(got, "已刷新 1 台") {
 		t.Fatalf("refresh: %s", got)
+	}
+	published, err := r.App.Ledgers.Latest(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := run("device", "192.0.2.1", "--collect", "--max-age", "1h"); !strings.Contains(got, "未刷新（1 台）") {
+		t.Fatalf("fresh reuse: %s", got)
+	}
+	if latest, err := r.App.Ledgers.Latest(ctx); err != nil || latest != published {
+		t.Fatalf("fresh reuse published another batch: %v", err)
 	}
 	if got := run("watch", "--once", "site=hq"); !strings.Contains(got, "高危发现 0") {
 		t.Fatalf("watch: %s", got)
@@ -80,12 +92,7 @@ func TestCLIRefreshAndScopedWatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run("rebuild")
-	replayed, err := r.App.Open(ctx, "", false)
-	if err != nil || replayed.Manifest.ReplayedFrom != v.Manifest.Batch || replayed.Ledger.Device("192.0.2.1").System.CPU[0].Min5.V != 5 {
-		t.Fatalf("rebuild lost the online answer: %v", err)
-	}
-	other := replayed.Ledger.Device("192.0.2.2")
+	other := v.Ledger.Device("192.0.2.2")
 	if other == nil || !other.Observed.Equal(at) || other.System.CPU[0].Min5.V != 95 || len(v.Manifest.Refreshed.Hosts) != 1 {
 		t.Fatal("scoped watch lost the unselected high-CPU device")
 	}

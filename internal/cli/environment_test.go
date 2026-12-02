@@ -54,15 +54,37 @@ func versionSnapshot(t *testing.T, dir, address, release string, at time.Time) {
 	}
 }
 
-func TestEnvironmentQueriesFromCache(t *testing.T) {
-	t.Parallel()
-	home, snapshots := t.TempDir(), t.TempDir()
+func importSnapshot(t *testing.T, home, dir, missing string) string {
+	t.Helper()
+	code := 0
+	if missing != "" {
+		code = 1
+	}
+	doc := runDocument(t, home, code, "cache", "import", dir)
+	var r struct {
+		Snapshot string
+		Members  []nsnap.Member
+	}
+	if err := json.Unmarshal(doc.Result, &r); err != nil || r.Snapshot == "" {
+		t.Fatalf("missing snapshot ID: %v", err)
+	}
+	for _, m := range r.Members {
+		if m.Device.ID == missing && m.Status == "missing" && m.Reason == "not_in_source" {
+			return r.Snapshot
+		}
+	}
+	if missing != "" {
+		t.Fatalf("missing member %q not accounted for", missing)
+	}
+	return r.Snapshot
+}
+
+func writeEnvironment(t *testing.T, home, inventory string) string {
+	t.Helper()
 	dir := filepath.Join(home, ".gatework", "environments")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	inventory := "devices:\n  - {id: a, name: leaf-a, site: lab, platform: h3c, mgmt: 192.0.2.1}\n" +
-		"  - {id: b, name: leaf-b, site: lab, platform: h3c, mgmt: 192.0.2.2}\n"
 	for name, body := range map[string]string{
 		"swtele.yml":               "environment: test\n",
 		"environments/test.yml":    "inventory: devices.yml\nenv_file: missing.env\nruntime_ttl: 1h\n",
@@ -72,10 +94,23 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return dir
+}
+
+func TestEnvironmentQueriesFromCache(t *testing.T) {
+	t.Parallel()
+	home, snapshots := t.TempDir(), t.TempDir()
+	inventory := "devices:\n  - {id: a, name: leaf-a, site: lab, platform: h3c, mgmt: 192.0.2.1}\n" +
+		"  - {id: b, name: leaf-b, site: lab, platform: h3c, mgmt: 192.0.2.2}\n"
+	dir := writeEnvironment(t, home, inventory)
 	run := func(code int, args ...string) queryDocument {
 		t.Helper()
 		return runDocument(t, home, code, args...)
 	}
+	absent := strings.Repeat("a", 64)
+	run(2, "ledger", "build", "--snapshot", "invalid-id")
+	run(2, "ledger", "build", "--snapshot", absent, "--config-snapshot", "./backups")
+	run(1, "ledger", "build", "--snapshot", absent)
 	at := time.Now().UTC().Add(-time.Minute)
 	versionSnapshot(t, snapshots, "192.0.2.1", "CACHE", at)
 	versionSnapshot(t, snapshots, "192.0.2.2", "EXCLUDED", at)
@@ -117,17 +152,52 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 	// The historical batch has different data and identity than today's inventory.
 	old := t.TempDir()
 	versionSnapshot(t, old, "192.0.2.1", "HISTORY", at.Add(-48*time.Hour))
-	run(0, "ledger", "import", old, "--offline")
+	runtimeID := importSnapshot(t, home, old, "b")
+	versionSnapshot(t, old, "192.0.2.2", "NO-BACKUP", at.Add(-48*time.Hour))
+	allID := importSnapshot(t, home, old, "")
+	configs := t.TempDir()
+	if err := os.WriteFile(filepath.Join(configs, "leaf-a-192.0.2.1.txt"), []byte(" sysname recorded-leaf\n#\nreturn\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	configID := importSnapshot(t, home, configs, "b")
+	if err := os.RemoveAll(configs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "devices.yml"), []byte(strings.ReplaceAll(inventory, "site: lab", "site: renamed")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	overlay := run(1, "ledger", "build", "--snapshot", allID, "--config-snapshot", configID, "--select", "id=b", "--offline")
+	var missingConfig struct {
+		Decoded, Configured int
+		Partial             []string
+	}
+	if err := json.Unmarshal(overlay.Result, &missingConfig); err != nil || missingConfig.Decoded != 1 || missingConfig.Configured != 0 ||
+		len(missingConfig.Partial) != 1 || missingConfig.Partial[0] != "192.0.2.2" {
+		t.Fatalf("missing configuration erased the runtime observation: %+v, %v", missingConfig, err)
+	}
+	built := run(1, "ledger", "build", "--snapshot", runtimeID, "--select", "site=lab", "--config-snapshot", configID, "--offline")
+	var resultBatch struct {
+		Configured int
+		Failed     []string
+		Batch      struct {
+			Snapshot string `json:"snapshot_id"`
+			Config   string `json:"config_snapshot_id"`
+		}
+	}
+	if err := json.Unmarshal(built.Result, &resultBatch); err != nil || resultBatch.Configured != 1 || len(resultBatch.Failed) != 1 || resultBatch.Failed[0] != "192.0.2.2" || resultBatch.Batch.Snapshot != runtimeID || resultBatch.Batch.Config != configID {
+		t.Fatalf("snapshot provenance: %s %v", built.Result, err)
+	}
+	run(1, "ledger", "build", "--snapshot", configID)
 	id, err := os.ReadFile(latest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	batch := strings.TrimSpace(string(id))
-	if err := os.WriteFile(filepath.Join(dir, "devices.yml"), []byte(strings.ReplaceAll(inventory, "site: lab", "site: renamed")), 0600); err != nil {
-		t.Fatal(err)
-	}
-	pin := run(0, "device", "--select", "site=lab", "--batch", batch)
-	if pin.Freshness.Batch != batch || !strings.Contains(string(pin.Result), "7 HISTORY") {
+	pin := run(1, "device", "--select", "site=lab", "--batch", batch)
+	if pin.Freshness.Batch != batch || len(pin.Freshness.Devices) != 2 || pin.Freshness.Devices[1].Device.ID != "b" || pin.Freshness.Devices[1].Failure != failure.CodeIncomplete || !strings.Contains(string(pin.Result), "7 HISTORY") || !strings.Contains(string(pin.Result), "recorded-leaf") || !strings.Contains(string(pin.Result), "file_mtime") {
 		t.Fatal("pinned read did not use the historical identity and observation")
 	}
 	current := run(0, "assets", "software", "id=a", "--select", "site=renamed")
@@ -142,6 +212,16 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 	for _, flags := range [][]string{{"--offline", "--live"}, {"--batch", batch, "--refresh"}, {"--batch", batch, "--live"}} {
 		run(2, append([]string{"devices"}, flags...)...)
 	}
+	// A coherent replacement of a body and its sidecar is still outside the pinned set.
+	frozen := filepath.Join(home, ".local", "share", "gatework", "cache", "test", "snapshots", runtimeID, "runtime")
+	versionSnapshot(t, frozen, "192.0.2.1", "CHANGED", at)
+	damaged := run(1, "ledger", "build", "--snapshot", runtimeID)
+	if !strings.Contains(string(damaged.Result), "192.0.2.1") || !strings.Contains(string(damaged.Result), runtimeID) || strings.Contains(string(damaged.Result), `"batch"`) {
+		t.Fatalf("lost failed member: %s", damaged.Result)
+	}
+	if unchanged, err := os.ReadFile(latest); err != nil || strings.TrimSpace(string(unchanged)) != batch {
+		t.Fatal("failed replay changed LATEST", err)
+	}
 	if err := os.Remove(latest); err != nil {
 		t.Fatal(err)
 	}
@@ -149,5 +229,35 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 	current = run(1, "device", "--offline", "--select", "id=a")
 	if !strings.Contains(string(pin.Result), "7 HISTORY") || !strings.Contains(string(current.Result), "7 CACHE") {
 		t.Fatal("loss of LATEST confused explicit history with current environment evidence")
+	}
+}
+
+func TestUnsupportedConfigurationKeepsRuntime(t *testing.T) {
+	t.Parallel()
+	home, runtime, backups := t.TempDir(), t.TempDir(), t.TempDir()
+	writeEnvironment(t, home, "devices:\n  - {id: edge, platform: hillstone, mgmt: 192.0.2.1}\n")
+	host := netip.MustParseAddr("192.0.2.1")
+	c := capture.Capture{Host: host, Prompt: "edge#", Outputs: []capture.Output{
+		{Command: "show version", Raw: "StoneOS software, Version 5.5", RecordedAt: time.Now().UTC()},
+	}}
+	if err := nsnap.WriteDir(t.Context(), filepath.Join(runtime, host.String()), c); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(backups, "edge-192.0.2.1.txt"), []byte("hostname edge\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runID, configID := importSnapshot(t, home, runtime, ""), importSnapshot(t, home, backups, "")
+	doc := runDocument(t, home, 1, "ledger", "build", "--snapshot", runID, "--config-snapshot", configID, "--offline")
+	var result struct {
+		Batch               struct{ Batch string }
+		Decoded, Configured int
+		Partial             []string
+	}
+	if err := json.Unmarshal(doc.Result, &result); err != nil || result.Decoded != 1 || result.Configured != 0 || len(result.Partial) != 1 {
+		t.Fatalf("unsupported overlay: %+v, %v", result, err)
+	}
+	pin := runDocument(t, home, 0, "device", "--batch", result.Batch.Batch, "--select", "id=edge")
+	if !strings.Contains(string(pin.Result), "config_unsupported") || !strings.Contains(string(pin.Result), "5.5") {
+		t.Fatal("lost runtime or unsupported configuration status")
 	}
 }

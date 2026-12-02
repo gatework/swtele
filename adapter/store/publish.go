@@ -11,6 +11,7 @@ import (
 
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	nstore "github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/disk"
@@ -89,9 +90,17 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 	if err := s.beginPublication(ctx, m.Batch); err != nil {
 		return err
 	}
+	m.Index = maps.Clone(parent.Index)
+	if m.Index == nil {
+		m.Index = make(map[string]ledger.DeviceIndex, len(devs))
+	}
 	changed := make(map[string]bool, len(devs))
 	for _, d := range devs {
 		host := d.Identity.Mgmt.String()
+		if !d.Identity.Mgmt.IsValid() || changed[host] {
+			return fmt.Errorf("store: invalid or duplicate device address %q", host)
+		}
+		m.Index[host] = ledger.IndexDevice(d)
 		if _, err := b.WriteJSON(ctx, "devices/"+host+".json", d); err != nil {
 			return err
 		}
@@ -100,7 +109,7 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 	m.Devices = slices.Sorted(maps.Keys(changed))
 	m.Receipts = slices.Clone(m.Receipts)
 	for i, rc := range m.Receipts {
-		if rc.Source == cache.SourceCollected && m.ReplayedFrom == "" {
+		if rc.Source == cache.SourceCollected {
 			m.Receipts[i].Stored = changed[rc.Device.Mgmt.String()]
 		}
 	}
@@ -110,10 +119,12 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 	if err := s.inherit(ctx, b, m, parent, changed); err != nil {
 		return err
 	}
+	m.ResolvePeers()
+	m.Totals = m.Count()
 	var snap metrics.Snapshot
 	if parent.Batch != "" {
 		var err error
-		if snap, err = s.derivedMetrics(ctx, parent.Batch, m.Batch, m.At, devs, m.Refreshed); err != nil {
+		if snap, err = s.derivedMetrics(ctx, parent.Batch, m.Batch, m.At, devs); err != nil {
 			return err
 		}
 	} else {
@@ -138,23 +149,33 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 		}
 		m.ReceiptDigest = evidence.DigestOf(body)
 	}
-	_, err := b.WriteJSON(ctx, "manifest.json", m)
+	body, err := json.Marshal(m)
+	if err != nil {
+		return fmt.Errorf("store: encode manifest: %w", err)
+	}
+	if len(body) > manifestLimit {
+		return errors.New("store: device index exceeds manifest size limit")
+	}
+	_, err = b.Write(ctx, "manifest.json", body)
 	return err
 }
 
 func (s *Store) inherit(ctx context.Context, b *nstore.Store, m *ledger.Manifest, parent ledger.Manifest, changed map[string]bool) error {
 	pending := slices.DeleteFunc(slices.Clone(parent.Failed), func(h string) bool { return changed[h] })
 	m.Failed = sortedUnique(slices.Concat(pending, m.Failed))
-	var legacy map[string]legacyObservation
-	if parent.Batch != "" && parent.Schema < swtele.Schema {
-		if err := s.readReceipts(ctx, parent.Batch, &parent); err != nil {
-			return err
+	m.Unavailable = maps.Clone(m.Unavailable)
+	for _, h := range pending {
+		if _, ok := m.Unavailable[h]; ok {
+			continue
 		}
-		var err error
-		if legacy, err = s.legacyAcquisition(ctx, parent); err != nil {
-			return err
+		if id, ok := parent.Unavailable[h]; ok {
+			if m.Unavailable == nil {
+				m.Unavailable = map[string]device.Device{}
+			}
+			m.Unavailable[h] = id
 		}
 	}
+
 	m.Inputs = maps.Clone(m.Inputs)
 	if m.Inputs == nil {
 		m.Inputs = map[string]evidence.Digest{}
@@ -167,18 +188,7 @@ func (s *Store) inherit(ctx context.Context, b *nstore.Store, m *ledger.Manifest
 			return fmt.Errorf("inherit device: %w", err)
 		}
 		rel := "devices/" + host + ".json"
-		if obs, ok := legacy[host]; ok {
-			// Older device files kept the acquisition only in receipts.json.
-			// Materialize it once so this child survives pruning of its parent.
-			var d swtele.Device
-			if err := s.root.ReadJSON(ctx, "ledger/"+parent.Batch+"/"+rel, deviceLimit, &d); err != nil {
-				return err
-			}
-			obs.apply(&d)
-			if _, err := b.WriteJSON(ctx, rel, &d); err != nil {
-				return err
-			}
-		} else if err := s.inheritFile(b, parent.Batch, rel); err != nil {
+		if err := s.inheritFile(b, parent.Batch, rel); err != nil {
 			return err
 		}
 		m.Devices = append(m.Devices, host)

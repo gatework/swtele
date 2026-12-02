@@ -185,7 +185,7 @@ func (a *app) deviceCmd() *cobra.Command {
 		},
 		Example: "  swtele device SW01\n  swtele device 192.0.2.1",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := a.session(cmd, args, true)
+			s, err := a.session(cmd, args, !a.json)
 			if err != nil {
 				return err
 			}

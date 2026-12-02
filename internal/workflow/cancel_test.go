@@ -9,6 +9,7 @@ import (
 
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/swtele/ledger"
 )
 
 type cancelingSource struct {
@@ -32,13 +33,17 @@ func (s *cancelingSource) Load(ctx context.Context, _ netip.Addr) (capture.Captu
 	return capture.Capture{}, ctx.Err()
 }
 
-func TestReadSnapshotStopsSchedulingOnCancellation(t *testing.T) {
+type emptyLedger struct{ Ledgers }
+
+func (emptyLedger) Latest(context.Context) (string, error) { return "", ledger.ErrNoBatch }
+
+func TestBuildStopsSchedulingOnCancellation(t *testing.T) {
 	previous := runtime.GOMAXPROCS(1)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	src := &cancelingSource{cancel: cancel}
-	_, err := (&App{}).ReadSnapshot(ctx, src, device.Selector{})
+	_, err := (&App{Ledgers: emptyLedger{}}).Build(ctx, src, nil, device.Selector{}, ledger.Manifest{})
 	if !errors.Is(err, context.Canceled) || src.loads != 1 {
 		t.Fatalf("started %d loads: %v", src.loads, err)
 	}

@@ -2,14 +2,17 @@ package cli
 
 import (
 	"cmp"
+	"net/netip"
 	"slices"
 	"strings"
 
 	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/lifecycle"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 )
 
 func findingField(f assess.Finding, key string) string {
@@ -64,32 +67,103 @@ func (r deviceRules) comparable(f assess.Finding) bool {
 	return r.ran[f.Rule] && r.assessment.Comparable(f)
 }
 
-// changedFindings returns findings unique to source when the other batch
-// could evaluate the same rule on the same device and object.
-func changedFindings(source, other []workflow.DeviceAssessment, keep func(assess.Finding) bool) []assess.Finding {
-	devices := make(map[string]deviceRules, len(other))
-	existing := make(map[findingID]bool)
-	for _, d := range other {
-		ran := make(map[assess.RuleID]bool, len(d.Assessment.Rules))
+type findingGap struct {
+	Batch   string        `json:"batch"`
+	Mgmt    string        `json:"mgmt"`
+	Rule    assess.RuleID `json:"rule"`
+	Subject string        `json:"subject"`
+	Lane    string        `json:"lane,omitempty"`
+	Reason  string        `json:"reason"`
+}
+
+type assessmentSide struct {
+	batch    string
+	round    ledger.Round
+	devices  map[string]deviceRules
+	findings map[findingID]bool
+}
+
+func assessmentOf(v *workflow.View, results []workflow.DeviceAssessment) assessmentSide {
+	m := v.Manifest
+	if m.Batch == "" {
+		for _, d := range v.Ledger.Devices() {
+			m.Devices = append(m.Devices, d.Identity.Mgmt.String())
+		}
+	}
+	side := assessmentSide{batch: v.Ledger.Batch, round: m.Round(), devices: map[string]deviceRules{}, findings: map[findingID]bool{}}
+	for _, d := range results {
+		ran := map[assess.RuleID]bool{}
 		for _, r := range d.Assessment.Rules {
 			ran[r.Rule] = r.State == assess.RuleRan
 		}
-		devices[d.Device.Identity.Mgmt.String()] = deviceRules{d, ran}
+		side.devices[d.Device.Identity.Mgmt.String()] = deviceRules{d, ran}
 		for _, f := range d.Assessment.Findings {
-			if keep(f) {
-				existing[findingKey(f)] = true
+			side.findings[findingKey(f)] = true
+		}
+	}
+	return side
+}
+
+func (s assessmentSide) gap(d *swtele.Device, f assess.Finding, requires []evidence.Dimension) string {
+	h := d.Identity.Mgmt.String()
+	if r := s.round.HostGap(h); r != "" {
+		return r
+	}
+	other := s.devices[h]
+	if other.assessment.Target == nil {
+		return "missing_observation"
+	}
+	if !ledger.SameMember(d.Identity, other.assessment.Device.Identity) {
+		return "identity_changed"
+	}
+	for _, dim := range requires {
+		if status := s.round.Status(other.assessment.Device, dim); !status.Complete() {
+			return string(status)
+		}
+	}
+	if raw := findingField(f, "peer_mgmt"); raw != "" {
+		if reason := s.round.HostGap(raw); reason != "" {
+			return reason
+		}
+		ip, _ := netip.ParseAddr(raw)
+		peer := other.assessment.Ledger.ByMgmt(ip)
+		if peer == nil {
+			return "missing_observation"
+		}
+		for _, dim := range requires {
+			if status := s.round.Status(peer, dim); !status.Complete() {
+				return string(status)
 			}
 		}
 	}
+	if !other.comparable(f) {
+		return "missing_sample"
+	}
+	return ""
+}
+
+// changedFindings tests both sides before accepting a transition or attributing a gap.
+func changedFindings(source []workflow.DeviceAssessment, left, right assessmentSide, keep func(assess.Finding) bool, requires map[assess.RuleID][]evidence.Dimension) ([]assess.Finding, []findingGap) {
 	var out []assess.Finding
+	var gaps []findingGap
 	for _, d := range source {
-		other := devices[d.Device.Identity.Mgmt.String()]
 		for _, f := range d.Assessment.Findings {
-			if keep(f) && !existing[findingKey(f)] && d.Comparable(f) && other.comparable(f) {
+			if !keep(f) {
+				continue
+			}
+			batch, reason := left.batch, left.gap(d.Device, f, requires[f.Rule])
+			if reason == "" {
+				batch, reason = right.batch, right.gap(d.Device, f, requires[f.Rule])
+			}
+			if reason != "" {
+				gaps = append(gaps, findingGap{batch, d.Device.Identity.Mgmt.String(), f.Rule, f.Subject.String(), findingField(f, "lane"), reason})
+				continue
+			}
+			if !right.findings[findingKey(f)] {
 				out = append(out, f)
 			}
 		}
 	}
 	slices.SortStableFunc(out, func(a, b assess.Finding) int { return cmp.Compare(b.Severity, a.Severity) })
-	return out
+	return out, gaps
 }
