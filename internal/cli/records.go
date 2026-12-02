@@ -112,38 +112,42 @@ func (a *app) diffCmd() *cobra.Command {
 			if err != nil {
 				return friendly(err)
 			}
-			changes, fromB, toB := result.Changes, result.From, result.To
-			if len(result.Gaps) == 0 && len(changes) == 0 && a.outputFormat(o.format) == "table" {
-				fmt.Fprintf(a.out(), "%s → %s：无变化\n", fromB, toB)
-				return nil
-			}
-			byKind := map[delta.Kind]int{}
-			t := &report.Table{Columns: []string{"设备", "类别", "变化", "对象", "之前", "之后"}}
-			for _, c := range changes {
-				byKind[c.Kind]++
-				t.Add(c.Device, changeText[c.Kind], opText[string(c.Op)], dash(c.Key), dash(c.Before), dash(c.After))
-			}
-			for _, g := range result.Gaps {
-				t.Add(g.Mgmt, cmp.Or(changeText[g.Kind], string(g.Dimension)), "不可比较", strings.TrimSpace(g.Key+" "+gapText(g.Reason)), g.Batch, "")
-				a.readErr = errors.New("批次存在不可比较的观测")
-			}
-			if a.outputFormat(o.format) == "json" && (o.sort != "" || cmd.Flags().Changed("limit")) {
-				shown, err := comparisonPage(&o, t, result)
-				if err != nil {
-					return err
-				}
-				return a.writeQuery(shown)
-			}
-			var sum []string
-			for _, k := range slices.SortedFunc(maps.Keys(byKind), func(x, y delta.Kind) int { return cmp.Compare(byKind[y], byKind[x]) }) {
-				sum = append(sum, fmt.Sprintf("%s %d", changeText[k], byKind[k]))
-			}
-			return a.emit(&o, "批次变化", t, result, fmt.Sprintf("%s → %s：共 %d 处变化（%s）", fromB, toB, len(changes), strings.Join(sum, "，")))
+			return a.emitComparison(&o, result)
 		},
 	}
 	cmd.Flags().StringSliceVar(&kinds, "kind", nil, flagChangeKind)
 	o.add(cmd, 300)
 	return selectable(cmd)
+}
+
+func (a *app) emitComparison(o *outFlags, result delta.Comparison) error {
+	changes, fromB, toB := result.Changes, result.From, result.To
+	if len(result.Gaps) == 0 && len(changes) == 0 && a.outputFormat(o.format) == "table" {
+		fmt.Fprintf(a.out(), "%s → %s：无变化\n", fromB, toB)
+		return nil
+	}
+	byKind := map[delta.Kind]int{}
+	t := &report.Table{Columns: []string{"设备", "类别", "变化", "对象", "之前", "之后"}}
+	for _, c := range changes {
+		byKind[c.Kind]++
+		t.Add(c.Device, changeText[c.Kind], opText[string(c.Op)], dash(c.Key), dash(c.Before), dash(c.After))
+	}
+	for _, g := range result.Gaps {
+		t.Add(g.Mgmt, cmp.Or(changeText[g.Kind], string(g.Dimension)), "不可比较", strings.TrimSpace(g.Key+" "+gapText(g.Reason)), g.Batch, "")
+		a.readErr = errors.New("批次存在不可比较的观测")
+	}
+	if a.outputFormat(o.format) == "json" && (o.sort != "" || o.command.Flags().Changed("limit")) {
+		shown, err := comparisonPage(o, t, result)
+		if err != nil {
+			return err
+		}
+		return a.writeQuery(shown)
+	}
+	var sum []string
+	for _, k := range slices.SortedFunc(maps.Keys(byKind), func(x, y delta.Kind) int { return cmp.Compare(byKind[y], byKind[x]) }) {
+		sum = append(sum, fmt.Sprintf("%s %d", changeText[k], byKind[k]))
+	}
+	return a.emit(o, "批次变化", t, result, fmt.Sprintf("%s → %s：共 %d 处变化（%s）", fromB, toB, len(changes), strings.Join(sum, "，")))
 }
 
 // comparisonPage keeps the two released JSON arrays while paging the same rows as the table.

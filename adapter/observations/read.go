@@ -17,7 +17,7 @@ import (
 // snapshot receipts. Resolve latest once so a concurrent publication cannot mix batches.
 func Read(ctx context.Context, kind overlay.Kind, origin, dir string) (overlay.Snapshot, error) {
 	if err := ctx.Err(); err != nil {
-		return overlay.Snapshot{}, err
+		return overlay.Snapshot{}, fmt.Errorf("observations: %w", err)
 	}
 	if kind != overlay.Fabric && kind != overlay.Wireless || strings.TrimSpace(origin) == "" || dir == "" {
 		return overlay.Snapshot{}, errors.New("observations: invalid source kind, origin or directory")
