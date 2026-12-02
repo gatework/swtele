@@ -189,7 +189,7 @@ func (r *Resources) archiveParent(ctx context.Context, id string) (*workflow.Vie
 }
 
 func (r *Resources) projectArchive(ctx context.Context, h *sqlite.History, v, parent *workflow.View, source string) error {
-	if v.Manifest.ExternalDigest != "" {
+	if v.Manifest.ExternalDigest != "" || len(v.Manifest.ExternalSources) != 0 {
 		if err := r.restoreArchiveSources(ctx, v.Manifest); err != nil {
 			return err
 		}
@@ -253,7 +253,7 @@ func (r *Resources) syncArchive(ctx context.Context, h *sqlite.History, preview 
 // restoreArchiveSources replays only the digest-checked sidecar frozen with this batch.
 // Source discovery and collection remain with the observation producer.
 func (r *Resources) restoreArchiveSources(ctx context.Context, m ledger.Manifest) error {
-	snapshots, err := r.frozenSources(ctx, m)
+	sources, err := r.frozenSources(ctx, m)
 	if errors.Is(err, nstore.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 		// A rotated ledger may still have its complete set of source versions.
 		var complete bool
@@ -281,5 +281,5 @@ func (r *Resources) restoreArchiveSources(ctx context.Context, m ledger.Manifest
 	if err := observations.Init(ctx, db); err != nil {
 		return err
 	}
-	return observations.SaveBatchSources(ctx, db, m.Batch, m.At, snapshots)
+	return observations.SaveBatchSources(ctx, db, m.Batch, m.At, sources.snapshots)
 }

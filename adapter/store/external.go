@@ -15,7 +15,7 @@ import (
 
 func writeExternal(ctx context.Context, batch *nstore.Store, m *ledger.Manifest) error {
 	if len(m.External) == 0 {
-		if m.ExternalDigest != "" {
+		if m.ExternalDigest != "" || len(m.ExternalSources) != 0 {
 			return errors.New("store: external observations missing from publication")
 		}
 		return nil
@@ -38,6 +38,9 @@ func writeExternal(ctx context.Context, batch *nstore.Store, m *ledger.Manifest)
 // Older batches without a sidecar yield no bytes.
 func ReadExternal(ctx context.Context, root string, m ledger.Manifest) ([]byte, error) {
 	if m.ExternalDigest == "" {
+		if len(m.ExternalSources) != 0 {
+			return nil, errors.New("store: external source versions without a sidecar digest")
+		}
 		return nil, nil
 	}
 	if m.Batch == "" || m.Batch != filepath.Base(m.Batch) || strings.HasPrefix(m.Batch, ".") || !m.ExternalDigest.Valid() {

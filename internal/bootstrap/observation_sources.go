@@ -12,6 +12,7 @@ import (
 	"time"
 
 	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/swtele/adapter/observations"
 	"github.com/gatework/swtele/adapter/sqlite"
@@ -58,12 +59,12 @@ func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) 
 		if err != nil {
 			return err
 		}
-		body, err := store.ReadExternal(ctx, r.Data, parent)
+		sources, err := r.frozenSources(ctx, parent)
 		if err != nil {
 			return err
 		}
-		m.External, m.ExternalDigest, m.ObservationSkew = body, parent.ExternalDigest, parent.ObservationSkew
-		m.ExternalSources = parent.ExternalSources
+		m.External, m.ExternalDigest, m.ObservationSkew = sources.body, parent.ExternalDigest, parent.ObservationSkew
+		m.ExternalSources = sources.versions
 		return nil
 	}
 	m.ObservationSkew = cmp.Or(r.Config.ObservationSkew, 30*time.Minute)
@@ -94,7 +95,7 @@ func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) 
 // back to its verified sidecar if SQLite has not indexed every source.
 // The callbacks replace their output because a concurrent SQLite write can retry a read.
 func (r *Resources) ReadObservationBatch(ctx context.Context, m ledger.Manifest, indexed func(*sql.DB) error, frozen func([]overlay.Snapshot) error) error {
-	if m.ExternalDigest == "" {
+	if m.ExternalDigest == "" && len(m.ExternalSources) == 0 {
 		return frozen(nil)
 	}
 	var complete bool
@@ -116,7 +117,7 @@ func (r *Resources) ReadObservationBatch(ctx context.Context, m ledger.Manifest,
 	if readErr != nil {
 		return fmt.Errorf("bootstrap: batch %s external observation evidence unavailable: %w", m.Batch, errors.Join(err, readErr))
 	}
-	return frozen(sources)
+	return frozen(sources.snapshots)
 }
 
 // readObservationID resolves the authoritative manifest when the caller has only
@@ -147,21 +148,28 @@ func (r *Resources) readObservationID(ctx context.Context, batch string, indexed
 	return r.ReadObservationBatch(ctx, m, indexed, frozen)
 }
 
-func (r *Resources) frozenSources(ctx context.Context, m ledger.Manifest) ([]overlay.Snapshot, error) {
+type frozenObservationBatch struct {
+	body      []byte
+	snapshots []overlay.Snapshot
+	versions  map[string]evidence.Digest
+}
+
+func (r *Resources) frozenSources(ctx context.Context, m ledger.Manifest) (frozenObservationBatch, error) {
+	var batch frozenObservationBatch
 	body, err := store.ReadExternal(ctx, r.Data, m)
-	if err != nil {
-		return nil, err
+	if err != nil || m.ExternalDigest == "" {
+		return batch, err
 	}
 	var snaps []overlay.Snapshot
 	if err := json.Unmarshal(body, &snaps); err != nil {
-		return nil, fmt.Errorf("bootstrap: decode frozen external observations: %w", err)
+		return batch, fmt.Errorf("bootstrap: decode frozen external observations: %w", err)
 	}
 	refs, err := observations.SourceDigests(snaps)
 	if err != nil {
-		return nil, err
+		return batch, err
 	}
 	if len(snaps) == 0 || len(m.ExternalSources) != 0 && !maps.Equal(refs, m.ExternalSources) {
-		return nil, fmt.Errorf("bootstrap: batch %s external source list mismatch", m.Batch)
+		return batch, fmt.Errorf("bootstrap: batch %s external source list mismatch", m.Batch)
 	}
-	return snaps, nil
+	return frozenObservationBatch{body: body, snapshots: snaps, versions: refs}, nil
 }

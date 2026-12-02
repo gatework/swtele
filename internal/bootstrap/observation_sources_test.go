@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store/snapshot"
 
+	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/observations"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/adapter/store"
@@ -123,6 +125,7 @@ func TestObservationPublicationAndReplay(t *testing.T) {
 		t.Fatalf("replay lost its source batch: %+v %v", replay, err)
 	}
 	lookupObservation(t, r, replay.Manifest, true)
+	checkReplaySourceVersions(t, r, src, m)
 	if next, err := r.App.Build(ctx, src, nil, device.Selector{}, ledger.Manifest{}); err == nil || next.Manifest.Batch != "" {
 		t.Fatalf("missing source published: %+v %v", next, err)
 	}
@@ -130,6 +133,33 @@ func TestObservationPublicationAndReplay(t *testing.T) {
 		t.Fatalf("failed collection moved LATEST: %s %v", last, err)
 	}
 	checkIncompleteProjection(t, r, m, body)
+}
+
+func checkReplaySourceVersions(t *testing.T, r *Resources, src workflow.Source, m ledger.Manifest) {
+	t.Helper()
+	path := filepath.Join(r.Data, "ledger", m.Batch, "manifest.json")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := bytes.Replace(body, []byte(m.ExternalSources["wlan"]), []byte(m.ExternalSources["dc"]), 1)
+	if bytes.Equal(bad, body) {
+		t.Fatal("source versions absent from the published manifest")
+	}
+	if err := os.WriteFile(path, bad, 0600); err != nil {
+		t.Fatal(err)
+	}
+	next, err := r.App.Build(t.Context(), src, nil, device.Selector{}, ledger.Manifest{ReplayedFrom: m.Batch})
+	if err == nil || !strings.Contains(err.Error(), "source list mismatch") || next.Manifest.Batch != "" {
+		t.Fatalf("replay published conflicting source versions: %+v %v", next, err)
+	}
+	if err := os.WriteFile(path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.ExternalDigest = ""
+	if err := r.ReadObservationBatch(t.Context(), m, func(*sql.DB) error { return nil }, func([]overlay.Snapshot) error { return nil }); err == nil {
+		t.Fatal("accepted a source list with no aggregate digest")
+	}
 }
 
 func lookupObservation(t *testing.T, r *Resources, m ledger.Manifest, indexed bool) {
@@ -171,6 +201,16 @@ func checkIncompleteProjection(t *testing.T, r *Resources, m ledger.Manifest, bo
 	}
 	lookupObservation(t, r, m, false)
 	path := filepath.Join(r.Data, "ledger", m.Batch, "external.json")
+	ip := netip.MustParseAddr("192.0.2.10")
+	mac := swtele.MAC{2, 0, 0, 0, 0, 0x10}
+	byIP, err := r.FindObservation(ctx, m, ip, overlay.Scope{}, m.ObservationSkew)
+	if err != nil || len(byIP.Matches) != 1 || byIP.Matches[0].AP != "AP-1" {
+		t.Fatalf("IP lookup lost the frozen AP: %+v %v", byIP, err)
+	}
+	byMAC, err := r.FindMACObservation(ctx, m, mac, overlay.Scope{}, m.ObservationSkew)
+	if err != nil || len(byMAC.Matches) != 1 || byMAC.Matches[0].AP != "AP-1" {
+		t.Fatalf("MAC lookup lost the frozen AP: %+v %v", byMAC, err)
+	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
