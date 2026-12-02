@@ -15,7 +15,8 @@ func (a *app) inventoryCmd() *cobra.Command {
 	var file string
 	cmd := &cobra.Command{
 		Use: "inventory", Short: "列出设备清单中的设备", Args: cobra.NoArgs,
-		Example: "  swtele inventory --select site=hq --exclude 'hostname=LAB-*'",
+		Example: `  swtele inventory --select site=hq --exclude 'hostname=LAB-*'
+  swtele inventory --select platform=cisco_nxos --exclude id=lab-core --json`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			sel, err := deviceSelection(cmd, nil)
 			if err != nil {

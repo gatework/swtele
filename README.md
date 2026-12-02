@@ -36,6 +36,7 @@ swtele ledger diff                                   # 与上一批次比较
 swtele history 192.0.2.10                     # 终端接入轨迹
 swtele collect --select site=hq                        # 在线采集（需 inventory 与凭据）
 swtele inventory --select site=hq --exclude 'hostname=LAB-*' # 筛选配置清单，包含尚未采集的设备
+swtele inventory --select platform=cisco_nxos --exclude id=lab-core --json # 按平台导出清单并排除指定设备
 swtele health --collect --select site=hq --exclude 'hostname=LAB-*' --parallel 8   # 采集该站点设备的健康证据
 swtele health --collect --max-age 10m                  # 复用十分钟内完整的所需维度
 swtele collection status --select site=hq              # 查看各设备最近采集和观测时间
