@@ -149,6 +149,19 @@ func TestDiscover(t *testing.T) {
 			t.Fatalf("observer or address mismatch: %+v", c)
 		}
 	}
+	// Both addressed candidates and the unassigned observation remain visible together.
+	all := topology.Build(l).Discover(l)
+	if len(all) != 3 {
+		t.Fatalf("distinct discovery candidates: %+v", all)
+	}
+	addresses := map[netip.Addr]bool{}
+	for _, candidate := range all {
+		if len(candidate.SeenBy) != 1 || addresses[candidate.Mgmt] {
+			t.Fatalf("ambiguous observations merged: %+v", all)
+		}
+		addresses[candidate.Mgmt] = true
+	}
+
 	d.Neighbors[0].System = "edge-9.example"
 	d.Neighbors[1].System = "edge-9.other"
 	d.Neighbors = append(d.Neighbors, d.Neighbors[0])

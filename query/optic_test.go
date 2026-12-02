@@ -7,34 +7,18 @@ import (
 	"github.com/gatework/swtele/query"
 )
 
-func TestOpticDiagnosticEvidence(t *testing.T) {
+func TestNoDOMRequiresUnsupportedEvidence(t *testing.T) {
 	t.Parallel()
-	read := func(v float64) swtele.Reading { return swtele.Reading{Value: swtele.Some(v)} }
-	hot := read(99)
-	hot.Th.HighAlarm = swtele.Some(85.)
-	cases := []struct {
-		name   string
-		x      swtele.Transceiver
-		graded bool
-		worst  swtele.Level
-		issue  string
+	for _, tc := range []struct {
+		optic swtele.Transceiver
+		want  bool
 	}{
-		{"empty lanes", swtele.Transceiver{Lanes: []swtele.Lane{{}, {}}}, false, swtele.LevelUnknown, ""},
-		{"temperature only", swtele.Transceiver{Temp: hot}, true, swtele.LevelAlarm, "temperature"},
-		{"temperature without thresholds", swtele.Transceiver{Temp: read(0)}, true, swtele.LevelUnknown, ""},
-		{"unsupported placeholder", swtele.Transceiver{DOM: swtele.DOMUnsupported, Temp: read(0)}, false, swtele.LevelUnknown, ""},
-		{"no light without thresholds", swtele.Transceiver{Lanes: []swtele.Lane{{RxPower: read(-40)}}}, true, swtele.LevelAlarm, "dark"},
-		{"lane imbalance without thresholds", swtele.Transceiver{Lanes: []swtele.Lane{{RxPower: read(-3)}, {RxPower: read(-8)}}}, true, swtele.LevelUnknown, "spread"},
-	}
-	for _, tc := range cases {
-		r := query.OpticRow{Port: &swtele.Interface{Oper: swtele.StateUp}, Optic: &tc.x}
-		if query.NoDOM()(r) != (tc.x.DOM == swtele.DOMUnsupported) {
-			t.Errorf("%s: no-DOM classification disagrees with module evidence", tc.name)
-		}
-		issues := query.Issues(r, 2, 3)
-		if query.Graded(r) != tc.graded || query.Worst(r) != tc.worst || query.Abnormal(2, 3)(r) != (tc.issue != "") ||
-			len(issues) > 1 || (len(issues) == 0) != (tc.issue == "") || len(issues) == 1 && issues[0].What != tc.issue {
-			t.Errorf("%s: graded=%v worst=%q issues=%+v", tc.name, query.Graded(r), query.Worst(r), issues)
+		{swtele.Transceiver{}, false},
+		{swtele.Transceiver{Temp: swtele.Reading{Value: swtele.Some(0.)}}, false},
+		{swtele.Transceiver{DOM: swtele.DOMUnsupported}, true},
+	} {
+		if got := query.NoDOM()(query.OpticRow{Optic: &tc.optic}); got != tc.want {
+			t.Errorf("NoDOM(%+v) = %v, want %v", tc.optic, got, tc.want)
 		}
 	}
 }

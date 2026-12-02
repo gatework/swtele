@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
@@ -52,6 +53,38 @@ func archiveRead[T any](ctx context.Context, root string, query func(*sqlite.His
 	var value T
 	err := sqlite.ReadHistory(ctx, root, func(h *sqlite.History) error { v, err := query(h); value = v; return err })
 	return value, err
+}
+
+// AddressView replays the verified projection for this file manifest. An
+// unindexed or expired projection lets the caller read the exact file batch.
+func (r *Resources) AddressView(ctx context.Context, m ledger.Manifest, targets []string) (*workflow.View, error) {
+	b, err := archiveRead(ctx, r.Data, func(h *sqlite.History) (workflow.HistoricalBatch, error) {
+		row, _, err := h.SelectBatch(ctx, m.Batch, time.Time{})
+		return row, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !b.Detail {
+		return nil, ledger.ErrNoBatch
+	}
+	l, stored, err := sqlite.LoadAddressBatch(ctx, r.Data, b.Batch, b.At, targets)
+	if err != nil {
+		return nil, err
+	}
+	// Receipts are encoded separately by both stores.
+	file, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	indexed, err := json.Marshal(stored)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(file, indexed) {
+		return nil, errors.New("历史索引与所选台账不一致")
+	}
+	return &workflow.View{Ledger: l, Manifest: stored, Graph: topology.Build(l)}, nil
 }
 
 // SelectBatch selects an explicit publication or the latest one at a cutoff.

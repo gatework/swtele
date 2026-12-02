@@ -9,6 +9,7 @@ import (
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/metrics"
 )
@@ -29,7 +30,7 @@ func (a ArchiveReader) Attachments(ctx context.Context, ip, mac string, from, to
 	err = sqlite.ReadHistory(ctx, a.r.Data, func(h *sqlite.History) error {
 		indexed = true
 		var err error
-		result, err = h.WindowAttachments(ctx, ip, mac, from, to, func(p sqlite.BatchPoint) ([]locate.Sighting, error) {
+		result, err = h.WindowAttachmentsWithFiles(ctx, ip, mac, from, to, func(p sqlite.BatchPoint) ([]locate.Sighting, error) {
 			v, err := a.view(ctx, archivePoint{BatchPoint: p})
 			if err != nil {
 				return nil, err
@@ -38,7 +39,7 @@ func (a ArchiveReader) Attachments(ctx context.Context, ip, mac string, from, to
 				return nil, err
 			}
 			return a.r.archiveEndpointRows(ctx, v, ip, mac, cutoff)
-		}, files...)
+		}, files)
 		return err
 	})
 	if err == nil && !indexed {
@@ -63,7 +64,7 @@ func (a ArchiveReader) fileAttachments(ctx context.Context, ip, mac string, from
 		}
 		for _, s := range obs {
 			if !s.ObservedAt.Before(cutoff) && !s.ObservedAt.Before(from) && (to.IsZero() || s.ObservedAt.Before(to)) && matchesEndpoint(s, ip, mac) {
-				files = append(files, sqlite.PublishedSighting{Point: p.BatchPoint, Sighting: s})
+				files = append(files, sqlite.PublishedSighting{Batch: p.ID, Published: p.At, Sighting: s})
 			}
 		}
 	}
@@ -103,4 +104,9 @@ func observedWindow(v *workflow.View, rows []locate.Sighting, cutoff time.Time) 
 		}
 		return len(s.Associations) == 0 && !slices.ContainsFunc(s.Ports, func(p locate.Port) bool { return fresh(p.Mgmt, swtele.DimMAC) })
 	})
+}
+
+// EndpointRecords reads the endpoint history knowable at this publication.
+func (a ArchiveReader) EndpointRecords(ctx context.Context, through ledger.Manifest) ([]locate.Record, error) {
+	return a.r.EndpointRecords(ctx, through.Batch, "", "")
 }

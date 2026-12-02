@@ -85,10 +85,6 @@ func (f *opticFilters) predicate(cmd *cobra.Command) (query.Optic, error) {
 
 // opticLevel renders the grade of a module: only up ports with
 // diagnostics are graded.
-func opticLevel(r query.OpticRow) string {
-	return defaultOpticThresholds.opticLevel(r)
-}
-
 func (thresholds opticThresholds) opticLevel(r query.OpticRow) string {
 	switch {
 	case !r.Port.Up():
@@ -222,13 +218,18 @@ func printOptic(a *app, r query.OpticRow) {
 
 type opticSummaryRow struct {
 	portEnd
-	Oper   swtele.State        `json:"oper"`
-	Optic  *swtele.Transceiver `json:"optic"`
-	Graded bool                `json:"graded"`
-	Margin swtele.Opt[float64] `json:"rx_margin_db"`
-	Issues []query.Issue       `json:"issues,omitempty"`
+	Oper       swtele.State        `json:"oper"`
+	Optic      *swtele.Transceiver `json:"optic"`
+	Graded     bool                `json:"graded"`
+	Assessment string              `json:"assessment"`
+	Margin     swtele.Opt[float64] `json:"rx_margin_db"`
+	Issues     []query.Issue       `json:"issues,omitempty"`
 }
 
 func (thresholds opticThresholds) summarizeOptic(r query.OpticRow) opticSummaryRow {
-	return opticSummaryRow{portEnd{r.Device.Name(), r.Port.Name, r.Device.Identity.Mgmt}, r.Port.Oper, r.Optic, query.Graded(r), observed(query.RxMargin(r)), query.Issues(r, thresholds.margin, thresholds.spread)}
+	return opticSummaryRow{
+		portEnd: portEnd{r.Device.Name(), r.Port.Name, r.Device.Identity.Mgmt},
+		Oper:    r.Port.Oper, Optic: r.Optic, Graded: query.Graded(r), Assessment: thresholds.opticLevel(r),
+		Margin: observed(query.RxMargin(r)), Issues: query.Issues(r, thresholds.margin, thresholds.spread),
+	}
 }

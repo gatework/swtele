@@ -132,6 +132,7 @@ func expand(s *session, hops int) []*swtele.Device {
 	return out
 }
 
+// Graph labels can repeat. A name alone identifies a local sighting.
 type graphNodes map[string]string
 
 func (nodes graphNodes) id(end topology.End, link topology.Link) string {

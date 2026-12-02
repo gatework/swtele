@@ -44,9 +44,13 @@ type Summary struct {
 	Physical int    `json:"physical"`
 	Up       int    `json:"up"`
 	Down     int    `json:"down"`
-	Disabled int    `json:"disabled"`
-	Idle     []Idle `json:"idle,omitempty"`
-	Hot      []Hot  `json:"hot,omitempty"`
+	// Spare is the subset of down ports eligible for reuse before applying IdleDays.
+	Spare    int `json:"spare"`
+	Disabled int `json:"disabled"`
+	// Other includes standby, testing and ports with no operational state.
+	Other int    `json:"other,omitempty"`
+	Idle  []Idle `json:"idle,omitempty"`
+	Hot   []Hot  `json:"hot,omitempty"`
 }
 
 // Device summarizes d.
@@ -73,11 +77,17 @@ func Device(d *swtele.Device, o Options) Summary {
 			if load := i.Utilization(cfg).Peak(); load.OK && load.V >= o.HotPercent {
 				s.Hot = append(s.Hot, Hot{Port: i.Name, Desc: i.Desc, Percent: load.V, Speed: i.Speed.V})
 			}
-		default:
+		case i.Oper == swtele.StateDown:
 			s.Down++
+			if !d.SparePort(i, cfg) {
+				continue
+			}
+			s.Spare++
 			if since, never, ok := i.DownFor(cfg, d.CollectedAt(swtele.DimFlap)); ok && (never || since >= window) {
 				s.Idle = append(s.Idle, Idle{Port: i.Name, Desc: i.Desc, Since: since, Never: never})
 			}
+		default:
+			s.Other++
 		}
 	}
 	slices.SortFunc(s.Hot, func(a, b Hot) int { return cmp.Compare(b.Percent, a.Percent) })

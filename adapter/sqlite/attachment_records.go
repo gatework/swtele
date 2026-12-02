@@ -4,15 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/netip"
-
-	"github.com/gatework/swtele/locate"
+	"slices"
 )
-
-// PublishedSighting binds a timed endpoint observation to the publication that made it known.
-type PublishedSighting struct {
-	Point    BatchPoint
-	Sighting locate.Sighting
-}
 
 // AttachmentRecordsThrough reads persisted evidence and identifies older projections
 // requiring replay. Both publication order and sample time are bounded by chosen.
@@ -29,6 +22,18 @@ func (h *History) AttachmentRecordsThrough(ctx context.Context, chosen BatchPoin
 			repair[p.ID] = true
 		}
 	}
+	rows, err := h.publishedSightings(ctx, chosen, ip, mac)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows = slices.DeleteFunc(rows, func(row PublishedSighting) bool {
+		s := row.Sighting
+		return repair[row.Batch] && len(s.Associations) == 0 && s.Level != "wireless_ap" && s.Level != "vpc"
+	})
+	return rows, missing, nil
+}
+
+func (h *History) publishedSightings(ctx context.Context, chosen BatchPoint, ip, mac string) ([]PublishedSighting, error) {
 	q := `SELECT e.batch,p.at,e.payload FROM hist_endpoint e JOIN hist_batch p ON p.batch=e.batch
 		WHERE (p.at,p.batch)<=(?,?) AND e.sampled<=?`
 	args := []any{chosen.At.UnixNano(), chosen.ID, chosen.At.UnixNano()}
@@ -42,7 +47,7 @@ func (h *History) AttachmentRecordsThrough(ctx context.Context, chosen BatchPoin
 	}
 	rows, err := h.db.QueryContext(ctx, q+" ORDER BY e.sampled,p.at,p.batch,e.ip,e.mac,e.host,e.port", args...)
 	if err != nil {
-		return nil, nil, storageError("read endpoint records", err)
+		return nil, storageError("read endpoint records", err)
 	}
 	defer rows.Close()
 	var out []PublishedSighting
@@ -50,19 +55,16 @@ func (h *History) AttachmentRecordsThrough(ctx context.Context, chosen BatchPoin
 		var r PublishedSighting
 		var at int64
 		var body []byte
-		if err := rows.Scan(&r.Point.ID, &at, &body); err != nil {
-			return nil, nil, storageError("read endpoint publication", err)
+		if err := rows.Scan(&r.Batch, &at, &body); err != nil {
+			return nil, storageError("read endpoint publication", err)
 		}
 		if err := json.Unmarshal(body, &r.Sighting); err != nil {
-			return nil, nil, storageError("decode endpoint observation", err)
+			return nil, storageError("decode endpoint observation", err)
 		}
-		r.Point.At = stamp(at)
-		s := r.Sighting
-		if !repair[r.Point.ID] || len(s.Associations) > 0 || s.Level == "wireless_ap" || s.Level == "vpc" {
-			out = append(out, r)
-		}
+		r.Published = stamp(at)
+		out = append(out, r)
 	}
-	return out, missing, storageError("iterate endpoint records", rows.Err())
+	return out, storageError("iterate endpoint records", rows.Err())
 }
 
 // Older projections sometimes used the IPv4-mapped textual spelling.

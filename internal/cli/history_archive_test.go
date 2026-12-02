@@ -15,6 +15,7 @@ import (
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 
+	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/overlay"
 )
@@ -63,6 +64,18 @@ func TestHistoryArchiveCommands(t *testing.T) {
 			t.Fatalf("invalid table evidence: %+v %+v", arp, fdb)
 		}
 	}
+	// Compare the same pinned public query before and after SQLite projection.
+	readPath := func() json.RawMessage {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := Run(t.Context(), []string{"path", ip.String(), hw.String(), "--batch", ids[0], "--json"}, Env{Home: l.home, Stdout: &stdout, Stderr: &stderr})
+		var doc struct{ Result json.RawMessage }
+		if code > 1 || json.Unmarshal(stdout.Bytes(), &doc) != nil || len(doc.Result) == 0 || string(doc.Result) == "null" {
+			t.Fatalf("pinned path: %d %s %s", code, stdout.String(), stderr.String())
+		}
+		return doc.Result
+	}
+	before := readPath()
 	checkFacts()
 	var evpn []overlay.Binding
 	checkEVPN := func() {
@@ -99,6 +112,14 @@ func TestHistoryArchiveCommands(t *testing.T) {
 		t.Fatalf("repeat: %+v", filled)
 	}
 	checkFacts()
+	if after := readPath(); !bytes.Equal(before, after) {
+		t.Fatal("indexed path differs from file path")
+	}
+	var empty []workflow.AddressEvidence
+	l.run(t, 0, &empty, "ledger", "fdb", "--batch", ids[0], "--device", "edge", "--ip", "192.0.2.99")
+	if len(empty) != 0 {
+		t.Fatalf("unexpected FDB match: %v", empty)
+	}
 	var changes []workflow.HistoricalChange
 	l.run(t, 0, &changes, "ledger", "changes", "--batch", ids[1], "--kind", "version")
 	if len(changes) != 1 || changes[0].Previous != ids[0] || changes[0].Before != "old" || changes[0].After != "new" {
@@ -172,9 +193,10 @@ func TestAddressTableCoverageAndReporter(t *testing.T) {
 	current := storeBatch(at, mac)
 	type document struct {
 		Result    []workflow.AddressEvidence
-		Freshness []struct {
-			workflow.TableEvidence
-			ExpiredBatch string `json:"expired_batch"`
+		Freshness struct {
+			Mode    string
+			Tables  []workflow.TableEvidence
+			Expired []string `json:"expired_batches"`
 		}
 	}
 	query := func(t *testing.T, code int, args ...string) document {
@@ -211,10 +233,10 @@ func TestAddressTableCoverageAndReporter(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				args := append([]string{"ledger", tc.kind, "--batch", current, "--device", tc.owner}, tc.options...)
 				doc := query(t, tc.code, args...)
-				if doc.Result == nil || len(doc.Result) != tc.rows || len(doc.Freshness) != 1 {
+				if doc.Result == nil || len(doc.Result) != tc.rows || doc.Freshness.Mode != "ledger" || len(doc.Freshness.Tables) != 1 {
 					t.Fatalf("%v: %+v", args, doc)
 				}
-				m := doc.Freshness[0]
+				m := doc.Freshness.Tables[0]
 				if m.Batch != current || m.DeviceID != tc.id || m.Coverage != tc.coverage || m.Mgmt == "" || (tc.coverage == evidence.StatusComplete && !m.ObservedAt.Equal(at)) {
 					t.Fatalf("wrong table observation %+v", m)
 				}
@@ -250,11 +272,34 @@ func TestAddressTableCoverageAndReporter(t *testing.T) {
 	var prune workflow.PruneResult
 	l.run(t, 0, &prune, "ledger", "prune")
 	win := query(t, 1, "ledger", "fdb", "--device", "switch", "--ip", target.String(), "--from", oldAt.Add(-time.Hour).Format(time.RFC3339))
-	if len(win.Result) != 1 || win.Result[0].Batch != current || len(win.Freshness) != 2 || win.Freshness[0].Batch != current || win.Freshness[1].ExpiredBatch != old {
+	if len(win.Result) != 1 || win.Result[0].Batch != current || len(win.Freshness.Tables) != 1 || win.Freshness.Tables[0].Batch != current || len(win.Freshness.Expired) != 1 || win.Freshness.Expired[0] != old {
 		t.Fatalf("expired and empty evidence conflated: %+v", win)
 	}
 	var out, diag bytes.Buffer
 	if code := Run(t.Context(), []string{"ledger", "arp", "--offline", "--batch", old, "--device", "switch", "--json"}, Env{Home: l.home, Stdout: &out, Stderr: &diag}); code != 2 || !strings.Contains(diag.String(), "裁剪") {
 		t.Fatalf("expired fixed batch: %d %s %s", code, &out, &diag)
+	}
+}
+
+func TestIndexedPathRejectsAnotherManifest(t *testing.T) {
+	t.Parallel()
+	l := newRiskLedger(t)
+	host := netip.MustParseAddr("192.0.2.1")
+	batch := l.save(t, swtele.New(device.Device{ID: "edge", Mgmt: host}, time.Now().UTC()))
+	var result workflow.BackfillResult
+	l.run(t, 0, &result, "ledger", "backfill")
+
+	db, err := sqlite.OpenWriter(t.Context(), l.store.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(t.Context(), "UPDATE hist_batch SET manifest=json_set(CAST(manifest AS TEXT),'$.source','other') WHERE batch=?", batch); err != nil {
+		t.Fatal(err)
+	}
+	var out, diag bytes.Buffer
+	code := Run(t.Context(), []string{"path", "192.0.2.2", "192.0.2.3", "--batch", batch, "--json"}, Env{Home: l.home, Stdout: &out, Stderr: &diag})
+	if code == 0 || out.Len() != 0 || !strings.Contains(diag.String(), "所选台账不一致") {
+		t.Fatalf("path accepted divergent file and archive evidence: exit %d, stdout %s, stderr %s", code, &out, &diag)
 	}
 }

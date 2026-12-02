@@ -171,3 +171,6 @@ func Feeds[S any](steps []Step[S], command string) []evidence.Dimension {
 func NewStep[S any](command string, decode func(*Doc, S), dims ...evidence.Dimension) Step[S] {
 	return Step[S]{Command: command, Dims: dims, Decode: decode}
 }
+
+// WithEmptyBody accepts a silent success for commands with no rows.
+func (s Step[S]) WithEmptyBody() Step[S] { s.AllowEmpty = true; return s }

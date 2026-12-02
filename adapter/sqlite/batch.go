@@ -79,13 +79,9 @@ func LoadBatch(ctx context.Context, root string, p BatchPoint) (*ledger.Ledger, 
 	return loadBatch(ctx, root, p, nil)
 }
 
-// LoadAddressBatch reconstructs topology and routing models with just the address rows
-// needed by a location query. The archived port counts still describe the whole FDB.
-func LoadAddressBatch(ctx context.Context, root string, p BatchPoint, targets []string) (*ledger.Ledger, ledger.Manifest, error) {
-	if len(targets) == 0 {
-		return nil, ledger.Manifest{}, errors.New("sqlite: missing address targets")
-	}
-	return loadBatch(ctx, root, p, targets)
+// LoadAddressBatch opens the normalized archive for a path query.
+func LoadAddressBatch(ctx context.Context, root string, batch string, at time.Time, targets []string) (*ledger.Ledger, ledger.Manifest, error) {
+	return loadBatch(ctx, root, BatchPoint{ID: batch, At: at, Detail: true, legacy: true}, targets)
 }
 
 func loadBatch(ctx context.Context, root string, p BatchPoint, targets []string) (*ledger.Ledger, ledger.Manifest, error) {

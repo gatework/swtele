@@ -131,7 +131,10 @@ type DeviceDetail struct {
 }
 
 // DeviceDetail reads one effective identity, including its disable and override state.
-func (s *Store) DeviceDetail(ctx context.Context, yaml []device.Device, addr netip.Addr) (DeviceDetail, error) {
+func (s *Store) DeviceDetail(ctx context.Context, addr netip.Addr, yaml []device.Device) (DeviceDetail, error) {
+	if !addr.IsValid() {
+		return DeviceDetail{}, errors.New("设备管理地址无效")
+	}
 	rows, err := s.previewRows(ctx, yaml, addr.Unmap())
 	if err != nil {
 		return DeviceDetail{}, err

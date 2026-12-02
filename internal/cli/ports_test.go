@@ -147,8 +147,11 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 	if text := run("optics", "--abnormal", "--abnormal-margin", "5"); !strings.Contains(text, "收光余量不足") || !strings.Contains(text, "异常 1") {
 		t.Fatalf("optical margin: %s", text)
 	}
-	var modules []struct{ Issues []struct{ What string } }
-	if err := readResult(&modules, "optics", "--abnormal", "--abnormal-margin", "5", "--json"); err != nil || len(modules) != 1 || len(modules[0].Issues) != 1 || modules[0].Issues[0].What != "margin" {
+	var modules []struct {
+		Assessment string
+		Issues     []struct{ What string }
+	}
+	if err := readResult(&modules, "optics", "--abnormal", "--abnormal-margin", "5", "--json"); err != nil || len(modules) != 1 || modules[0].Assessment != "收光余量不足" || len(modules[0].Issues) != 1 || modules[0].Issues[0].What != "margin" {
 		t.Fatalf("optical issues: %+v, %v", modules, err)
 	}
 	if err := readResult(&modules, "optics", "--margin-below", "0", "--json"); err != nil || len(modules) != 0 {

@@ -27,14 +27,14 @@ type state struct {
 var steps = []clidoc.Step[*state]{
 	clidoc.NewStep("show interface all", decodeInterfaces, swtele.DimInterfaces, swtele.DimAddresses),
 	clidoc.NewStep("show counter interface all", decodeCounters, swtele.DimCounters),
-	{Command: "show lacp aggregate-ethernet all", Decode: decodeLACP, Dims: []evidence.Dimension{swtele.DimAggregates}, AllowEmpty: true},
+	clidoc.NewStep("show lacp aggregate-ethernet all", decodeLACP, swtele.DimAggregates).WithEmptyBody(),
 	clidoc.NewStep("show running resource-monitor second last 5", decodeMonitor, swtele.DimCPU),
 	clidoc.NewStep("show system resources", decodeResources, swtele.DimCPU, swtele.DimMemory),
 	clidoc.NewStep("show system environmentals thermal", decodeEnv("thermal"), swtele.DimEnvironment), //nolint:misspell // PAN-OS command
 	clidoc.NewStep("show system environmentals fans", decodeEnv("fans"), swtele.DimEnvironment),       //nolint:misspell // PAN-OS command
 	clidoc.NewStep("show system environmentals power", decodeEnv("power"), swtele.DimEnvironment),     //nolint:misspell // PAN-OS command
 	clidoc.NewStep("show routing protocol ospf neighbor", decodeOSPF, swtele.DimOSPF),
-	{Command: "show routing protocol bgp summary", Decode: decodeBGP, Dims: []evidence.Dimension{swtele.DimBGP}, AllowEmpty: true},
+	clidoc.NewStep("show routing protocol bgp summary", decodeBGP, swtele.DimBGP).WithEmptyBody(),
 	clidoc.NewStep("show arp all", decodeARP, swtele.DimARP),
 	clidoc.NewStep("show mac all", decodeMAC, swtele.DimMAC),
 	clidoc.NewStep("show transceiver all", decodeTransceiver, swtele.DimOptics),

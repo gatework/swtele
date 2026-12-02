@@ -10,13 +10,17 @@ import (
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
-
 	"github.com/gatework/swtele/locate"
 )
 
 // WindowAttachments serves published observations directly. For older indexes it
 // reconstructs the queried observations from retained models without backfilling.
-func (h *History) WindowAttachments(ctx context.Context, ip, mac string, from, to time.Time, replay func(BatchPoint) ([]locate.Sighting, error), files ...PublishedSighting) ([]locate.Sighting, error) {
+func (h *History) WindowAttachments(ctx context.Context, ip, mac string, from, to time.Time, replay func(BatchPoint) ([]locate.Sighting, error)) ([]locate.Sighting, error) {
+	return h.WindowAttachmentsWithFiles(ctx, ip, mac, from, to, replay, nil)
+}
+
+// WindowAttachmentsWithFiles merges retained file sightings with the indexed window.
+func (h *History) WindowAttachmentsWithFiles(ctx context.Context, ip, mac string, from, to time.Time, replay func(BatchPoint) ([]locate.Sighting, error), files []PublishedSighting) ([]locate.Sighting, error) {
 	pending, err := h.pendingAttachmentPoints(ctx)
 	if err != nil {
 		return nil, err
@@ -29,8 +33,8 @@ func (h *History) WindowAttachments(ctx context.Context, ip, mac string, from, t
 		var s PublishedSighting
 		var body []byte
 		var published int64
-		err := row.Scan(&s.Point.ID, &published, &body)
-		s.Point.At = stamp(published)
+		err := row.Scan(&s.Batch, &published, &body)
+		s.Published = stamp(published)
 		if err == nil {
 			err = json.Unmarshal(body, &s.Sighting)
 			s.Sighting.IP = s.Sighting.IP.Unmap()
@@ -47,7 +51,7 @@ func (h *History) WindowAttachments(ctx context.Context, ip, mac string, from, t
 	result := slices.Clone(files)
 	for _, row := range stored {
 		// The persistent repair also preserves frozen cross-domain evidence.
-		if !repairing[row.Point.ID] || len(row.Sighting.Associations) > 0 || row.Sighting.Level == "wireless_ap" || row.Sighting.Level == "vpc" {
+		if !repairing[row.Batch] || len(row.Sighting.Associations) > 0 || row.Sighting.Level == "wireless_ap" || row.Sighting.Level == "vpc" {
 			result = append(result, row)
 		}
 	}
@@ -59,7 +63,7 @@ func (h *History) WindowAttachments(ctx context.Context, ip, mac string, from, t
 		for _, s := range obs {
 			at := s.ObservedAt.UnixNano()
 			if at >= lo && at < hi && (ip == "" || s.IP.Unmap().String() == ip) && (mac == "" || s.MAC.String() == mac) {
-				result = append(result, PublishedSighting{Sighting: s, Point: p})
+				result = append(result, PublishedSighting{Sighting: s, Batch: p.ID, Published: p.At})
 			}
 		}
 	}
@@ -73,7 +77,7 @@ func OrderedAttachments(rows []PublishedSighting) []locate.Sighting {
 		return cmp.Or(a.ObservedAt.Compare(b.ObservedAt), cmp.Compare(a.IP.String(), b.IP.String()), cmp.Compare(a.MAC.String(), b.MAC.String()), cmp.Compare(a.Mgmt, b.Mgmt), cmp.Compare(a.Port, b.Port), cmp.Compare(a.Site, b.Site), cmp.Compare(a.VRF, b.VRF), cmp.Compare(a.VLAN, b.VLAN), cmp.Compare(a.DeviceID, b.DeviceID))
 	}
 	slices.SortStableFunc(rows, func(a, b PublishedSighting) int {
-		return cmp.Or(compareKey(a.Sighting, b.Sighting), a.Point.At.Compare(b.Point.At), cmp.Compare(a.Point.ID, b.Point.ID))
+		return cmp.Or(compareKey(a.Sighting, b.Sighting), a.Published.Compare(b.Published), cmp.Compare(a.Batch, b.Batch))
 	})
 	rows = slices.CompactFunc(rows, func(a, b PublishedSighting) bool { return compareKey(a.Sighting, b.Sighting) == 0 })
 	out := make([]locate.Sighting, 0, len(rows))
@@ -139,4 +143,16 @@ func (h *History) RestoreAttachmentTimes(ctx context.Context, batch string, l *l
 		}
 	}
 	return storageError("iterate archived table clocks", rows.Err())
+}
+
+// PublishedSighting keeps an endpoint observation tied to the publication that recorded it.
+type PublishedSighting struct {
+	Batch     string
+	Published time.Time
+	Sighting  locate.Sighting
+}
+
+// SightingsThrough excludes observations from later publications, even when their samples are older.
+func (h *History) SightingsThrough(ctx context.Context, through ledger.Manifest) ([]PublishedSighting, error) {
+	return h.publishedSightings(ctx, BatchPoint{ID: through.Batch, At: through.At}, "", "")
 }

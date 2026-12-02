@@ -40,7 +40,7 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep("show ip bgp summary", decodeBGP, swtele.DimBGP),
 	clidoc.NewStep("show ip arp", decodeARP, swtele.DimARP),
 	clidoc.NewStep("show mac address-table", decodeMAC, swtele.DimMAC),
-	{Command: "show logging", Prefix: true, Decode: decodeLog, Dims: []evidence.Dimension{swtele.DimLogs}, AllowEmpty: true},
+	clidoc.NewPrefixStep("show logging", decodeLog, swtele.DimLogs).WithEmptyBody(),
 	clidoc.NewStep("show lldp neighbors detail", decodeLLDP, swtele.DimNeighbors),
 	clidoc.NewStep("show cdp neighbors detail", decodeCDP, swtele.DimNeighbors),
 }

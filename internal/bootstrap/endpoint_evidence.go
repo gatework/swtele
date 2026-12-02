@@ -96,7 +96,7 @@ func (r *Resources) EndpointRecords(ctx context.Context, batch, ip, mac string) 
 		}
 		for _, s := range obs {
 			if !s.ObservedAt.After(chosen.At) && matchesEndpoint(s, ip, mac) {
-				rows = append(rows, sqlite.PublishedSighting{Point: p.BatchPoint, Sighting: s})
+				rows = append(rows, sqlite.PublishedSighting{Batch: p.ID, Published: p.At, Sighting: s})
 			}
 		}
 	}
@@ -120,7 +120,7 @@ func (a ArchiveReader) replayEndpoints(ctx context.Context, p archivePoint, ip, 
 func endpointHistory(rows []sqlite.PublishedSighting) []locate.Record {
 	slices.SortStableFunc(rows, func(a, b sqlite.PublishedSighting) int {
 		x, y := a.Sighting, b.Sighting
-		return cmp.Or(x.ObservedAt.Compare(y.ObservedAt), a.Point.At.Compare(b.Point.At), cmp.Compare(a.Point.ID, b.Point.ID), x.IP.Compare(y.IP), cmp.Compare(x.MAC.String(), y.MAC.String()), cmp.Compare(x.Mgmt, y.Mgmt), cmp.Compare(x.Port, y.Port))
+		return cmp.Or(x.ObservedAt.Compare(y.ObservedAt), a.Published.Compare(b.Published), cmp.Compare(a.Batch, b.Batch), x.IP.Compare(y.IP), cmp.Compare(x.MAC.String(), y.MAC.String()), cmp.Compare(x.Mgmt, y.Mgmt), cmp.Compare(x.Port, y.Port))
 	})
 	indices := map[locate.EndpointKey]int{}
 	out := []locate.Record{}
@@ -133,7 +133,7 @@ func endpointHistory(rows []sqlite.PublishedSighting) []locate.Record {
 			indices[s.Key()] = i
 			out = append(out, locate.Record{})
 		}
-		out[i].Observe(s, row.Point.ID)
+		out[i].Observe(s, row.Batch)
 	}
 	return out
 }

@@ -17,8 +17,6 @@ import (
 	"github.com/gatework/swtele/topology"
 )
 
-const portStatuses = "up、down、admin-down、standby、testing、monitoring、unknown、err-disabled、stp-down"
-
 // portFilters are the scenario filters of the port and errors commands.
 type portFilters struct {
 	port, status, idle, flapping, speedBelow, mode, role, desc string
@@ -31,7 +29,7 @@ type portFilters struct {
 func (f *portFilters) add(cmd *cobra.Command) {
 	fl := cmd.Flags()
 	fl.StringVar(&f.port, "port", "", flagPort)
-	fl.StringVar(&f.status, "status", "", flagStatus+"、standby、testing、monitoring、unknown")
+	fl.StringVar(&f.status, "status", "", flagStatus)
 	fl.StringVar(&f.idle, "idle", "", flagIdle)
 	fl.StringVar(&f.flapping, "flapping", "", flagFlapping)
 	fl.StringVar(&f.speedBelow, "speed-below", "", flagSpeedBelow)

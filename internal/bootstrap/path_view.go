@@ -10,11 +10,9 @@ import (
 	"time"
 
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/overlay"
-	"github.com/gatework/swtele/topology"
 )
 
 // PathView reads one publication. Indexed address queries retain the topology,
@@ -38,7 +36,7 @@ func (a ArchiveReader) PathView(ctx context.Context, batch string, at time.Time,
 	if !p.indexed || len(targets) == 0 {
 		return a.view(ctx, p)
 	}
-	m, err := sqlite.LoadBatchManifest(ctx, a.r.Data, p.BatchPoint)
+	m, err := a.r.PublicationManifest(ctx, p.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -49,14 +47,14 @@ func (a ArchiveReader) PathView(ctx context.Context, batch string, at time.Time,
 	if len(all) == 0 {
 		return a.view(ctx, p)
 	}
-	l, m, err := sqlite.LoadAddressBatch(ctx, a.r.Data, p.BatchPoint, all)
+	view, err := a.r.AddressView(ctx, m, all)
 	if errors.Is(err, ledger.ErrNoBatch) && p.file {
 		return a.view(ctx, p)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &workflow.View{Ledger: l, Manifest: m, Graph: topology.Build(l)}, nil
+	return view, nil
 }
 
 func publicationIndex(points []archivePoint, batch string, at time.Time) int {

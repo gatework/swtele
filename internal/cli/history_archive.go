@@ -11,9 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/evidence"
+
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/report"
 
 	"github.com/gatework/swtele"
@@ -163,15 +164,15 @@ func (a *app) archivedFactsCmd(kind string) *cobra.Command {
 	var vlan int
 	var o outFlags
 	cmd := &cobra.Command{Use: kind, Short: "查询设备基础表项及采集证据", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		addr, hw, err := factFilter(cmd, ip, mac, device, vlan)
+		if err != nil {
+			return err
+		}
 		r, err := a.resources(cmd.Context(), true, true)
 		if err != nil {
 			return err
 		}
 		from, to, err := w.times(r.Location)
-		if err != nil {
-			return err
-		}
-		addr, hw, err := factFilter(cmd, ip, mac, device, vlan)
 		if err != nil {
 			return err
 		}
@@ -183,17 +184,10 @@ func (a *app) archivedFactsCmd(kind string) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		receipts, coverage := a.addressCoverage(batches, tables)
-		notes := append([]string{"按发布时间选择批次，表项采样时间按 " + r.Location.String() + " 显示"}, coverage...)
+		notes := []string{"按发布时间选择批次，表项采样时间按 " + r.Location.String() + " 显示"}
+		notes = append(notes, a.addressCoverage(batches, tables)...)
 		if kind == "fdb" && addr.IsValid() {
 			notes = append(notes, "按同批 ARP 解析出的 MAC 查询 FDB")
-		}
-		if a.outputFormat(o.format) == "json" {
-			shown, err := selectedRows(&o, t, rows)
-			if err != nil {
-				return err
-			}
-			return a.invocation.WriteResult(shown, receipts)
 		}
 		return emitRows(a, &o, strings.ToUpper(kind)+" 表项", t, rows, notes...)
 	}}
@@ -209,21 +203,15 @@ func (a *app) archivedFactsCmd(kind string) *cobra.Command {
 	return cmd
 }
 
-type tableReceipt struct {
-	*workflow.TableEvidence
-	ExpiredBatch string `json:"expired_batch,omitempty"`
-}
-
 // addressCoverage keeps a missing observation distinguishable from a measured empty table.
-func (a *app) addressCoverage(batches []workflow.HistoricalBatch, tables []workflow.TableEvidence) ([]tableReceipt, []string) {
-	var records []tableReceipt
+func (a *app) addressCoverage(batches []workflow.HistoricalBatch, tables []workflow.TableEvidence) []string {
+	var expired []string
 	counts := map[string]int{}
 	for i := range tables {
 		meta := &tables[i]
-		records = append(records, tableReceipt{TableEvidence: meta})
 		counts[coverageText[meta.Coverage]]++
 		if meta.Coverage != evidence.StatusComplete {
-			a.readErr = errors.New("所选范围的地址表证据不完整")
+			a.readErr = errors.New("所选批次的基础表证据不完整")
 		}
 	}
 	var notes []string
@@ -236,14 +224,17 @@ func (a *app) addressCoverage(batches []workflow.HistoricalBatch, tables []workf
 	}
 	for _, b := range batches {
 		if !b.Detail {
-			records = append(records, tableReceipt{ExpiredBatch: b.Batch})
+			expired = append(expired, b.Batch)
 		}
 	}
-	if expired := len(records) - len(tables); expired > 0 {
-		a.readErr = errors.New("所选范围的地址表证据不完整")
-		notes = append(notes, fmt.Sprintf("所选范围有 %d 个批次的基础表明细已裁剪", expired))
+	if len(expired) > 0 {
+		a.readErr = errors.New("所选批次的基础表证据不完整")
+		notes = append(notes, fmt.Sprintf("所选范围有 %d 个批次的基础表明细已裁剪", len(expired)))
 	}
-	return records, notes
+	if len(tables) > 0 || len(expired) > 0 {
+		a.freshness = &queryFreshness{Mode: "ledger", Tables: tables, Expired: expired}
+	}
+	return notes
 }
 
 func (a *app) historicalAnalysisCmd(risks bool) *cobra.Command {

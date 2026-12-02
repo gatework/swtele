@@ -63,13 +63,15 @@ type session struct {
 }
 
 type queryFreshness struct {
-	Assessment  *ruleCoverage     `json:"assessment,omitempty"`
-	Mode        string            `json:"mode"`
-	Environment string            `json:"environment,omitempty"`
-	Batch       string            `json:"batch,omitempty"`
-	Comparison  string            `json:"comparison_batch,omitempty"`
-	Gaps        []findingGap      `json:"not_comparable,omitempty"`
-	Devices     []cache.Freshness `json:"devices"`
+	Tables      []workflow.TableEvidence `json:"tables,omitempty"`
+	Expired     []string                 `json:"expired_batches,omitempty"`
+	Assessment  *ruleCoverage            `json:"assessment,omitempty"`
+	Mode        string                   `json:"mode"`
+	Environment string                   `json:"environment,omitempty"`
+	Batch       string                   `json:"batch,omitempty"`
+	Comparison  string                   `json:"comparison_batch,omitempty"`
+	Gaps        []findingGap             `json:"not_comparable,omitempty"`
+	Devices     []cache.Freshness        `json:"devices"`
 }
 
 func (a *app) writeQuery(result any) error {

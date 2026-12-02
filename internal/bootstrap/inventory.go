@@ -76,7 +76,7 @@ func (r *Resources) InventoryDetail(ctx context.Context, addr netip.Addr) (store
 	var detail store.DeviceDetail
 	err := r.readInventory(ctx, func(s *store.Store) error {
 		var err error
-		detail, err = s.DeviceDetail(ctx, r.yamlDevices, addr)
+		detail, err = s.DeviceDetail(ctx, addr, r.yamlDevices)
 		return err
 	})
 	return detail, err

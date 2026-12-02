@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 
 	"github.com/spf13/cobra"
@@ -23,31 +24,33 @@ func (a *app) capacityCmd() *cobra.Command {
 			"  swtele capacity --free-below 4     # 空闲口不足、需要扩容的设备\n" +
 			"  swtele capacity SW01 --detail      # 列出闲置口与热点口",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if math.IsNaN(hot) || math.IsInf(hot, 0) || hot <= 0 {
+				return invalid("--hot 需要大于零的有限百分比")
+			}
 			s, err := a.session(cmd, args, false)
 			if err != nil {
 				return err
 			}
 			opts := capacity.Options{IdleDays: days, HotPercent: hot}
-			var all, rows []capacity.Summary
+			rows := make([]capacity.Summary, 0, len(s.devs))
 			for _, d := range s.devs {
 				sum := capacity.Device(d, opts)
-				all = append(all, sum)
-				if freeBelow > 0 && sum.Down >= freeBelow {
+				if cmd.Flags().Changed("free-below") && sum.Spare >= freeBelow {
 					continue
 				}
 				rows = append(rows, sum)
 			}
-			if detail || len(s.devs) == 1 {
+			if len(rows) > 0 && (detail || len(s.devs) == 1 && a.human(&o)) && a.outputFormat(o.format) != "json" {
 				return a.capacityDetail(&o, s, rows, days)
 			}
-			t := &report.Table{Columns: []string{"设备", "物理口", "up", "down", "管理关闭", "闲置≥" + strconv.Itoa(days) + "天", "热点", "利用率"}}
+			t := &report.Table{Columns: []string{"设备", "物理口", "up", "down", "空闲候选", "管理关闭", "其他或未知", "闲置≥" + strconv.Itoa(days) + "天", "热点", "利用率"}}
 			var phys, up, idle int
 			for _, c := range rows {
-				t.Add(c.Device, strconv.Itoa(c.Physical), strconv.Itoa(c.Up), strconv.Itoa(c.Down), strconv.Itoa(c.Disabled),
+				t.Add(c.Device, strconv.Itoa(c.Physical), strconv.Itoa(c.Up), strconv.Itoa(c.Down), strconv.Itoa(c.Spare), strconv.Itoa(c.Disabled), strconv.Itoa(c.Other),
 					strconv.Itoa(len(c.Idle)), strconv.Itoa(len(c.Hot)), percent(float64(c.Up)*100/float64(max(c.Physical, 1))))
 				phys, up, idle = phys+c.Physical, up+c.Up, idle+len(c.Idle)
 			}
-			return emitRows(a, &o, "端口容量", t, rows, matched(len(rows), len(all), "台设备"),
+			return emitRows(a, &o, "端口容量", t, rows, matched(len(rows), len(s.devs), "台设备"),
 				fmt.Sprintf("合计：物理口 %d，up %d（%s），可回收闲置口 %d（管理关闭的端口不计入）", phys, up, percent(float64(up)*100/float64(max(phys, 1))), idle),
 				s.dataNote())
 		},
@@ -74,5 +77,10 @@ func (a *app) capacityDetail(o *outFlags, s *session, rows []capacity.Summary, d
 			t.Add(c.Device, h.Port, "热点", fmt.Sprintf("利用率 %s（%s）", percent(h.Percent), speed(swtele.Some(h.Speed))), dash(h.Desc))
 		}
 	}
-	return emitRows(a, o, "端口容量明细", t, rows, fmt.Sprintf("闲置：down 超过 %d 天或从未 up 的启用端口", days), s.dataNote())
+	notes := []string{fmt.Sprintf("闲置：空闲候选中 down 至少 %d 天或从未 up 的端口", days)}
+	if len(rows) == 1 {
+		c := rows[0]
+		notes = append(notes, fmt.Sprintf("%s：物理口 %d，up %d，down %d（其中空闲候选 %d），管理关闭 %d，其他或未知 %d", c.Device, c.Physical, c.Up, c.Down, c.Spare, c.Disabled, c.Other))
+	}
+	return a.emit(o, "端口容量明细", t, rows, append(notes, s.dataNote())...)
 }

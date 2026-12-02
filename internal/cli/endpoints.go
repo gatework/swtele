@@ -146,7 +146,7 @@ func (s *session) endpointRows(ctx context.Context) ([]query.EndpointRow, error)
 	var hist []locate.Record
 	var err error
 	if !s.runtime {
-		hist, err = s.r.EndpointRecords(ctx, s.v.Manifest.Batch, "", "")
+		hist, err = s.r.Archive().EndpointRecords(ctx, s.v.Manifest)
 	}
 	if err != nil {
 		return nil, err

@@ -61,7 +61,8 @@ const (
 	flagSort            = "按该列排序（列名同表头）"
 	flagDescOrder       = "降序排序"
 	flagPort            = "只看该端口（名称任意写法：GE1/0/1、GigabitEthernet1/0/1）"
-	flagStatus          = "端口状态：up、down、admin-down、err-disabled、stp-down"
+	portStatuses        = "up、down、admin-down、standby、testing、monitoring、unknown、err-disabled、stp-down"
+	flagStatus          = "端口状态：" + portStatuses
 	flagIdle            = "down 超过该时长或从未 up 的端口，如 30d"
 	flagFlapping        = "该时长内发生过 up/down 的端口，如 24h"
 	flagSpeedBelow      = "速率低于该值的 up 口，如 1G"
@@ -125,5 +126,5 @@ const (
 	flagMovedSince      = "该时长内更换过接入口的终端，如 7d"
 	flagMovesAbove      = "历史迁移次数超过 N 的终端"
 	flagIPConflict      = "同一 IP 对应多个 MAC（IP 冲突）"
-	flagFreeBelow       = "可用端口（启用但 down 的端口）少于 N 个的设备，用于扩容预警"
+	flagFreeBelow       = "可复用端口少于 N 个的设备，排除故障、聚合成员和阻塞端口"
 )
