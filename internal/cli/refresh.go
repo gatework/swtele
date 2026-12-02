@@ -11,6 +11,7 @@ import (
 
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/term"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
@@ -51,6 +52,7 @@ var (
 func (a *app) refreshable(cmd *cobra.Command, dims []evidence.Dimension, related func(*session, []string) []*swtele.Device) *cobra.Command {
 	sp := &refreshSpec{dims: dims, related: related}
 	cmd.Flags().BoolVar(&sp.collect, "collect", false, "按设备清单采集查询所需维度并保存台账")
+	cmd.Flags().Bool("verbose", false, "列出本次实际刷新的设备")
 	cmd.Flags().BoolVar(&sp.live, "live", false, "仅使用本次联机采集的运行数据")
 	cmd.Flags().StringVar(&sp.maxAge, "max-age", "", flagMaxAge)
 	cmd.MarkFlagsMutuallyExclusive("live", "collect")
@@ -138,23 +140,27 @@ func (s *session) replaceView(nv *workflow.View) {
 
 // refreshNote tells on stderr what was collected, so that table output
 // on stdout stays clean.
-func (a *app) refreshNote(res workflow.RefreshResult, maxAge bool) {
+func (a *app) refreshNote(res workflow.RefreshResult, maxAge, verbose bool) {
+	w := a.env.Stderr
+	if len(res.Failed) > 0 {
+		fmt.Fprintf(w, "未取得本轮观测 %d 台（%s）\n", len(res.Failed), term.SingleLine(strings.Join(res.Failed, "、")))
+	}
 	if a.quiet {
 		return
 	}
-	w := a.env.Stderr
 	if res.Batch == "" {
-		fmt.Fprintf(w, "数据均在 --max-age 内，未刷新（%d 台）\n", len(res.Fresh))
+		if len(res.Fresh) > 0 {
+			fmt.Fprintf(w, "数据均在 --max-age 内，未刷新（%d 台）\n", len(res.Fresh))
+		}
 		return
 	}
-	line := fmt.Sprintf("已刷新 %d 台（%s），生成批次 %s", len(res.Refreshed), strings.Join(res.Refreshed, "、"), res.Batch)
+	fmt.Fprintf(w, "已刷新 %d 台，生成批次 %s\n", len(res.Refreshed), term.SingleLine(res.Batch))
 	if maxAge && len(res.Fresh) > 0 {
-		line += fmt.Sprintf("；%d 台在 --max-age 内沿用", len(res.Fresh))
+		fmt.Fprintf(w, "复用有效期内的观测 %d 台\n", len(res.Fresh))
 	}
-	if len(res.Failed) > 0 {
-		line += fmt.Sprintf("；%d 台未取得本轮观测（%s）", len(res.Failed), strings.Join(res.Failed, "、"))
+	if verbose && len(res.Refreshed) > 0 {
+		fmt.Fprintln(w, "刷新设备", term.SingleLine(strings.Join(res.Refreshed, "、")))
 	}
-	fmt.Fprintln(w, line)
 }
 
 // collectSession derives a saved batch from explicitly selected inventory targets.
@@ -212,9 +218,8 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	if err != nil && res.Batch == "" {
 		v = base.Transient(res.Current)
 	}
-	if res.Batch != "" || len(res.Fresh) > 0 {
-		a.refreshNote(res, age > 0)
-	}
+	verbose, _ := cmd.Flags().GetBool("verbose")
+	a.refreshNote(res, age > 0, verbose)
 	a.readErr = err
 	if len(res.Partial)+len(res.Failed) > 0 {
 		a.readErr = errors.Join(a.readErr, errors.New("所选设备的采集证据不完整"))

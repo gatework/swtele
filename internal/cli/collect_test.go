@@ -72,7 +72,7 @@ func TestCLIRefreshAndScopedWatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.App.Collector, r.App.Refresher = online, online
-	if got := run("device", "192.0.2.1", "--collect"); !strings.Contains(got, "已刷新 1 台") {
+	if got := run("device", "192.0.2.1", "--collect", "--verbose"); !strings.Contains(got, "已刷新 1 台") || !strings.Contains(got, "刷新设备 sw\n") {
 		t.Fatalf("refresh: %s", got)
 	}
 	published, err := r.App.Ledgers.Latest(ctx)
