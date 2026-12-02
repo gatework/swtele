@@ -13,20 +13,21 @@ import (
 var (
 	// unitHeader matches "Slot 1 CPU 0", "Chassis 1 Slot 0 CPU 0" and the
 	// memory form "Slot 1:" / "Chassis 1 Slot 0:".
-	cpuHeader  = regexp.MustCompile(`^(?:Chassis (\d+) )?(?:Slot (\d+) )?(?:CPU (\d+) )?(?:Unit )?CPU usage:\s*$`)
-	cpuValue   = regexp.MustCompile(`^\s*(\d+)% in last (5 seconds|1 minute|5 minutes)\s*$`)
-	memHeader  = regexp.MustCompile(`^(?:Chassis (\d+) )?Slot (\d+)(?: CPU (\d+))?:\s*$`)
-	memUnit    = regexp.MustCompile(`^(?:Memory statistics are measured in KB|The statistics about memory is measured in KB):\s*$`)
-	memCols    = regexp.MustCompile(`^\s+Total\s+Used\s+Free\s+Shared\s+Buffers\s+Cached\s+FreeRatio\s*$`)
-	memRow     = regexp.MustCompile(`^Mem:\s+(\d+)\s+(\d+)\s+(\d+)\s+\S+\s+\S+\s+\S+\s+([\d.]+)%\s*$`)
-	memOther   = regexp.MustCompile(`^(?:-/\+ Buffers/Cache|Swap|LowMem|HighMem):`)
-	envTitle   = regexp.MustCompile(`(?i)^\s*System temperature information \(degree centigrade\):\s*$`)
-	envChassis = regexp.MustCompile(`^\s*Chassis (\d+):\s*$`)
-	envPart    = regexp.MustCompile(`^\s*(?:Fan|Power) temperature information:\s*$`)
-	envPartRow = regexp.MustCompile(`^\s*(Fan|Power) (\d+): (\S+)\s*$`)
-	versionSW  = regexp.MustCompile(`^H3C Comware Software, Version (\S+), Release (\S+)`)
-	versionUp  = regexp.MustCompile(`^(?:H3C )?(\S+) uptime is (.+)$`)
-	unitNumber = func(s string) int { return clidoc.Int(s).Or(0) }
+	cpuHeader   = regexp.MustCompile(`^(?:Chassis (\d+) )?(?:Slot (\d+) )?(?:CPU (\d+) )?(?:Unit )?CPU usage:\s*$`)
+	cpuValue    = regexp.MustCompile(`^\s*(\d+)% in last (5 seconds|1 minute|5 minutes)\s*$`)
+	memHeader   = regexp.MustCompile(`^(?:Chassis (\d+) )?Slot (\d+)(?: CPU (\d+))?:\s*$`)
+	memUnit     = regexp.MustCompile(`^(?:Memory statistics are measured in KB|The statistics about memory is measured in KB):\s*$`)
+	memCols     = regexp.MustCompile(`^\s+Total\s+Used\s+Free\s+Shared\s+Buffers\s+Cached\s+FreeRatio\s*$`)
+	memRow      = regexp.MustCompile(`^Mem:\s+(\d+)\s+(\d+)\s+(\d+)\s+\S+\s+\S+\s+\S+\s+([\d.]+)%\s*$`)
+	memOther    = regexp.MustCompile(`^(?:-/\+ Buffers/Cache|Swap|LowMem|HighMem):`)
+	envTitle    = regexp.MustCompile(`(?i)^\s*System temperature information \(degree centigrade\):\s*$`)
+	envChassis  = regexp.MustCompile(`^\s*Chassis (\d+):\s*$`)
+	envPart     = regexp.MustCompile(`^\s*(?:Fan|Power) temperature information:\s*$`)
+	envPartRow  = regexp.MustCompile(`^\s*(Fan|Power) (\d+): (\S+)\s*$`)
+	versionSW   = regexp.MustCompile(`^H3C Comware Software, Version (\S+), Release (\S+)`)
+	versionUp   = regexp.MustCompile(`^(?:(?:H3C|HPE|HP)\s+)?(\S+)\s+uptime\s+is\s+(.+)$`)
+	versionInfo = regexp.MustCompile(`(?:Comware\s+Software,\s+Version\s+\S|^\s*(?:Copyright\b|DEVICE_SERIAL_NUMBER\s*:|Last reboot reason:|(?:Boot|System|Feature) image(?: version)?:|Compiled\b|(?:Bootrom|CPLD|PCB) [Vv]ersion\b))`)
+	unitNumber  = func(s string) int { return clidoc.Int(s).Or(0) }
 )
 
 func decodeCPU(doc *clidoc.Doc, st *state) {
@@ -153,20 +154,19 @@ func decodeEnvironment(doc *clidoc.Doc, st *state) {
 }
 
 func decodeVersion(doc *clidoc.Doc, st *state) {
+	f := doc.VersionFacts("h3c")
 	for _, l := range doc.Lines {
 		text := strings.TrimSpace(l.Text)
 		if m := versionSW.FindStringSubmatch(text); m != nil {
-			st.dev.System.Version = m[1] + " " + m[2]
+			f.Version = m[1] + " " + m[2]
 			doc.Mark(l)
 			continue
 		}
 		if m := versionUp.FindStringSubmatch(text); m != nil {
-			st.dev.System.Model = m[1]
-			st.dev.System.Uptime = clidoc.Duration(m[2])
+			f.Model, f.Uptime = m[1], m[2]
 			doc.Mark(l)
-			continue
 		}
-		// Board and copyright details carry no ledger value.
-		doc.Mark(l)
 	}
+	doc.MarkMatching(versionInfo)
+	doc.RecordVersion(&st.dev.System, f)
 }

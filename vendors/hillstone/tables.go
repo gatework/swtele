@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/facts"
 	"github.com/gatework/netops/parse"
 
 	"github.com/gatework/swtele"
@@ -17,24 +18,31 @@ var (
 	verVersion = regexp.MustCompile(`StoneOS software, Version (\S+)`)
 	verBoot    = regexp.MustCompile(`^Boot file is (\S+)`)
 	verUptime  = regexp.MustCompile(`^Uptime is (.+)$`)
+	verInfo    = regexp.MustCompile(`(?i)^\s*(?:Copyright\b|Built by \S+ \d{4}/\d{1,2}/\d{1,2}\b|System language is\b|[\w-]+ (?:feature|magic|engine version)\s*:|[\w-]+ signature engine\b)`)
 )
 
 func decodeVersion(doc *clidoc.Doc, st *state) {
-	sys := &st.dev.System
+	var f facts.Facts
 	for _, l := range doc.Lines {
 		switch text := l.Text; {
 		case verProduct.MatchString(text):
 			m := verProduct.FindStringSubmatch(text)
-			sys.Model, sys.Serial = m[1], m[2]
+			f.Model, f.Serial = m[1], m[2]
 		case verBoot.MatchString(text):
-			sys.Version = verBoot.FindStringSubmatch(text)[1]
-		case verVersion.MatchString(text) && sys.Version == "":
-			sys.Version = verVersion.FindStringSubmatch(text)[1]
+			f.Version = verBoot.FindStringSubmatch(text)[1]
+		case verVersion.MatchString(text):
+			if f.Version == "" {
+				f.Version = verVersion.FindStringSubmatch(text)[1]
+			}
 		case verUptime.MatchString(text):
-			sys.Uptime = clidoc.Duration(verUptime.FindStringSubmatch(text)[1])
+			f.Uptime = verUptime.FindStringSubmatch(text)[1]
+		case verInfo.MatchString(text):
+		default:
+			continue
 		}
-		doc.Mark(l) // feature and license lines carry no ledger value
+		doc.Mark(l)
 	}
+	doc.RecordVersion(&st.dev.System, f)
 }
 
 var (

@@ -64,7 +64,7 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 	inventory := "devices:\n  - {id: a, name: leaf-a, site: lab, platform: h3c, mgmt: 192.0.2.1}\n" +
 		"  - {id: b, name: leaf-b, site: lab, platform: h3c, mgmt: 192.0.2.2}\n"
 	for name, body := range map[string]string{
-		"swtele.yml":               "environment: test\nextra_commands: true\n",
+		"swtele.yml":               "environment: test\n",
 		"environments/test.yml":    "inventory: devices.yml\nenv_file: missing.env\nruntime_ttl: 1h\n",
 		"environments/devices.yml": inventory,
 	} {
@@ -99,6 +99,10 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 		if len(doc.Freshness.Devices) != 1 || doc.Freshness.Devices[0].Device.ID != "a" || doc.Freshness.Devices[0].Failure == "" || len(doc.Result) == 0 {
 			t.Fatalf("%s: selection/freshness missing", args[0])
 		}
+	}
+	// Authorize version collection so the cold member reports its real credential error.
+	if err := os.WriteFile(filepath.Join(home, ".gatework", "swtele.yml"), []byte("environment: test\nextra_commands: true\n"), 0600); err != nil {
+		t.Fatal(err)
 	}
 	mixed := run(1, "assets", "software", "--select", "id=a", "--select", "id=b")
 	fs := mixed.Freshness.Devices

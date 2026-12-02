@@ -11,6 +11,7 @@ import (
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	nsnap "github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/swtele"
@@ -83,5 +84,85 @@ func TestRuntimeReadAcquiresOnlyStaleDimensions(t *testing.T) {
 	if err == nil || len(devs) != 1 || len(devs[0].System.Memory) == 0 || len(fs) != 1 || fs[0].Failure == "" ||
 		!fs[0].Receipt.Dimensions[1].Status.Complete() || fs[0].Receipt.Dimensions[1].Source != cache.SourceCollected {
 		t.Fatalf("lost current dimension on partial device: %d devices, %v, %v", len(devs), fs, err)
+	}
+}
+
+func TestRuntimeCacheOnlyOptional(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	inv, _ := device.New(f.c.inv)
+	shared := nsnap.NewFleet(t.TempDir(), inv)
+	f.c.snapshots = shared
+	r := Resources{App: f.app, Environment: &nboot.Environment{RuntimeTTL: time.Hour}, runtime: f.c}
+	member, cold := f.c.inv[0], f.c.inv[1]
+	const version = "display version"
+	at := time.Now().UTC().Add(-time.Minute)
+	o := capture.Output{Command: version, Raw: "H3C Comware Software, Version 7.1.070, Release 1234\nH3C S5130 uptime is 5 days", RecordedAt: at}
+	if err := shared.MergeCommands(t.Context(), capture.Capture{Host: member.Mgmt, Outputs: []capture.Output{o}}); err != nil {
+		t.Fatal(err)
+	}
+	system := []evidence.Dimension{swtele.DimSystem}
+	mixed := []evidence.Dimension{swtele.DimCPU, swtele.DimSystem}
+	read := func(d device.Device, dims []evidence.Dimension) ([]*swtele.Device, cache.Freshness, error) {
+		t.Helper()
+		devs, fs, err := r.ReadRuntime(t.Context(), []device.Device{d}, dims, cache.ModeAuto, time.Now)
+		if len(fs) != 1 || fs[0].Receipt == nil {
+			t.Fatalf("receipts = %v, err = %v", fs, err)
+		}
+		return devs, fs[0], err
+	}
+	creds := f.c.creds
+	f.c.creds = credentialSource(func() (map[string]string, error) {
+		t.Fatal("cache-only dimension opened credentials")
+		return nil, nil
+	})
+	for _, tc := range []struct {
+		ttl    time.Duration
+		source cache.Source
+	}{{time.Hour, cache.SourceReused}, {time.Second, cache.SourceFallback}} {
+		r.Environment.RuntimeTTL = tc.ttl
+		devs, fr, err := read(member, system)
+		if err != nil || len(devs) != 1 || devs[0].System.Version != "7.1.070 1234" || fr.Attempt != nil || fr.Skipped == cache.SkipNoCredentials || fr.Failure != "" ||
+			fr.Receipt.Source != tc.source || fr.Receipt.Dimensions[0].Commands[0].Source != tc.source || !fr.Oldest.Equal(at) ||
+			slices.Contains(fr.Stale, swtele.DimSystem) != (tc.source == cache.SourceFallback) {
+			t.Fatalf("%s: freshness %+v, err %v", tc.source, fr, err)
+		}
+	}
+	if devs, fr, err := read(cold, system); err == nil || len(devs) != 0 || fr.Failure != failure.CodeUnsupported ||
+		fr.Receipt.Source != cache.SourceUnavailable || fr.Attempt != nil || fr.Skipped == cache.SkipNoCredentials || len(f.dial.opened) != 0 {
+		t.Fatalf("cold disabled command: %+v, opens %v, err %v", fr, f.dial.opened, err)
+	}
+	f.c.creds = creds
+	r.Environment.RuntimeTTL = time.Hour
+	devs, fr, err := read(member, mixed)
+	if err != nil || len(devs) != 1 || devs[0].System.Version != "7.1.070 1234" || len(devs[0].System.CPU) == 0 ||
+		fr.Receipt.Source != cache.SourceCollected || len(fr.Receipt.Dimensions) != 2 || fr.Receipt.Dimensions[1].Source != cache.SourceReused ||
+		fr.Attempt == nil || len(fr.Attempt.Dimensions) != 1 || fr.Attempt.Dimensions[0].Dimension != swtele.DimCPU ||
+		!slices.Equal(f.dial.asked, []string{"display cpu-usage"}) || !slices.Equal(f.dial.opened, []netip.Addr{member.Mgmt}) {
+		t.Fatalf("mixed refresh: %+v, asked %v, err %v", fr, f.dial.asked, err)
+	}
+	if _, _, err := read(cold, mixed[:1]); err != nil {
+		t.Fatal(err)
+	}
+	before := len(f.dial.opened)
+	devs, fr, err = read(cold, mixed)
+	if err != nil || len(devs) != 1 || devs[0].System.Version != "" || len(devs[0].System.CPU) == 0 ||
+		fr.Receipt.Source != cache.SourceReused || fr.Failure != "" || fr.Attempt != nil || len(f.dial.opened) != before {
+		t.Fatalf("missing optional forced a refresh or hid regular evidence: %+v, err %v", fr, err)
+	}
+	f.dial.offline[member.Mgmt] = true
+	r.Environment.RuntimeTTL = time.Nanosecond
+	devs, fr, err = read(member, mixed)
+	if err != nil || len(devs) != 1 || fr.Attempt == nil || fr.Failure == "" || fr.Failure != fr.Attempt.Failure ||
+		fr.Receipt.Source != cache.SourceFallback || len(fr.Attempt.Dimensions) != 1 || len(f.dial.opened) != before+1 {
+		t.Fatalf("actual refresh failure and stored fallback: %+v, err %v", fr, err)
+	}
+	o.Failure = failure.CodeTimeout
+	if err := shared.MergeCommands(t.Context(), capture.Capture{Host: cold.Mgmt, Outputs: []capture.Output{o}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, fr, err := read(cold, system); err == nil || fr.Failure != failure.CodeTimeout || fr.Receipt.Dimensions[0].Commands[0].Failure != failure.CodeTimeout ||
+		fr.Attempt != nil || len(f.dial.opened) != before+1 {
+		t.Fatalf("stored command failure: %+v, err %v", fr, err)
 	}
 }

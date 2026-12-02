@@ -22,17 +22,20 @@ import (
 // ReadRuntime reads the requested dimensions of selected inventory members.
 // A device failure is reported alongside the other devices' results.
 func (r *Resources) ReadRuntime(ctx context.Context, targets []device.Device, wanted []evidence.Dimension, mode cache.Mode, now func() time.Time) ([]*swtele.Device, []cache.Freshness, error) {
-	p := *r.runtime
-	if mode == cache.ModeOffline {
-		// Imported snapshots can contain optional probes. No probe will run.
-		p.extra = true
+	online := r.runtime
+	stored := *online
+	stored.extra = true // Imported commands can be read regardless of collection permission.
+	profile := &stored
+	if mode == cache.ModeLive {
+		profile = online
 	}
 	req := ops.RefreshRequest{
-		Snapshots: p.snapshots, Probes: &p, Workers: p.workers, Timeout: p.timeout, Now: now,
+		Snapshots: online.snapshots, Probes: online, ReadProbes: &stored,
+		Workers: online.workers, Timeout: online.timeout, Now: now,
 		Policy: cache.Policy{Mode: mode, DefaultTTL: r.Environment.RuntimeTTL},
 	}
 	if mode != cache.ModeOffline {
-		req.Dialer = &p
+		req.Dialer = online
 	}
 	// NetOps accepts one dimension set per request. An all-dimensions query
 	// must expand to the actual profile of each platform.
@@ -46,19 +49,19 @@ func (r *Resources) ReadRuntime(ctx context.Context, targets []device.Device, wa
 	incomplete := 0
 	for _, platform := range slices.Sorted(maps.Keys(groups)) {
 		req.Devices = groups[platform]
-		req.Dimensions = p.Dimensions(platform)
+		req.Dimensions = profile.Dimensions(platform)
 		if len(wanted) != 0 {
 			req.Dimensions = slices.DeleteFunc(req.Dimensions, func(dim evidence.Dimension) bool { return !slices.Contains(wanted, dim) })
 		}
 		if len(req.Dimensions) == 0 {
 			incomplete += len(req.Devices)
 			for _, d := range req.Devices {
-				rec := ops.Receipt(d, &p, wanted, capture.Capture{}, cache.SourceUnavailable, failure.New(failure.CodeUnsupported, "query"))
+				rec := ops.Receipt(d, profile, wanted, capture.Capture{}, cache.SourceUnavailable, failure.New(failure.CodeUnsupported, "query"))
 				freshness = append(freshness, cache.Freshness{Device: d, Receipt: &rec, Failure: rec.Failure})
 			}
 			continue
 		}
-		commands := p.ProbeCommands(req.Devices[0], req.Dimensions)
+		commands := profile.ProbeCommands(req.Devices[0], req.Dimensions)
 		req.Eligible = func(ctx context.Context, d device.Device, c capture.Capture) (map[evidence.Dimension]bool, error) {
 			dev, err := r.App.Decoder.Decode(ctx, d, queryCapture(c, commands))
 			if err != nil {

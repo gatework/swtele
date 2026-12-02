@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
@@ -70,6 +71,57 @@ func TestAccountEveryOutput(t *testing.T) {
 	}
 	if d.System.Version != "6.0" || unknown != 1 || rejected != 1 || seen[""] != 2 || seen[prefix] != 1 || seen["show version"] != 2 || len(d.Issues) != 1 {
 		t.Errorf("families=%v model issues=%d", seen, len(d.Issues))
+	}
+}
+
+func TestVersionEvidence(t *testing.T) {
+	t.Parallel()
+	const garbage = "unrecognized syntactically unrelated input"
+	for _, tc := range []struct {
+		platform, command, body, version, model, serial, hostname string
+	}{
+		{vendors.Comware, "display version", "H3C Comware Software, Version 7.1", "7.1", "", "", ""},
+		{vendors.Comware, "display version", "H3C Comware Software, Version 7.1.070, Release 6126P20\nSW-TEST uptime is 2 days", "7.1.070 6126P20", "SW-TEST", "", ""},
+		{vendors.NXOS, "show version", "  NXOS: version 10.4(1) [build]\n  cisco Nexus9000 TEST (Supervisor)\nDevice name: leaf\nProcessor Board ID TEST01\nKernel uptime is 2 days", "10.4(1)", "Nexus9000 TEST", "TEST01", "leaf"},
+		{vendors.Hillstone, "show version", "StoneOS software, Version 5.5", "5.5", "", "", ""},
+		{vendors.Hillstone, "show version", "Boot file is test.img\nBuilt by builder 2025/10/30 15:00\nStoneOS software, Version 5.5\nProduct name: SG-TEST S/N: TEST01\nUptime is 2 days", "test.img", "SG-TEST", "TEST01", ""},
+		{vendors.IOS, "show version", "Cisco IOS Software, Version 15.2(4), RELEASE SOFTWARE\nleaf uptime is 2 days\ncisco SW-TEST (MIPS) processor\nProcessor board ID TEST01", "15.2(4)", "SW-TEST", "TEST01", "leaf"},
+	} {
+		t.Run(tc.platform+"/"+tc.version, func(t *testing.T) {
+			t.Parallel()
+			dims := []evidence.Dimension{swtele.DimSystem}
+			if slices.Contains(vendors.CommandsFor(tc.platform, dims, false), tc.command) ||
+				!slices.Contains(vendors.CommandsFor(tc.platform, dims, true), tc.command) {
+				t.Errorf("%s should feed system only when extras are enabled", tc.command)
+			}
+			for _, sample := range []struct {
+				body string
+				want evidence.Status
+			}{
+				{tc.body, evidence.StatusComplete},
+				{tc.body + "\n" + garbage, evidence.StatusPartial},
+				{garbage, evidence.StatusFailed},
+				{" \n\t", evidence.StatusFailed},
+			} {
+				c := capture.Capture{Outputs: []capture.Output{{Command: tc.command, Raw: sample.body}}}
+				d, err := vendors.Decode(t.Context(), device.Device{Platform: tc.platform}, c, vendors.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := d.Coverage.Status(swtele.DimSystem); got != sample.want {
+					t.Errorf("status %s, want %s", got, sample.want)
+				}
+				s := d.System
+				if sample.want == evidence.StatusFailed {
+					if s.Version != "" {
+						t.Errorf("unexpected version %q", s.Version)
+					}
+				} else if s.Version != tc.version || s.Model != tc.model || s.Serial != tc.serial || s.Hostname != tc.hostname ||
+					(tc.model != "" && s.Uptime.Or(0) != 48*time.Hour) {
+					t.Errorf("unexpected system facts %+v", s)
+				}
+			}
+		})
 	}
 }
 

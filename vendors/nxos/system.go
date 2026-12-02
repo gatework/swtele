@@ -13,31 +13,35 @@ import (
 
 var (
 	verSoftware = regexp.MustCompile(`^\s*(?:NXOS|system):\s+version (\S+)`)
-	verModel    = regexp.MustCompile(`^\s*cisco (Nexus\S* \S+.*?) (?:[Cc]hassis|\()`)
-	verHost     = regexp.MustCompile(`^\s*Device name: (\S+)`)
-	verUptime   = regexp.MustCompile(`^Kernel uptime is (.+)$`)
-	verSerial   = regexp.MustCompile(`^\s*Processor Board ID (\S+)`)
+	verModel    = regexp.MustCompile(`^\s*cisco\s+(.+?)\s+(?:[Cc]hassis\b|\()`)
+	verHost     = regexp.MustCompile(`^\s*Device\s+name:\s+(\S+)`)
+	verUptime   = regexp.MustCompile(`^\s*Kernel\s+uptime\s+is\s+(.+)$`)
+	verSerial   = regexp.MustCompile(`^\s*Processor\s+Board\s+ID\s+(\S+)`)
+	verInfo     = regexp.MustCompile(`^\s*(?:Cisco Nexus Operating System\b|TAC support:|Copyright\b|Software$|Hardware$|BIOS:|(?:BIOS|NXOS|system) (?:image file|compile time):?|bootflash:|Last reset\b|Reason:|System version:|Service:|plugin[s]?:)`)
 )
 
 func decodeVersion(doc *clidoc.Doc, st *state) {
-	sys := &st.dev.System
+	f := doc.VersionFacts("cisco_nxos")
 	for _, l := range doc.Lines {
 		text := l.Text
 		switch {
 		case verSoftware.MatchString(text):
-			sys.Version = verSoftware.FindStringSubmatch(text)[1]
+			f.Version = verSoftware.FindStringSubmatch(text)[1]
 		case verModel.MatchString(text):
-			sys.Model = verModel.FindStringSubmatch(text)[1]
+			f.Model = verModel.FindStringSubmatch(text)[1]
 		case verHost.MatchString(text):
-			sys.Hostname = verHost.FindStringSubmatch(text)[1]
+			f.Hostname = verHost.FindStringSubmatch(text)[1]
 		case verUptime.MatchString(text):
-			sys.Uptime = clidoc.Duration(verUptime.FindStringSubmatch(text)[1])
+			f.Uptime = verUptime.FindStringSubmatch(text)[1]
 		case verSerial.MatchString(text):
-			sys.Serial = verSerial.FindStringSubmatch(text)[1]
+			f.Serial = verSerial.FindStringSubmatch(text)[1]
+		case verInfo.MatchString(text):
+		default:
+			continue
 		}
-		// The rest (copyright, BIOS, plugins) carries no ledger value.
 		doc.Mark(l)
 	}
+	doc.RecordVersion(&st.dev.System, f)
 }
 
 var (

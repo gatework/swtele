@@ -48,7 +48,7 @@ history_days: 90         # 终端轨迹保留天数
 retention_batches: 30    # 保留的台账批次数
 ssh: {host_key_policy: strict, connect_retries: 1}
 workers: 16
-extra_commands: false    # 是否采集未经实机验证的命令
+extra_commands: false    # 联机采集时是否发送额外探针
 schedule: "@every 4h"    # watch 的计划
 events_file: ~/.local/share/gatework/swtele/events.jsonl
 ```
@@ -77,5 +77,7 @@ swtele locate 192.0.2.10 --environment lab --select role=access
 `--offline` 仅使用本地回显，可查看过期或部分覆盖的观测。`--live` 要求所选设备在本轮完整提供查询所需的平台维度。多台设备中有失败时，命令输出成功项并以非零状态退出。`--select` 可重复，同一组内任一子句命中即可。设备位置参数与标志同时使用时取交集。`locate` 和 `path` 的位置参数是端点。`risk`、`flap` 和 `health` 的 `--exclude` 继续按规则前缀过滤发现。
 
 JSON 的 `.result` 保存业务结果。`.freshness.devices[]` 按设备列出采集失败码和证据回执。`receipt.dimensions[].commands[]` 给出各条命令的来源及原观测时间。比对查询使用历史台账作为基准时，`.freshness.comparison_batch` 给出基准批次。
+
+例如，已导入 H3C 的 `display version` 后，`swtele assets software --environment lab` 可以直接使用已验证的版本回显。需要联机刷新这条可选命令时，在 `swtele.yml` 中设置 `extra_commands: true`，然后执行 `swtele assets software --environment lab --live`。
 
 `ledger import DIR --environment lab --offline` 创建可重放的历史批次。`--batch ID` 按该批次内的身份和观测查询。`--refresh` 在核验父批次的输入后主动派生新批次，`--max-age` 允许沿用满足时限的父批次观测。显式离线或固定批次与在线刷新冲突时，命令返回退出码 2。未配置环境时，普通查询沿用最新台账。`trend`、`history` 和 `diff` 使用已保存的历史记录。
