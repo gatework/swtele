@@ -1,0 +1,37 @@
+package ledger_test
+
+import (
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/ledger"
+)
+
+func TestAssetHistoryUsesOnlyObservedDimensions(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
+	d := swtele.New(device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+	for _, dim := range []evidence.Dimension{swtele.DimSystem, swtele.DimOpticsInv} {
+		d.Observe(dim, evidence.StatusComplete)
+		d.Collect(dim, at)
+	}
+	d.System.Model, d.System.ModelFrom, d.System.Version = "inferred", "neighbor", "v1"
+	d.Interfaces.Ensure("Gi1").Optics = &swtele.Transceiver{Present: true, Inventory: swtele.XcvrInventory{Serial: "module1"}}
+	m := ledger.Manifest{Batch: "b", At: at, Devices: []string{d.Identity.Mgmt.String()}}
+	rows := func() []ledger.AssetObservation { return ledger.AssetRows(m, []*swtele.Device{d}, device.Selector{}) }
+	if r := rows()[0]; r.Model != "" || r.Version != "v1" || len(r.Optics) != 1 || r.Optics[0].Serial != "module1" || !r.Observed.Equal(at) {
+		t.Fatal(r)
+	}
+	m.Refreshed = &ledger.Refreshed{Hosts: m.Devices, Dims: []evidence.Dimension{swtele.DimCPU}}
+	if r := rows()[0]; r.Status != "unobserved" || !r.Observed.IsZero() || r.Version != "" || len(r.Optics) != 0 || r.SystemCoverage != evidence.StatusNotRequested {
+		t.Fatal(r)
+	}
+	m.Refreshed.Hosts = nil
+	if got := rows(); len(got) != 0 {
+		t.Fatalf("inherited observation counted twice: %+v", got)
+	}
+}

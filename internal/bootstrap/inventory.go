@@ -1,0 +1,148 @@
+package bootstrap
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/netip"
+	"path/filepath"
+	"time"
+
+	ncv "github.com/gatework/net-connector/vendors"
+	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/inventory"
+	"github.com/gatework/netops/secret"
+	store "github.com/gatework/swtele/adapter/catalog"
+	"github.com/gatework/swtele/adapter/sqlite"
+)
+
+// InventoryDevice includes effective identity and enrollment sources.
+type InventoryDevice = store.DeviceEntry
+
+func (r *Resources) effectiveInventory(ctx context.Context, path string) (*device.Inventory, error) {
+	var yaml []device.Device
+	if r.Config.Inventory != "" {
+		inv, err := inventory.ReadFile(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+		yaml = inv.All()
+		r.yamlDevices, r.inventoryPath = yaml, path
+	}
+	rows, err := r.catalogInventory(ctx, yaml, false)
+	if err != nil {
+		return nil, err
+	}
+	ds := make([]device.Device, 0, len(rows))
+	for _, row := range rows {
+		ds = append(ds, row.Device)
+	}
+	inv, _ := device.New(ds)
+	return inv, nil
+}
+
+func (r *Resources) catalogInventory(ctx context.Context, yaml []device.Device, disabled bool) ([]InventoryDevice, error) {
+	var empty store.Store
+	rows, err := empty.Preview(ctx, yaml, disabled)
+	if err != nil {
+		return nil, err
+	}
+	err = sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
+		s, err := store.Open(ctx, db, false)
+		if err != nil {
+			return err
+		}
+		rows, err = s.Preview(ctx, yaml, disabled)
+		return err
+	})
+	return rows, err
+}
+
+// InventoryRows uses shared YAML for environment members, including their stable cache identities.
+func (r *Resources) InventoryRows(ctx context.Context, disabled bool) ([]InventoryDevice, error) {
+	return r.catalogInventory(ctx, r.yamlDevices, disabled)
+}
+
+func (r *Resources) openInventoryWriter(ctx context.Context) (*store.Store, *sql.DB, error) {
+	db, err := sqlite.OpenWriter(ctx, r.Data)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := store.Open(ctx, db, true)
+	if err == nil && r.inventoryPath != "" {
+		err = st.RefreshYAML(ctx, func(ctx context.Context) ([]device.Device, error) {
+			inv, err := inventory.ReadFile(ctx, r.inventoryPath)
+			if err != nil {
+				return nil, err
+			}
+			return inv.All(), nil
+		})
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, nil, err
+	}
+	return st, db, nil
+}
+
+// EditDevice changes local enrollment in this environment.
+func (r *Resources) EditDevice(ctx context.Context, action string, addr netip.Addr, fields []string, patch func(*device.Device)) error {
+	st, db, err := r.openInventoryWriter(ctx)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return st.EditDevice(ctx, action, addr, fields, patch)
+}
+
+// SyncInventory imports a complete, fresh Netdisco inventory into this environment.
+func (r *Resources) SyncInventory(ctx context.Context) (store.SyncResult, error) {
+	var out store.SyncResult
+	if r.Config.Netdisco == nil {
+		return out, fmt.Errorf("%w: inventory sync 需要 Netdisco 清单设置", nboot.ErrConfig)
+	}
+	cfg := *r.Config.Netdisco
+	if cfg.Source != "" && cfg.Source != inventory.NetdiscoHTTP {
+		return out, fmt.Errorf("%w: netdisco.source 需要 http", nboot.ErrConfig)
+	}
+	effective, err := r.credentials()
+	if err != nil {
+		return out, err
+	}
+	cfg.URL = cmp.Or(cfg.URL, effective["ND_URL"])
+	cfg.CacheDirectory, cfg.CacheMode = "", "refresh"
+	src := inventory.Netdisco{Config: cfg, Classifier: ncv.Builtin(), Credentials: inventory.NetdiscoCredentials{Username: effective["ND_USERNAME"], Password: secret.New(effective["ND_PASSWORD"]), APIKey: secret.New(effective["ND_API_KEY"])}}
+	at := time.Now()
+	ds, report, err := src.Devices(ctx)
+	if err != nil {
+		return out, fmt.Errorf("bootstrap: sync Netdisco: %w", err)
+	}
+	if report.Stale || report.Dropped[inventory.DropInvalidAddress] > 0 {
+		return out, errors.New("同步失败，Netdisco 清单过期或含无效地址")
+	}
+	st, db, err := r.openInventoryWriter(ctx)
+	if err != nil {
+		return out, err
+	}
+	defer db.Close()
+	return st.Sync(ctx, "netdisco", ds, at)
+}
+
+// CacheMembers resolves environment membership without opening policy files, ledgers or credentials.
+func CacheMembers(ctx context.Context, env nboot.Env, opts Settings) (*nboot.Environment, *device.Inventory, error) {
+	env.App = App
+	document, err := env.ReadSettings(ctx, opts.Path, opts.Disabled)
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg, profile, err := resolveSettings(ctx, env, opts, document)
+	if err != nil || profile == nil {
+		return profile, nil, err
+	}
+	r := Resources{Config: cfg, Environment: profile, Data: dataDirectory(env, cfg, profile, filepath.Dir(document.Path))}
+	inv, err := r.effectiveInventory(ctx, profile.Inventory)
+	return profile, inv, err
+}

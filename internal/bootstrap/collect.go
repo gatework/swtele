@@ -78,14 +78,19 @@ func (load credentialSource) Lookup(ctx context.Context, d device.Device) (crede
 	return (credential.Env{Environ: env}).Lookup(ctx, d)
 }
 
-func newCollector(cfg Config, credentials credentialSource, devices *device.Inventory, data string, snapshots ops.Snapshots) (*collector, error) {
-	raw, err := nsnap.Open(filepath.Join(data, "raw"))
+func newCollector(cfg Config, credentials credentialSource, devices *device.Inventory, data string, snapshots ops.Snapshots, readOnly bool) (*collector, error) {
+	var raw *nsnap.Store
+	var err error
+	if !readOnly {
+		raw, err = nsnap.Open(filepath.Join(data, "raw"))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrCollect, err)
 	}
 	// Publication owns raw, the replay input of the committed ledger. A
 	// failed publication must never replace it with a rolling snapshot.
 	if snapshots == nil {
+
 		snapshots, err = nsnap.Open(filepath.Join(data, "runtime"))
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrCollect, err)

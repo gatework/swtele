@@ -30,7 +30,7 @@ func BenchmarkInventoryTargets(b *testing.B) {
 				b.Fatal(err)
 			}
 			r := &Resources{App: &workflow.App{}, Data: dir}
-			if err := wireInventory(b.Context(), r, path, nil, false); err != nil {
+			if err := wireInventory(b.Context(), r, path, nil, false, false); err != nil {
 				b.Fatal(err)
 			}
 			sel, err := device.ParseSelector(fmt.Sprintf("label:rack=r%d", size-1))

@@ -274,7 +274,7 @@ func TestRefresh(t *testing.T) {
 
 func TestCollectorParsesRecordingSettingsOnlyForLiveWork(t *testing.T) {
 	env := map[string]string{"EXPECT_RECORD": "invalid"}
-	c, err := newCollector(Config{}, func() (map[string]string, error) { return env, nil }, nil, t.TempDir(), nil)
+	c, err := newCollector(Config{}, func() (map[string]string, error) { return env, nil }, nil, t.TempDir(), nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

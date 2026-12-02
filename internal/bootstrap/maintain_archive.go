@@ -12,14 +12,12 @@ import (
 
 	nstore "github.com/gatework/netops/store"
 
-	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/observations"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/adapter/store"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/metrics"
-	"github.com/gatework/swtele/topology"
 )
 
 // ArchiveRetention resolves independent retention periods.
@@ -67,7 +65,7 @@ func (r *Resources) PruneHistory(ctx context.Context, now time.Time, preview boo
 		if db == nil {
 			return nil
 		}
-		return withPublications(ctx, db, func() error {
+		return withPublications(ctx, db, &out.ExternalPublications, func() error {
 			out.ExternalPublications, err = observations.PrunePublications(ctx, db, now.UTC().AddDate(0, 0, -p.DetailDays), preview)
 			return err
 		})
@@ -84,7 +82,7 @@ func (r *Resources) PruneHistory(ctx context.Context, now time.Time, preview boo
 	}
 	if err == nil {
 		err = sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
-			return withPublications(ctx, db, func() error {
+			return withPublications(ctx, db, &out.ExternalPublications, func() error {
 				var e error
 				out.ExternalPublications, e = observations.PrunePublications(ctx, db, now.UTC().AddDate(0, 0, -p.DetailDays), true)
 				return e
@@ -156,11 +154,8 @@ func (r *Resources) configureArchive(readOnly bool) error {
 	}
 	r.App.PublishedPolicy = body
 	r.App.FreezeExternal = r.freezeObservations
-	record := r.App.RecordAssets
-	r.App.RecordAssets = func(ctx context.Context, m ledger.Manifest, devs []*swtele.Device) error {
-		if err := record(ctx, m, devs); err != nil {
-			return err
-		}
+	r.App.ArchivePublished = func(ctx context.Context, v *workflow.View) error {
+		m := v.Manifest
 		previous, err := r.App.Ledgers.Previous(m.Batch)
 		if err != nil {
 			return err
@@ -173,8 +168,6 @@ func (r *Resources) configureArchive(readOnly bool) error {
 				return err
 			}
 		}
-		l := ledger.New(m.Batch, m.At, devs)
-		v := &workflow.View{Ledger: l, Manifest: m, Graph: topology.Build(l)}
 		return r.writeArchive(ctx, func(h *sqlite.History, _ *sql.DB) error { return r.projectArchive(ctx, h, v, parent, "publication") })
 	}
 	return nil

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 
@@ -36,6 +37,9 @@ func (s *Store) latestOrEmpty(ctx context.Context) (string, error) {
 // the parent is read under the same lock used by writers and retention.
 // The manifest and LATEST are the final two atomic writes.
 func (s *Store) Publish(ctx context.Context, expectedLatest string, m ledger.Manifest, devs []*swtele.Device, inputs []capture.Capture) (ledger.Manifest, error) {
+	if s.readOnly {
+		return ledger.Manifest{}, os.ErrPermission
+	}
 	lock, err := s.lockPublished(ctx)
 	if err != nil {
 		return ledger.Manifest{}, err
@@ -130,7 +134,7 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 	} else {
 		snap = metrics.From(m.Batch, m.At, devs)
 	}
-	if _, err := b.WriteJSON(ctx, "metrics.json", snap); err != nil {
+	if err := writeMetricFiles(ctx, b, "", snap); err != nil {
 		return err
 	}
 	if err := s.installInputs(ctx, inputs); err != nil {

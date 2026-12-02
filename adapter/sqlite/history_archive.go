@@ -110,6 +110,9 @@ func (h *History) Put(ctx context.Context, p workflow.ArchiveBatch) error {
 		if err != nil || n == 0 {
 			return storageError("create batch", err)
 		}
+		if err := recordAssetRows(ctx, tx, m, p.View.Ledger.Devices()); err != nil {
+			return err
+		}
 		inherited, err := inheritMembers(ctx, tx, m)
 		if err != nil {
 			return err

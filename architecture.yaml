@@ -15,6 +15,11 @@ declared:
   - ./vendors/panos
   - ./vendors/ios
   - ./vendors/internal/clidoc
+  - ./catalog
+  - ./overlay
+  - ./adapter/catalog
+  - ./adapter/observations
+  - ./adapter/sqlite
   - ./adapter/store
   - ./adapter/snapshot
   - ./adapter/backup
@@ -38,7 +43,7 @@ rules:
            github.com/gatework/netops/inventory/..., github.com/gatework/netops/bootstrap/...]
 
   - name: domain packages do no I/O
-    packages: [., ./ledger/..., ./topology/..., ./locate/..., ./check/..., ./delta/..., ./capacity/..., ./query/..., ./path/..., ./metrics/..., ./vendors/..., ./internal/workflow/...]
+    packages: [., ./overlay/..., ./catalog/..., ./ledger/..., ./topology/..., ./locate/..., ./check/..., ./delta/..., ./capacity/..., ./query/..., ./path/..., ./metrics/..., ./vendors/..., ./internal/workflow/...]
     deny: [os, os/exec, io/fs, net, net/http/..., database/sql/..., path/filepath, syscall,
            github.com/gatework/netops/store/..., github.com/gatework/netops/inventory/...]
 
@@ -68,7 +73,7 @@ rules:
 
   - name: paths read the ledger, topology and locations only
     packages: [./path/...]
-    only_local: [., ./ledger, ./topology, ./locate]
+    only_local: [., ./catalog, ./ledger, ./topology, ./locate]
 
   - name: metrics read the model and the query judgments only
     packages: [./metrics/...]

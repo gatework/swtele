@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 
 	"time"
@@ -39,6 +40,9 @@ func (s *Store) Metrics(ctx context.Context, batch string) (metrics.Snapshot, er
 	m, err = s.rebuildMetrics(ctx, batch)
 	if err != nil {
 		return metrics.Snapshot{}, err
+	}
+	if s.readOnly {
+		return m, nil
 	}
 	return m, s.writeMetrics(ctx, m)
 }
@@ -101,6 +105,9 @@ func (s *Store) rebuildMetrics(ctx context.Context, batch string) (metrics.Snaps
 
 // SaveMetrics atomically updates the cache of an existing batch.
 func (s *Store) SaveMetrics(ctx context.Context, m metrics.Snapshot) error {
+	if s.readOnly {
+		return fs.ErrPermission
+	}
 	if err := validateMetrics(m); err != nil {
 		return err
 	}
@@ -120,10 +127,7 @@ func (s *Store) SaveMetrics(ctx context.Context, m metrics.Snapshot) error {
 }
 
 func (s *Store) writeMetrics(ctx context.Context, m metrics.Snapshot) error {
-	if _, err := s.root.WriteJSON(ctx, "ledger/"+m.Batch+"/metrics.json", m); err != nil {
-		return fmt.Errorf("store: %w", err)
-	}
-	return nil
+	return writeMetricFiles(ctx, s.root, "ledger/"+m.Batch+"/", m)
 }
 
 // derivedMetrics runs inside publication. A parent with an old cache can

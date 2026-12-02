@@ -9,17 +9,22 @@ import (
 
 // ReadHistory opens the published generation without creating a database or migrating its schema.
 func ReadHistory(ctx context.Context, root string, visit func(*History) error) error {
+	visited := false
 	return Read(ctx, root, func(db *sql.DB) error {
 		var present bool
 		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='history_schema' AND type='table')").Scan(&present); err != nil {
 			return storageError("check history schema", err)
 		}
 		if !present {
+			if visited {
+				return fmt.Errorf("%w: history schema disappeared during the read", ErrGenerationChanged)
+			}
 			return nil
 		}
 		if _, err := schemaVersion(ctx, db); err != nil {
 			return err
 		}
+		visited = true
 		return visit(&History{db: db})
 	})
 }

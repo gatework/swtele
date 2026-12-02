@@ -189,7 +189,10 @@ func (a ArchiveReader) address(ctx context.Context, id, owner string, dim eviden
 	return nil, ledger.ErrNoBatch
 }
 
-func withPublications(ctx context.Context, db *sql.DB, query func() error) error {
+// withPublications clears the destination before each read, including a retry without the table.
+func withPublications[T any](ctx context.Context, db *sql.DB, out *T, query func() error) error {
+	var empty T
+	*out = empty
 	var exists bool
 	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='observation_publications' AND type='table')").Scan(&exists); err != nil {
 		return fmt.Errorf("bootstrap: check external observations: %w", err)
@@ -204,8 +207,7 @@ func withPublications(ctx context.Context, db *sql.DB, query func() error) error
 func (r *Resources) ExternalPublicationCount(ctx context.Context) (int64, error) {
 	var n int64
 	err := sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
-		n = 0
-		return withPublications(ctx, db, func() error { return db.QueryRowContext(ctx, "SELECT count(*) FROM observation_publications").Scan(&n) })
+		return withPublications(ctx, db, &n, func() error { return db.QueryRowContext(ctx, "SELECT count(*) FROM observation_publications").Scan(&n) })
 	})
 	return n, err
 }
@@ -214,8 +216,7 @@ func (r *Resources) ExternalPublicationCount(ctx context.Context) (int64, error)
 func (r *Resources) HasFabric(ctx context.Context, batch string) (bool, error) {
 	var ok bool
 	err := sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
-		ok = false
-		return withPublications(ctx, db, func() error {
+		return withPublications(ctx, db, &ok, func() error {
 			return db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM observation_publications WHERE batch=? AND kind='fabric')", batch).Scan(&ok)
 		})
 	})
@@ -226,8 +227,7 @@ func (r *Resources) HasFabric(ctx context.Context, batch string) (bool, error) {
 func (r *Resources) EVPNBindings(ctx context.Context, batch string, sc overlay.Scope, ip netip.Addr, mac swtele.MAC) ([]overlay.Binding, error) {
 	var out []overlay.Binding
 	err := sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
-		out = []overlay.Binding{}
-		return withPublications(ctx, db, func() error { var err error; out, err = readEVPNBindings(ctx, db, batch, sc, ip, mac); return err })
+		return withPublications(ctx, db, &out, func() error { var err error; out, err = readEVPNBindings(ctx, db, batch, sc, ip, mac); return err })
 	})
 	return out, err
 }

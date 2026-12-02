@@ -15,12 +15,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/gofrs/flock"
 
 	"github.com/gatework/netops/evidence"
 	nstore "github.com/gatework/netops/store"
@@ -41,7 +44,8 @@ const manifestLimit = 16 << 20
 
 // Store is the ledger area of the data directory.
 type Store struct {
-	root *nstore.Store
+	root     *nstore.Store
+	readOnly bool
 }
 
 // Open opens (creating) the store at root.
@@ -62,11 +66,28 @@ func OpenContext(ctx context.Context, root string) (*Store, error) {
 	return st, nil
 }
 
+// OpenReadOnly opens the committed file ledger without creating storage or recovering a writer.
+func OpenReadOnly(root string) (*Store, error) {
+	st, err := nstore.OpenExisting(root)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	return &Store{root: st, readOnly: true}, nil
+}
+
 // Root returns the store directory.
-func (s *Store) Root() string { return s.root.Root() }
+func (s *Store) Root() string {
+	if s.root == nil {
+		return ""
+	}
+	return s.root.Root()
+}
 
 // Save writes a new batch of devices and makes it the latest.
 func (s *Store) Save(ctx context.Context, at time.Time, source string, devs []*swtele.Device, failed []string) (ledger.Manifest, error) {
+	if s.readOnly {
+		return ledger.Manifest{}, fs.ErrPermission
+	}
 	expected, err := s.latestOrEmpty(ctx)
 	if err != nil {
 		return ledger.Manifest{}, err
@@ -75,8 +96,14 @@ func (s *Store) Save(ctx context.Context, at time.Time, source string, devs []*s
 }
 
 // Batches lists the batch names, oldest first.
-func (s *Store) Batches() ([]string, error) {
-	lock, err := s.lockPublished(context.Background())
+func (s *Store) Batches() ([]string, error) { return s.BatchesContext(context.Background()) }
+
+// BatchesContext lists published batch names and observes cancellation while waiting for the lock.
+func (s *Store) BatchesContext(ctx context.Context) ([]string, error) {
+	if s.root == nil {
+		return []string{}, nil
+	}
+	lock, err := s.lockPublished(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -86,6 +113,17 @@ func (s *Store) Batches() ([]string, error) {
 
 // Latest returns the latest batch name.
 func (s *Store) Latest(ctx context.Context) (string, error) {
+	if s.root == nil {
+		return "", ErrNoBatch
+	}
+	if s.readOnly {
+		lock, err := s.lockPublished(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer lock.Close()
+		return s.readLatest(ctx)
+	}
 	if err := s.recoverInputs(ctx, false); err != nil {
 		return "", fmt.Errorf("store: recover cached inputs: %w", err)
 	}
@@ -118,6 +156,9 @@ func (s *Store) LoadSelected(ctx context.Context, batch string, sel ledger.Selec
 // Prune removes the oldest batches beyond keep (keep <= 0 keeps all) and
 // returns how many it removed. The latest batch is never removed.
 func (s *Store) Prune(ctx context.Context, keep int) (int, error) {
+	if s.readOnly {
+		return 0, fs.ErrPermission
+	}
 	if keep <= 0 {
 		return 0, nil
 	}
@@ -183,6 +224,34 @@ func (s *Store) load(ctx context.Context, batch string, sel *ledger.Selection) (
 // lockPublished serializes a named read or cache migration with the commit
 // point. Callers already holding the writer lock use the read helpers directly.
 func (s *Store) lockPublished(ctx context.Context) (io.Closer, error) {
+	if s.readOnly {
+		if s.root == nil {
+			return nil, ErrNoBatch
+		}
+		path, err := s.root.Path(".locks/" + nstore.Name("ledger") + ".lock")
+		if err != nil {
+			return nil, err
+		}
+		lock := flock.New(path, flock.SetFlag(os.O_RDONLY))
+		wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		ok, err := lock.TryRLockContext(wait, 50*time.Millisecond)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("store: read publication lock: %w", err)
+		}
+		if !ok && err == nil {
+			return nil, fmt.Errorf("store: waiting for publication: %w", wait.Err())
+		}
+		// An offline copy may omit locks. Never expose staged batches or recover in a reader.
+		if _, err = os.Lstat(s.inputDir()); !errors.Is(err, fs.ErrNotExist) {
+			_ = lock.Close()
+			if err != nil {
+				return nil, fmt.Errorf("store: read publication lock: %w", err)
+			}
+			return nil, errors.New("store: a pending ledger publication requires recovery by a writer")
+		}
+		return lock, nil
+	}
 	lock, err := s.root.Lock(ctx, "ledger", 30*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("store: %w", err)

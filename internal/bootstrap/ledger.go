@@ -9,7 +9,6 @@ import (
 
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
 	nsnap "github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/swtele/internal/workflow"
@@ -22,14 +21,9 @@ func (r *Resources) BuildLedger(ctx context.Context, id, configID string, sel de
 	if err != nil {
 		return workflow.ImportResult{}, err
 	}
-	source, err := Source(set.RuntimeDir())
-	if err != nil {
-		return workflow.ImportResult{}, err
-	}
-	runtime := &runtimeSet{Source: source, members: map[netip.Addr]nsnap.Member{}}
+	runtime := &runtimeSet{set: set}
 	var identities []device.Device
 	for _, m := range set.Manifest.Members {
-		runtime.members[m.Device.Mgmt] = m
 		identities = append(identities, m.Device)
 	}
 	inv, report := device.New(identities)
@@ -42,11 +36,7 @@ func (r *Resources) BuildLedger(ctx context.Context, id, configID string, sel de
 		if err != nil {
 			return workflow.ImportResult{}, err
 		}
-		dir, err := Configs(ctx, configs.ConfigDir())
-		if err != nil {
-			return workflow.ImportResult{}, err
-		}
-		overlay := &configSet{dir: dir, runtime: inv, members: map[netip.Addr]nsnap.Member{}}
+		overlay := &configSet{set: configs, runtime: inv, members: map[netip.Addr]nsnap.Member{}}
 		for _, m := range configs.Manifest.Members {
 			overlay.members[m.Device.Mgmt] = m
 		}
@@ -68,37 +58,23 @@ func (r *Resources) openSet(ctx context.Context, id, kind string) (*nsnap.Set, e
 	return set, nil
 }
 
-type runtimeSet struct {
-	workflow.Source
-	members map[netip.Addr]nsnap.Member
-}
+type runtimeSet struct{ set *nsnap.Set }
 
-func (s *runtimeSet) Hosts(context.Context) ([]netip.Addr, error) {
-	hosts := make([]netip.Addr, 0, len(s.members))
-	for h := range s.members {
-		hosts = append(hosts, h)
+func (s *runtimeSet) Name() string { return s.set.RuntimeDir() }
+func (s *runtimeSet) Hosts(ctx context.Context) ([]netip.Addr, error) {
+	hosts := make([]netip.Addr, 0, len(s.set.Manifest.Members))
+	for _, m := range s.set.Manifest.Members {
+		hosts = append(hosts, m.Device.Mgmt)
 	}
 	slices.SortFunc(hosts, netip.Addr.Compare)
-	return hosts, nil
+	return hosts, ctx.Err()
 }
-
 func (s *runtimeSet) Load(ctx context.Context, h netip.Addr) (capture.Capture, error) {
-	m := s.members[h]
-	if m.Status != "available" && m.Status != "partial" {
-		return capture.Capture{}, fmt.Errorf("snapshot: %s: %s", h, m.Status)
-	}
-	c, err := s.Source.Load(ctx, h)
-	if err != nil {
-		return capture.Capture{}, err
-	}
-	if err := m.VerifyCapture(c); err != nil {
-		return capture.Capture{}, fmt.Errorf("snapshot: %s: %w", h, err)
-	}
-	return c, nil
+	return s.set.ReadCommands(ctx, h, nil)
 }
 
 type configSet struct {
-	dir     workflow.Configs
+	set     *nsnap.Set
 	runtime *device.Inventory
 	members map[netip.Addr]nsnap.Member
 }
@@ -111,13 +87,9 @@ func (s *configSet) Config(ctx context.Context, h netip.Addr) (string, time.Time
 	if !ok || m.Status != "available" || !ledger.SameMember(m.Device, id) {
 		return "", time.Time{}, false, fmt.Errorf("snapshot: missing or conflicting configuration for %s", h)
 	}
-	body, _, ok, err := s.dir.Config(ctx, h)
+	body, _, err := s.set.ReadConfig(ctx, h)
 	if err != nil {
 		return "", time.Time{}, false, err
 	}
-	if !ok || evidence.DigestString(body) != m.Digest {
-		return "", time.Time{}, false, nsnap.ErrCorrupt
-	}
-	// The canonical export is a copy. The content-addressed manifest retains the source time.
 	return body, m.ObservedAt, true, nil
 }

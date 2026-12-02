@@ -66,6 +66,7 @@ type Ledgers interface {
 	Prune(ctx context.Context, keep int) (int, error)
 	// Metrics returns stored metrics or re-derives a missing sidecar from this batch.
 	Metrics(ctx context.Context, batch string) (metrics.Snapshot, error)
+	MetricsFor(ctx context.Context, batch string, hosts map[string]bool) (metrics.Snapshot, error)
 }
 
 // Inventory names the devices of a source: identity, platform, site.
@@ -180,8 +181,11 @@ type App struct {
 	FreezeExternal func(context.Context, *ledger.Manifest) error
 	// PublishedPolicy freezes the effective risk policy alongside the ledger evidence.
 	PublishedPolicy []byte
-	Ledgers Ledgers
-	History History
+	// PruneFiles verifies archival before automatic file retention.
+	PruneFiles       func(context.Context, int) (int, error)
+	ArchivePublished func(context.Context, *View) error
+	Ledgers          Ledgers
+	History          History
 	// Keep is how long an endpoint unseen stays in the history.
 	Keep time.Duration
 	// Retain is how many batches to keep (0 keeps all).
@@ -284,8 +288,13 @@ func (a *App) Changes(ctx context.Context, from, to string, kinds []delta.Kind, 
 
 // Snapshots returns the metrics snapshots of the last n batches up to
 // and including batch ("" for the latest), oldest first. A batch without
-// a snapshot is loaded once and its snapshot written back.
+// a snapshot derives metrics from its retained observations.
 func (a *App) Snapshots(ctx context.Context, batch string, n int) ([]metrics.Snapshot, error) {
+	return a.SelectedSnapshots(ctx, batch, n, nil)
+}
+
+// SelectedSnapshots reads samples for the selected management addresses.
+func (a *App) SelectedSnapshots(ctx context.Context, batch string, n int, hosts map[string]bool) ([]metrics.Snapshot, error) {
 	if n <= 0 {
 		return nil, errors.New("workflow: batch count must be positive")
 	}
@@ -305,7 +314,7 @@ func (a *App) Snapshots(ctx context.Context, batch string, n int) ([]metrics.Sna
 	list = list[max(0, end+1-n) : end+1]
 	out := make([]metrics.Snapshot, 0, len(list))
 	for _, b := range list {
-		m, err := a.Ledgers.Metrics(ctx, b)
+		m, err := a.Ledgers.MetricsFor(ctx, b, hosts)
 		if err != nil {
 			return nil, fmt.Errorf("workflow: %w", err)
 		}
@@ -425,6 +434,11 @@ func (v *View) Lifecycle(p lifecycle.Policy, devs []*swtele.Device) map[*swtele.
 // Trace returns the layer-2 path between two endpoints.
 func (v *View) Trace(src, dst string, o locate.Options) path.Result {
 	return path.New(v.Ledger, v.Graph, locate.New(v.Ledger, v.Graph, o)).Trace(src, dst)
+}
+
+// TraceLocations follows forwarding evidence between already resolved, scoped locations.
+func (v *View) TraceLocations(src, dst locate.Location, o locate.Options) path.Result {
+	return path.New(v.Ledger, v.Graph, locate.New(v.Ledger, v.Graph, o)).TraceLocations(src, dst)
 }
 
 // DeviceAssessment is the assessment of one device.

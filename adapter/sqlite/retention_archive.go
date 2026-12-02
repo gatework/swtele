@@ -93,6 +93,9 @@ func (h *History) Prune(ctx context.Context, now time.Time, p workflow.Retention
 }
 
 func expireDetails(ctx context.Context, tx *sql.Tx, detail int64) error {
+	if err := preserveExpiringAssets(ctx, tx, detail); err != nil {
+		return err
+	}
 	for _, q := range []string{
 		"DELETE FROM hist_member WHERE batch IN(SELECT batch FROM hist_batch WHERE detail=1 AND at<?)",
 		"UPDATE hist_batch SET detail=0, manifest=NULL, receipts=NULL WHERE detail=1 AND at<?",

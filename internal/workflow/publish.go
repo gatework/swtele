@@ -167,14 +167,17 @@ func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, r
 		return out, fmt.Errorf("workflow: %w", err)
 	}
 	out.Manifest = published
-	if published.Refreshed != nil || a.History != nil {
+	if published.Refreshed != nil || a.History != nil || a.ArchivePublished != nil {
 		out.view = publishedView(published, parent, devs)
+	}
+	if err == nil && a.ArchivePublished != nil {
+		err = a.ArchivePublished(ctx, out.view)
 	}
 	if err == nil && a.History != nil {
 		err = a.record(ctx, &out, macTimes)
 	}
 	if err == nil {
-		_, err = a.Ledgers.Prune(ctx, a.Retain)
+		_, err = a.prune(ctx)
 	}
 	if err != nil {
 		return out, &BatchCommittedError{Batch: published.Batch, Err: err}
@@ -196,6 +199,13 @@ func (a *App) preparePublication(ctx context.Context, expected string, m *ledger
 		}
 	}
 	return nil
+}
+
+func (a *App) prune(ctx context.Context) (int, error) {
+	if a.PruneFiles != nil {
+		return a.PruneFiles(ctx, a.Retain)
+	}
+	return a.Ledgers.Prune(ctx, a.Retain)
 }
 
 // publishedView uses the exact parent already loaded by the caller. History

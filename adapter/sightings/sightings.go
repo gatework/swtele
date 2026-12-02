@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
 	"strings"
 	"time"
@@ -25,7 +26,8 @@ const (
 
 // Store is the sightings file of the data directory.
 type Store struct {
-	root *nstore.Store
+	root     *nstore.Store
+	readOnly bool
 }
 
 // Open opens the store at the data directory root.
@@ -37,9 +39,21 @@ func Open(root string) (*Store, error) {
 	return &Store{root: s}, nil
 }
 
+// OpenReadOnly leaves an absent sightings store empty.
+func OpenReadOnly(root string) (*Store, error) {
+	st, err := nstore.OpenExisting(root)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	return &Store{root: st, readOnly: true}, nil
+}
+
 // Record merges the sightings of batch, observed at at, and returns the
 // endpoints that moved. Records unseen for longer than keep are dropped.
 func (s *Store) Record(ctx context.Context, batch string, at time.Time, seen []locate.Sighting, keep time.Duration) ([]locate.Move, error) {
+	if s.readOnly {
+		return nil, fs.ErrPermission
+	}
 	lock, err := s.root.Lock(ctx, "sightings", 30*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("sightings: %w", err)
@@ -122,6 +136,10 @@ func (s *Store) All(ctx context.Context) ([]locate.Record, error) {
 }
 
 func (s *Store) load(ctx context.Context) (map[string]*locate.Record, error) {
+	if s.root == nil {
+		return map[string]*locate.Record{}, nil
+	}
+
 	var list []*locate.Record
 	err := s.root.ReadJSON(ctx, file, limit, &list)
 	if errors.Is(err, nstore.ErrNotFound) {

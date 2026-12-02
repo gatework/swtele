@@ -47,13 +47,14 @@ type Config struct {
 	ObservationSkew    time.Duration       `yaml:"observation_skew,omitempty"`
 	HistoryRetention   workflow.Retention  `yaml:"history_retention,omitempty"`
 	Environment        string              `yaml:"environment"`
-	// DataDir overrides ~/.local/share/gatework/swtele.
+	// DataDir preserves an explicitly configured ledger root.
 	DataDir string `yaml:"data_dir"`
 	// Timezone is the zone of device clocks that print no offset, as a
 	// fixed offset in hours (default 8).
 	Timezone *int `yaml:"timezone"`
 	// Inventory is a netops inventory file naming devices by address.
-	Inventory string `yaml:"inventory"`
+	Inventory string                    `yaml:"inventory"`
+	Netdisco  *inventory.NetdiscoConfig `yaml:"netdisco,omitempty"`
 	// TrunkLimit is how many MACs a trunk port without neighbor may learn
 	// before locate treats it as an uplink.
 	TrunkLimit int `yaml:"trunk_limit"`
@@ -100,14 +101,17 @@ type Webhook struct {
 
 // Resources are the wired dependencies of one run.
 type Resources struct {
-	Environment *nboot.Environment
-	Inventory   *device.Inventory
-	runtime     *collector
-	Config      Config
-	Path        string // the configuration file, "" when none
-	App         *workflow.App
-	Policy      assess.Policy
-	Data        string
+	Environment   *nboot.Environment
+	Inventory     *device.Inventory
+	runtime       *collector
+	credentials   credentialSource
+	inventoryPath string
+	yamlDevices   []device.Device
+	Config        Config
+	Path          string // the configuration file, "" when none
+	App           *workflow.App
+	Policy        assess.Policy
+	Data          string
 	// ConfigsDir is the configured backup directory, "" when none.
 	ConfigsDir string
 	// EventsFile receives watch events, "" when none.
@@ -132,6 +136,7 @@ type Settings struct {
 	Path, EnvFile, Environment string
 	Disabled, Pinned, Offline  bool
 	// Query delays credentials until a device actually needs a connection.
+	ReadOnly bool
 	Query    bool
 	Parallel int
 }
@@ -152,29 +157,27 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 	resolve := func(p string) string {
 		return nboot.ResolvePath(p, base, env.Home)
 	}
-	data := env.DataDir()
-	if cfg.DataDir != "" {
-		data = resolve(cfg.DataDir)
-	}
+	data := dataDirectory(env, cfg, profile, base)
 	if data == "" {
 		// Without a home directory the data area would be the working
 		// directory; refuse rather than scatter batches there.
 		return nil, ErrNoDataDir
 	}
-	if profile != nil {
-		data = filepath.Join(data, "environments", profile.Name)
-	}
+
 	hours := 8
 	if cfg.Timezone != nil {
 		hours = *cfg.Timezone
 	}
 	r := &Resources{Environment: profile, Config: cfg, Path: path, Data: data, ConfigsDir: resolve(cfg.Configs), EventsFile: resolve(cfg.EventsFile),
 		Location: time.FixedZone(fmt.Sprintf("UTC%+d", hours), hours*3600)}
-	app, err := newApp(ctx, cfg, data)
+	app, err := newApp(ctx, cfg, data, opts.ReadOnly)
 	if err != nil {
 		return nil, err
 	}
 	r.App = app
+	if !opts.ReadOnly {
+		r.App.PruneFiles = r.prunePublishedFiles
+	}
 	envFile := opts.EnvFile
 	if profile != nil {
 		envFile = cmp.Or(envFile, profile.EnvFile)
@@ -182,8 +185,9 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 	credentials := sync.OnceValues(func() (map[string]string, error) {
 		return env.LoadCredentials(ctx, path, envFile, opts.Disabled)
 	})
-	if cfg.Inventory != "" && !opts.Pinned {
-		if err := wireInventory(ctx, r, resolve(cfg.Inventory), credentials, opts.Offline); err != nil {
+	r.credentials = credentials
+	if !opts.Pinned && (cfg.Inventory != "" || cfg.Netdisco != nil || profile == nil) {
+		if err := wireInventory(ctx, r, resolve(cfg.Inventory), credentials, opts.Offline, opts.ReadOnly); err != nil {
 			return nil, err
 		}
 	}
@@ -215,6 +219,23 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 		return nil, err
 	}
 	return r, nil
+}
+
+func dataDirectory(env nboot.Env, cfg Config, profile *nboot.Environment, base string) string {
+	name := ""
+	if profile != nil {
+		name = profile.Name
+	}
+	data := env.ToolDir(name)
+	if cfg.DataDir != "" {
+		data = nboot.ResolvePath(cfg.DataDir, base, env.Home)
+		if profile != nil {
+			custom := env
+			custom.Environ = map[string]string{"GATEWORK_DATA_HOME": data}
+			data = custom.EnvironmentDir(name)
+		}
+	}
+	return data
 }
 
 // SupportsTelemetry reports whether a configured device has a telemetry decoder.
@@ -262,12 +283,23 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 	return cfg, profile, nil
 }
 
-func newApp(ctx context.Context, cfg Config, data string) (*workflow.App, error) {
-	st, err := store.OpenContext(ctx, data)
+func newApp(ctx context.Context, cfg Config, data string, readOnly bool) (*workflow.App, error) {
+	var st *store.Store
+	var hist *sightings.Store
+	var err error
+	if readOnly {
+		st, err = store.OpenReadOnly(data)
+	} else {
+		st, err = store.OpenContext(ctx, data)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: %w", err)
 	}
-	hist, err := sightings.Open(data)
+	if readOnly {
+		hist, err = sightings.OpenReadOnly(data)
+	} else {
+		hist, err = sightings.Open(data)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: %w", err)
 	}
@@ -294,8 +326,8 @@ func newApp(ctx context.Context, cfg Config, data string) (*workflow.App, error)
 }
 
 // wireInventory names imported devices and enables online collection.
-func wireInventory(ctx context.Context, r *Resources, inventoryPath string, credentials credentialSource, offline bool) error {
-	inv, err := inventory.ReadFile(ctx, inventoryPath)
+func wireInventory(ctx context.Context, r *Resources, inventoryPath string, credentials credentialSource, offline, readOnly bool) error {
+	inv, err := r.effectiveInventory(ctx, inventoryPath)
 	if err != nil {
 		return fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 	}
@@ -304,10 +336,10 @@ func wireInventory(ctx context.Context, r *Resources, inventoryPath string, cred
 	if r.Environment != nil {
 		snapshots = nsnap.NewFleet(r.Environment.CacheDir, inv)
 	}
-	if offline && snapshots == nil {
+	if inv.Len() == 0 || (offline || readOnly) && snapshots == nil {
 		return nil
 	}
-	c, err := newCollector(r.Config, credentials, inv, r.Data, snapshots)
+	c, err := newCollector(r.Config, credentials, inv, r.Data, snapshots, readOnly)
 	if err != nil {
 		return err
 	}
@@ -321,11 +353,11 @@ func wireInventory(ctx context.Context, r *Resources, inventoryPath string, cred
 func loadPolicy(ctx context.Context, path string) (assess.Policy, error) {
 	body, _, err := nboot.ReadFile(ctx, path, false)
 	if err != nil {
-		return assess.Policy{}, fmt.Errorf("bootstrap: policy: %w", err)
+		return assess.Policy{}, fmt.Errorf("%w: policy: %w", nboot.ErrConfig, err)
 	}
 	p, err := assess.DecodePolicy(body)
 	if err != nil {
-		return assess.Policy{}, fmt.Errorf("bootstrap: policy: %w", err)
+		return assess.Policy{}, fmt.Errorf("%w: policy: %w", nboot.ErrConfig, err)
 	}
 	return p, nil
 }
@@ -370,11 +402,11 @@ func routes(cfg Config, eventsFile string, env map[string]string) ([]event.Route
 func loadLifecycle(ctx context.Context, path string) (*lifecycle.Policy, error) {
 	body, _, err := nboot.ReadFile(ctx, path, false)
 	if err != nil {
-		return nil, fmt.Errorf("bootstrap: lifecycle: %w", err)
+		return nil, fmt.Errorf("%w: lifecycle: %w", nboot.ErrConfig, err)
 	}
 	p, err := lifecycle.Decode(body)
 	if err != nil {
-		return nil, fmt.Errorf("bootstrap: lifecycle: %w", err)
+		return nil, fmt.Errorf("%w: lifecycle: %w", nboot.ErrConfig, err)
 	}
 	return &p, nil
 }
