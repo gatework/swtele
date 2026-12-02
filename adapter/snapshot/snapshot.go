@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
 	nsnap "github.com/gatework/netops/store/snapshot"
 )
 
@@ -43,6 +44,23 @@ func (d *Dir) Hosts(context.Context) ([]netip.Addr, error) {
 		}
 	}
 	return out, nil
+}
+
+// RecordedDevice returns the historical identity only when the receipt is
+// bound to these capture bytes. Older unkeyed directories remain readable.
+func (d *Dir) RecordedDevice(ctx context.Context, c capture.Capture) (device.Device, bool, error) {
+	if c.DeviceKey == "" {
+		return device.Device{}, false, nil
+	}
+	st, ok, err := nsnap.ReadStatus(ctx, d.root, c.Host)
+	if err != nil || !ok || st.Receipt == nil {
+		return device.Device{}, false, err
+	}
+	id := st.Receipt.Device.Normalize()
+	if err := id.Validate(); err != nil || st.Receipt.DeviceKey() != c.DeviceKey {
+		return device.Device{}, false, fmt.Errorf("snapshot: inconsistent device identity for %s", c.Host)
+	}
+	return id, true, nil
 }
 
 // Load reads the capture of host.

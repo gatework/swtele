@@ -6,7 +6,6 @@ import (
 	"github.com/spf13/cobra"
 
 	nboot "github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/term"
 
 	"github.com/gatework/swtele/internal/bootstrap"
@@ -18,7 +17,7 @@ func (a *app) inventoryCmd() *cobra.Command {
 		Use: "inventory", Short: "列出设备清单中的设备", Args: cobra.NoArgs,
 		Example: "  swtele inventory --select site=hq --exclude 'hostname=LAB-*'",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			sel, err := ncli.DeviceSelector(cmd)
+			sel, err := deviceSelection(cmd, nil)
 			if err != nil {
 				return err
 			}

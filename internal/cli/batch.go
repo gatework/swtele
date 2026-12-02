@@ -28,7 +28,7 @@ func (a *app) importCmd() *cobra.Command {
 		Use: "import <快照目录>", Aliases: []string{"导入"}, Short: shortImport, Args: cobra.ExactArgs(1),
 		Example: "  swtele ledger import ~/Documents/Snapshots/devices --configs ~/Documents/2026-10-14",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			sel, err := ncli.DeviceSelector(cmd)
+			sel, err := deviceSelection(cmd, nil)
 			if err != nil {
 				return err
 			}
@@ -81,7 +81,7 @@ func (a *app) rebuildCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "rebuild", Aliases: []string{"重建"}, Short: shortRebuild, Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			sel, err := ncli.DeviceSelector(cmd)
+			sel, err := deviceSelection(cmd, nil)
 			if err != nil {
 				return err
 			}

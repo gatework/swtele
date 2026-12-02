@@ -148,10 +148,7 @@ type session struct {
 }
 
 func deviceSelection(cmd *cobra.Command, args []string) (device.Selector, error) {
-	if len(args) == 0 {
-		return ncli.DeviceSelector(cmd)
-	}
-	if cmd.Flags().Changed("select") {
+	if len(args) > 0 && cmd.Flags().Changed("select") {
 		return device.Selector{}, invalid("请使用 --select 或位置设备选择器中的一种")
 	}
 	for _, arg := range args {
@@ -159,7 +156,8 @@ func deviceSelection(cmd *cobra.Command, args []string) (device.Selector, error)
 			return device.Selector{}, err
 		}
 	}
-	return ncli.DeviceSelector(cmd)
+	sel, err := ncli.DeviceSelector(cmd)
+	return sel.WithPlatformKey(swtele.PlatformKey), err
 }
 
 // session opens the batch and selects devices with the netops selector

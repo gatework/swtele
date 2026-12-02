@@ -149,7 +149,7 @@ func (a *app) root() *cobra.Command {
 		rf(a.portCmd(), dimsPorts), rf(a.errorsCmd(), dimsErrors), rf(a.opticsCmd(), dimsOptics), rf(a.capacityCmd(), dimsErrors),
 		rf(a.findingsCmd("flap [选择器...]", "抖动", shortFlap, []string{"flap."}, "  swtele flap role=core"), dimsFlap),
 		rf(a.findingsCmd("health [选择器...]", "运行", shortHealth, []string{"health.", "stack.", "lag.", "routing.", "stp."}, "  swtele health --severity high"), dimsHealth))
-	addGroup("settings", "设置与工具", settings.Command(nboot.Env{App: "swtele", Environ: a.env.Environ, Home: a.env.Home}, settings.Schema[bootstrap.Config]))
+	addGroup("settings", "设置与工具", settings.Command(nboot.Env{App: "swtele", Environ: a.env.Environ, Home: a.env.Home}, bootstrap.ValidateSettings))
 	for old, path := range map[string]string{"import": "ledger import", "batches": "ledger list", "rebuild": "ledger rebuild", "diff": "ledger diff"} {
 		root.AddCommand(ncli.RetiredCommand(old, "swtele "+path))
 	}

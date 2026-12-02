@@ -327,6 +327,11 @@ func (a *App) CollectionBase(ctx context.Context, withPrev bool) (*View, error) 
 	return &View{Ledger: l, Graph: topology.Build(l), withPrev: withPrev}, nil
 }
 
+// recordedSource can identify a capture using a matching historical receipt.
+type recordedSource interface {
+	RecordedDevice(ctx context.Context, c capture.Capture) (device.Device, bool, error)
+}
+
 // ReadSnapshot decodes an external snapshot in memory, preserving the source observation times.
 func (a *App) ReadSnapshot(ctx context.Context, src Source, sel device.Selector) (*View, error) {
 	hosts, err := src.Hosts(ctx)
@@ -503,13 +508,23 @@ func (a *App) decodeSelected(ctx context.Context, src Source, cfg Configs, hosts
 		return a.decodeAll(ctx, src, cfg, hosts)
 	}
 	wanted := make([]netip.Addr, 0, len(hosts))
+	_, recorded := src.(recordedSource)
 	for _, h := range hosts {
-		if sel.MayMatchKnown(a.sourceIdentity(h)) {
+		id := a.sourceIdentity(h)
+		if recorded {
+			id = device.Device{Mgmt: h}
+		}
+		if sel.MayMatchKnown(id) {
 			wanted = append(wanted, h)
 		}
 	}
 	results := a.decodeAll(ctx, src, cfg, wanted)
-	return slices.DeleteFunc(results, func(r decoded) bool { return !r.dev.Matches(sel, a.sourceIdentity(r.host)) })
+	return slices.DeleteFunc(results, func(r decoded) bool {
+		if r.dev != nil {
+			return !r.dev.Matches(sel, r.dev.Identity)
+		}
+		return !sel.MayMatchKnown(device.Device{Mgmt: r.host})
+	})
 }
 
 // decodeAll decodes the captures of hosts concurrently, overlaying their
@@ -540,16 +555,27 @@ func (a *App) decodeOne(ctx context.Context, src Source, cfg Configs, h netip.Ad
 		r.err = ErrNoCaptures
 		return r
 	}
+	if s, ok := src.(recordedSource); ok {
+		id, found, err := s.RecordedDevice(ctx, c)
+		if err != nil {
+			r.err = err
+			return r
+		}
+		if found {
+			return a.decodeDevice(ctx, c, cfg, nil, id)
+		}
+		if c.DeviceKey != "" && a.Inventory != nil {
+			if member, ok := a.Inventory.ByAddr(h); ok && cache.DeviceKey(member, member.Labels["view"]) != c.DeviceKey {
+				r.err = fmt.Errorf("snapshot: inventory identity differs from capture for %s", h)
+				return r
+			}
+		}
+	}
 	return a.decodeCapture(ctx, c, cfg, nil)
 }
 
 func (a *App) decodeCapture(ctx context.Context, c capture.Capture, cfg Configs, parent *swtele.Device) decoded {
 	h := c.Host
-	r := decoded{host: h}
-	if c.Empty() {
-		r.err = ErrNoCaptures
-		return r
-	}
 	id := device.Device{ID: h.String(), Mgmt: h}
 	if parent != nil {
 		id = parent.Identity
@@ -558,6 +584,16 @@ func (a *App) decodeCapture(ctx context.Context, c capture.Capture, cfg Configs,
 		if d, ok := a.Inventory.ByAddr(h); ok {
 			id = d
 		}
+	}
+	return a.decodeDevice(ctx, c, cfg, parent, id)
+}
+
+func (a *App) decodeDevice(ctx context.Context, c capture.Capture, cfg Configs, parent *swtele.Device, id device.Device) decoded {
+	h := c.Host
+	r := decoded{host: h}
+	if c.Empty() {
+		r.err = ErrNoCaptures
+		return r
 	}
 	if r.dev, r.err = a.Decoder.Decode(ctx, id, c); r.err != nil {
 		return r

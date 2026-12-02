@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/batch"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
@@ -66,11 +67,12 @@ type Config struct {
 	// and whether to collect the decoded but not yet lab-verified extra
 	// commands. Credentials come from NC_DEVICE_USERNAME/PASSWORD (or the
 	// platform-specific NC_<PLATFORM>_* variables) in ~/.gatework/.env.
-	SSH           SSH    `yaml:"ssh"`
-	Parallel      int    `yaml:"parallel,omitempty"`
-	Workers       int    `yaml:"workers,omitempty"` // Older settings files.
-	DeviceTimeout string `yaml:"device_timeout"`
-	ExtraCommands bool   `yaml:"extra_commands"`
+	SSH                                         SSH    `yaml:"ssh"`
+	Parallel                                    int    `yaml:"parallel,omitempty"`
+	Workers                                     int    `yaml:"workers,omitempty"` // Older settings files.
+	DeviceTimeout                               string `yaml:"device_timeout"`
+	loginTimeout, commandTimeout, deviceTimeout time.Duration
+	ExtraCommands                               bool `yaml:"extra_commands"`
 	// Lifecycle is a netops lifecycle policy file: target and minimum
 	// releases, blocked releases, end-of-sale and end-of-support dates.
 	Lifecycle string `yaml:"lifecycle"`
@@ -172,6 +174,47 @@ func ReadInventory(ctx context.Context, env nboot.Env, settings string, disabled
 	return inventory.ReadFile(ctx, file)
 }
 
+// ValidateSettings checks the same limits and deadlines used by the collector.
+func ValidateSettings(body []byte) error {
+	var cfg Config
+	if err := nboot.DecodeYAML(body, &cfg); err != nil {
+		return err
+	}
+	return cfg.collectionDefaults(0)
+}
+
+func (c *Config) collectionDefaults(workers int) error {
+	parallel := cmp.Or(workers, c.Parallel, c.Workers)
+	if parallel < 0 || parallel > batch.MaxWorkers {
+		field := nboot.FieldError("parallel")
+		if workers == 0 && c.Parallel == 0 {
+			field = nboot.FieldError("workers")
+		}
+		return field
+	}
+	c.Parallel, c.Workers = parallel, parallel
+	for _, v := range []struct {
+		field    nboot.FieldError
+		raw      string
+		fallback time.Duration
+		dst      *time.Duration
+	}{
+		{"ssh.login_timeout", c.SSH.LoginTimeout, 30 * time.Second, &c.loginTimeout},
+		{"ssh.command_timeout", c.SSH.CommandTimeout, 5 * time.Minute, &c.commandTimeout},
+		{"device_timeout", c.DeviceTimeout, 15 * time.Minute, &c.deviceTimeout},
+	} {
+		*v.dst = v.fallback
+		if v.raw != "" {
+			d, err := time.ParseDuration(v.raw)
+			if err != nil || d <= 0 {
+				return v.field
+			}
+			*v.dst = d
+		}
+	}
+	return nil
+}
+
 // LoadAnalysis wires the decoder and analysis policies without touching the working ledger.
 func LoadAnalysis(ctx context.Context, env nboot.Env, explicit string, disabled bool, workers int) (*Resources, error) {
 	env.App = App
@@ -179,11 +222,9 @@ func LoadAnalysis(ctx context.Context, env nboot.Env, explicit string, disabled 
 	if err != nil {
 		return nil, err
 	}
-	cfg.Parallel = cmp.Or(workers, cfg.Parallel, cfg.Workers)
-	if cfg.Parallel < 0 {
-		return nil, fmt.Errorf("bootstrap: parallel 必须为正整数")
+	if err = cfg.collectionDefaults(workers); err != nil {
+		return nil, err
 	}
-	cfg.Workers = cfg.Parallel
 	base := filepath.Dir(path)
 	resolve := func(p string) string {
 		if p == "" {

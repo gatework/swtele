@@ -12,7 +12,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/cache"
-	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
@@ -102,7 +101,7 @@ func (a *app) collectionCmd() *cobra.Command {
 
 func (a *app) collectionStatus(cmd *cobra.Command, o *outFlags) error {
 	ctx := cmd.Context()
-	sel, err := ncli.DeviceSelector(cmd)
+	sel, err := deviceSelection(cmd, nil)
 	if err != nil {
 		return invalid("无效的设备选择器：%w", err)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/gatework/netops/device"
@@ -80,6 +81,23 @@ func (d *Device) Name() string {
 		return d.System.Hostname
 	}
 	return d.Identity.Mgmt.String()
+}
+
+// PlatformKey identifies equivalent names for platform filters. Transports
+// that share a decoder (such as IOS and IOS XE) remain distinct.
+func PlatformKey(platform string) string {
+	switch strings.ToLower(platform) {
+	case "cisco_nxos", "nxos":
+		return "nxos"
+	case "palo_alto", "panos":
+		return "panos"
+	case "stoneos", "hillstone":
+		return "hillstone"
+	case "radware", "alteon":
+		return "alteon"
+	default:
+		return platform
+	}
 }
 
 // SelectionIdentity fills missing inventory attributes from this device's recorded observations.

@@ -264,6 +264,51 @@ func TestScopedImportRebuildAndQueryMatchObservedDeviceIdentity(t *testing.T) {
 	run(1, "ledger", "import", root, "--exclude", "ip=192.0.2.0/24")
 }
 
+func TestSnapshotPlatformFilterAndHistoricalIdentity(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	st, err := snapshot.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := device.Device{ID: "recorded", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "cisco_nxos", Name: "archived"}
+	c := capture.Capture{Host: d.Mgmt, DeviceKey: cache.DeviceKey(d, ""), Outputs: []capture.Output{{Command: "show port-channel summary", Raw: "\n", RecordedAt: time.Now()}}}
+	if err := st.Save(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetStatus(ctx, d.Mgmt, cache.Status{Receipt: &cache.Receipt{Device: d}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, platform := range []string{"nxos", "cisco_nxos"} {
+		var out, diag bytes.Buffer
+		code := Run(ctx, []string{"devices", "--no-settings", "--snapshot", root, "--select", "id=recorded,platform=" + platform, "--json"}, Env{Stdout: &out, Stderr: &diag, Home: t.TempDir()})
+		var result struct {
+			Result []struct {
+				Device struct{ Identity device.Device }
+			}
+		}
+		if code != ExitError || json.Unmarshal(out.Bytes(), &result) != nil || len(result.Result) != 1 || result.Result[0].Device.Identity.ID != d.ID || result.Result[0].Device.Identity.Platform != d.Platform {
+			t.Fatalf("platform %s: %d %s %s", platform, code, &out, &diag)
+		}
+	}
+}
+
+func TestSettingsValidateCollectionLimits(t *testing.T) {
+	for _, tc := range []struct{ field, doc string }{{"parallel", "parallel: -1"}, {"workers", "workers: -2"}, {"device_timeout", "device_timeout: secret-invalid-value"}, {"ssh.login_timeout", "ssh: {login_timeout: -1s}"}, {"ssh.command_timeout", "ssh: {command_timeout: 0s}"}} {
+		path := filepath.Join(t.TempDir(), "swtele.yml")
+		if err := os.WriteFile(path, []byte(tc.doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"settings", "validate"}, {"report", "--snapshot", "missing"}} {
+			var out, diag bytes.Buffer
+			code := Run(t.Context(), append([]string{"--settings", path}, args...), Env{Stdout: &out, Stderr: &diag, Home: t.TempDir()})
+			if code != 2 || !strings.Contains(diag.String(), tc.field) || strings.Contains(diag.String(), "secret-invalid-value") {
+				t.Fatalf("%v: %d %s", args, code, &diag)
+			}
+		}
+	}
+}
+
 func TestExclusionOfAnyObservedHostnameWins(t *testing.T) {
 	t.Parallel()
 	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1"), Name: "inventory-name", Vendor: "Cisco"}, time.Now())

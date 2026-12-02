@@ -75,7 +75,7 @@ func newCollector(cfg Config, env map[string]string, devices []device.Device, da
 	creds := credential.Env{Environ: env}
 	sshDialer, err := ssh.New(ssh.Options{
 		KnownHosts: cfg.SSH.KnownHosts, HostKeys: ssh.Policy(or(cfg.SSH.HostKeyPolicy, string(ssh.Strict))),
-		Jump: cfg.SSH.Jump, Legacy: cfg.SSH.Legacy, Timeout: duration(cfg.SSH.LoginTimeout, 30*time.Second),
+		Jump: cfg.SSH.Jump, Legacy: cfg.SSH.Legacy, Timeout: cfg.loginTimeout,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%w: ssh: %w", ErrCollect, err)
@@ -84,7 +84,7 @@ func newCollector(cfg Config, env map[string]string, devices []device.Device, da
 		d, err := connector.NewDialerFromEnv(connector.Options{
 			Registry: ncvendors.Builtin(), Credentials: creds,
 			Transport: transport.Retrying{Dialer: sshDialer, Retries: cfg.SSH.ConnectRetries},
-			Port:      cfg.SSH.Port, Timeout: duration(cfg.SSH.CommandTimeout, 5*time.Minute),
+			Port:      cfg.SSH.Port, Timeout: cfg.commandTimeout,
 		}, env)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrCollect, err)
@@ -92,7 +92,7 @@ func newCollector(cfg Config, env map[string]string, devices []device.Device, da
 		return d.Port(), nil
 	}
 	return &collector{creds: creds, inv: devices, raw: raw, liveDialer: liveDialer, workers: or(cfg.Workers, 16),
-		timeout: duration(cfg.DeviceTimeout, 15*time.Minute), extra: cfg.ExtraCommands}, nil
+		timeout: cfg.deviceTimeout, extra: cfg.ExtraCommands}, nil
 }
 
 func (c *collector) Collect(ctx context.Context, selection device.Selector, parent *ledger.Ledger, events workflow.CollectionEvents) (workflow.CollectResult, error) {
@@ -255,11 +255,4 @@ func or[T comparable](v, def T) T {
 		return def
 	}
 	return v
-}
-
-func duration(s string, def time.Duration) time.Duration {
-	if d, err := time.ParseDuration(s); err == nil && d > 0 {
-		return d
-	}
-	return def
 }
