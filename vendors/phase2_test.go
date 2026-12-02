@@ -1,6 +1,7 @@
 package vendors_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -11,6 +12,39 @@ import (
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors"
 )
+
+func TestCiscoStatusOnly(t *testing.T) {
+	t.Parallel()
+	row := func(port, name, status, vlan, duplex, speed, media string) string {
+		return fmt.Sprintf("%-12s %-18s %-12s %-5s %-7s %-6s %s\n", port, name, status, vlan, duplex, speed, media)
+	}
+	body := row("Port", "Name", "Status", "Vlan", "Duplex", "Speed", "Type") +
+		row("Eth1/1", "uplink 10 full 1", "connected", "10", "full", "1000", "copper") +
+		row("Eth1/2", "", "disabled", "10", "auto", "auto", "copper") +
+		"Eth1/4   traffic mirror   monitoring  10   full   1000   copper\n" +
+		row("Eth1/3", "", "new-status", "10", "auto", "auto", "copper")
+	for platform, cmd := range map[string]string{vendors.IOS: "show interfaces status", vendors.NXOS: "show interface status"} {
+		d, err := vendors.Decode(t.Context(), device.Device{Platform: platform}, capture.Capture{
+			Prompt: "sw#", Outputs: []capture.Output{out("sw#", cmd, body)},
+		}, vendors.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !d.Interfaces.Get("Eth1/1").Up() || d.Interfaces.Get("Eth1/1").Desc != "uplink 10 full 1" || !d.Interfaces.Get("Eth1/2").Disabled(nil) ||
+			d.Interfaces.Get("Eth1/3").Oper != swtele.StateUnknown || d.Interfaces.Get("Eth1/4").Oper != swtele.StateMonitoring ||
+			d.Interfaces.Get("Eth1/4").Desc != "traffic mirror" || d.Coverage.Status(swtele.DimInterfaces) != evidence.StatusPartial {
+			t.Errorf("%s status-only ports = %+v, coverage %s", platform, d.Interfaces.All(), d.Coverage.Status(swtele.DimInterfaces))
+		}
+		// A stale summary cannot disable a port whose detailed response shows it up.
+		disabled := row("Port", "Name", "Status", "Vlan", "Duplex", "Speed", "Type") +
+			row("Eth1/2", "stale", "disabled", "10", "auto", "auto", "copper")
+		d = decode(t, platform, "sw#", out("sw#", cmd, disabled),
+			out("sw#", strings.TrimSuffix(cmd, " status"), "Eth1/2 is up, line protocol is up\n  Description: live\n"))
+		if i := d.Interfaces.Get("Eth1/2"); !i.Up() || i.Disabled(nil) || i.Desc != "live" || i.DownCause != swtele.CauseNone {
+			t.Errorf("%s detail and summary disagree: %+v", platform, i)
+		}
+	}
+}
 
 func out(prompt, cmd, body string) capture.Output {
 	return capture.Output{Command: cmd, Raw: cmd + "\n" + strings.TrimPrefix(body, "\n") + prompt, Prompt: prompt}

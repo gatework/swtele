@@ -69,10 +69,10 @@ type state struct {
 
 // steps run in order: display interface first, as the master list.
 var steps = []clidoc.Step[*state]{
-	clidoc.NewStep(cmdVersion, decodeVersion, swtele.DimSystem),
+	clidoc.NewVersionStep(cmdVersion, decodeVersion),
 	clidoc.NewStep(cmdInterface, decodeInterface, swtele.DimInterfaces, swtele.DimCounters, swtele.DimRates, swtele.DimFlap, swtele.DimAddresses),
-	clidoc.NewStep(cmdBrief, decodeBrief, swtele.DimInterfaces),
 	clidoc.NewStep(cmdBriefDesc, decodeBrief, swtele.DimInterfaces),
+	clidoc.NewStep(cmdBrief, decodeBrief, swtele.DimInterfaces),
 	clidoc.NewStep(cmdBriefDown, decodeBriefDown, swtele.DimInterfaces),
 	clidoc.NewStep(cmdIPBrief, decodeIPBrief, swtele.DimAddresses),
 	clidoc.NewStep(cmdCountIn, decodeCounts(true), swtele.DimCounters),

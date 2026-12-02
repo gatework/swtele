@@ -28,7 +28,7 @@ func decodeStatus(doc *clidoc.Doc, st *state) {
 			}
 			cols = c
 		case cols.Len() > 0:
-			if !statusRow(st, cols.Cells(text)) {
+			if !statusRow(st, clidoc.CiscoStatusCells(cols, text)) {
 				continue
 			}
 		default:
@@ -48,16 +48,6 @@ func statusRow(st *state, cells []string) bool {
 	if i.Desc == "" && !clidoc.Null(cells[1]) {
 		i.Desc = cells[1]
 	}
-	status := strings.ToLower(cells[2])
-	if i.Oper == swtele.StateUnknown {
-		i.Oper = swtele.StateDown
-		if status == "connected" {
-			i.Oper = swtele.StateUp
-		}
-	}
-	if i.DownCause == swtele.CauseNone {
-		i.DownCause = statusCause(status)
-	}
 	fill(&i.Speed, clidoc.Speed(cells[5]))
 	if i.Media == "" && !clidoc.Null(cells[6]) {
 		i.Media = cells[6]
@@ -69,25 +59,7 @@ func statusRow(st *state, cells []string) bool {
 		}
 		fill(&sw.PVID, pvid)
 	}
-	return true
-}
-
-func statusCause(status string) swtele.DownCause {
-	switch status {
-	case "connected":
-		return swtele.CauseNone
-	case "notconnec", "notconnect", "down":
-		return swtele.CauseNotConnected
-	case "disabled":
-		return swtele.CauseAdmin
-	case "xcvrabsen", "sfpabsent":
-		return swtele.CauseNoXcvr
-	case "suspnd", "nooperme", "noopermem":
-		return swtele.CauseSuspended
-	case "err-disabled", "errdisable":
-		return swtele.CauseErrDisabled
-	}
-	return swtele.CauseOther
+	return clidoc.CiscoPortStatus(i, cells[2])
 }
 
 func decodeDescription(doc *clidoc.Doc, st *state) {
@@ -106,7 +78,7 @@ func decodeDescription(doc *clidoc.Doc, st *state) {
 				continue
 			}
 			i := port(st, strings.Fields(cells[0])[0])
-			if d := cells[len(cells)-1]; !clidoc.Null(d) {
+			if d := cells[len(cells)-1]; i.Desc == "" && !clidoc.Null(d) {
 				i.Desc = d
 			}
 		default:

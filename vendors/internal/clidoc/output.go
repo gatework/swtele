@@ -17,6 +17,7 @@ const (
 	IssueUnknownCommand = "unknown_command"
 	IssueRejected       = "command_rejected"
 	IssueFailed         = "command_failed"
+	IssueEmptyBody      = "empty_body"
 	IssueMismatch       = "count_mismatch"
 	IssueValue          = "bad_value"
 )

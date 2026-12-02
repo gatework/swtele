@@ -23,12 +23,12 @@ func decodeStatus(doc *clidoc.Doc, st *state) {
 		case strings.HasPrefix(text, "Port ") && strings.Contains(text, "Status"):
 			cols, _ = parse.HeaderColumns(text, "Port", "Name", "Status", "Vlan", "Duplex", "Speed", "Type")
 		case cols.Len() > 0:
-			c := cols.Cells(text)
+			c := clidoc.CiscoStatusCells(cols, text)
 			if c[0] == "" {
 				continue
 			}
 			i := port(st, c[0])
-			if i.Desc == "" {
+			if i.Desc == "" && !clidoc.Null(c[1]) {
 				i.Desc = c[1]
 			}
 			fill(&i.Speed, clidoc.Speed(strings.TrimPrefix(c[5], "a-")))
@@ -43,6 +43,9 @@ func decodeStatus(doc *clidoc.Doc, st *state) {
 			case clidoc.Int(v).OK:
 				s := sw(i)
 				s.Mode, s.PVID = swtele.ModeAccess, clidoc.Int(v)
+			}
+			if !clidoc.CiscoPortStatus(i, c[2]) {
+				continue
 			}
 		default:
 			continue
@@ -70,7 +73,7 @@ func decodeDescription(doc *clidoc.Doc, st *state) {
 			if c[0] == "" {
 				continue
 			}
-			if i := port(st, c[0]); c[3] != "" {
+			if i := port(st, c[0]); i.Desc == "" && !clidoc.Null(c[3]) {
 				i.Desc = c[3]
 			}
 		default:
@@ -388,6 +391,14 @@ func decodeMAC(doc *clidoc.Doc, st *state) {
 var logEntry = regexp.MustCompile(`^[*.]?(\w{3}\s+\d{1,2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)(?: \S+)?: %([A-Z0-9_]+)-(\d)-([A-Z0-9_]+): (.*)$`)
 
 func decodeLog(doc *clidoc.Doc, st *state) {
+	if doc.Empty() {
+		// An include filter prints no header when its expression matches no records.
+		expr, ok := strings.CutPrefix(doc.Command, "show logging | include ")
+		if !ok || strings.TrimSpace(expr) == "" {
+			doc.Issue(clidoc.IssueEmptyBody, nil)
+		}
+		return
+	}
 	year := st.dev.Observed.Year()
 	for _, l := range doc.Lines {
 		m := logEntry.FindStringSubmatch(l.Text)

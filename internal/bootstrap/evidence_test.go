@@ -25,7 +25,10 @@ func TestInterruptedCommandPlanSurvivesRefreshAndReplay(t *testing.T) {
 	}
 	at := time.Now().UTC().Add(-20 * time.Minute)
 	f.dial.stopAt, f.dial.at = "display link-aggregation verbose", at
-	f.dial.own = map[string]string{"display interface": "GigabitEthernet1/0/1\nCurrent state: UP\n"}
+	f.dial.own = map[string]string{
+		"display interface":            "GigabitEthernet1/0/1\nCurrent state: UP\n",
+		"display interface brief down": "Interface            Link Cause\n",
+	}
 	round, _, err := f.app.Collect(ctx, sel, nil, workflow.CollectionEvents{})
 	if err != nil || len(round.Partial) != 1 || len(round.Receipts) != 1 {
 		t.Fatalf("interrupted collect: partial %v, receipts %d, error %v", round.Partial, len(round.Receipts), err)
@@ -100,9 +103,23 @@ func TestInterruptedCommandPlanSurvivesRefreshAndReplay(t *testing.T) {
 	}
 	req.Dims, f.dial.at = dims, at.Add(2*time.Minute)
 	res, _, err = f.app.Refresh(ctx, v, req)
-	if err != nil || len(res.Fresh) != 0 || len(res.Refreshed) != 1 || len(f.dial.asked) != len(original.Commands) ||
+	if err != nil || res.Batch == "" || len(res.Fresh) != 0 || len(res.Partial) != 0 || len(res.Refreshed) != 1 ||
+		len(res.Receipts) != 1 || len(f.dial.asked) != len(original.Commands) ||
 		!dimension(res.Receipts[0], swtele.DimInterfaces).Status.Complete() {
 		t.Fatalf("interface retry: %+v, commands %v, error %v", res, f.dial.asked, err)
+	}
+	replay, err := f.app.Open(ctx, res.Batch, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := replay.Ledger.ByMgmt(h)
+	if d == nil {
+		t.Fatalf("batch %s lost the refreshed device", res.Batch)
+	}
+	got := dimension(workflow.StoredReceipt(d, cache.SourceStored, dims), swtele.DimInterfaces)
+	port := d.Interfaces.Get("GE1/0/1")
+	if !got.Status.Complete() || !got.ObservedAt.Equal(f.dial.at) || port == nil || port.Oper != swtele.StateUp {
+		t.Fatalf("batch %s replayed interfaces: %+v, port %+v", res.Batch, got, port)
 	}
 }
 

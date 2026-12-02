@@ -26,7 +26,17 @@ import (
 
 var platforms = []string{vendors.Alteon, vendors.Comware, vendors.Hillstone, vendors.IOS, vendors.NXOS, vendors.PANOS}
 
-type counts struct{ complete, partial, failed, unknown, unparsed int }
+// The reference corpus contains these prompt-only responses. Keep them visible
+// as partial evidence. Any additional omissions or unrecognized syntax fail
+// the gate, including in a previously affected command.
+var emptyBodyCeiling = map[string]map[string]int{
+	vendors.Comware:   {"display ospf peer": 2},
+	vendors.Hillstone: {"show ip ospf neighbor": 20, "show statistics-set predef_if_bw current": 1},
+	vendors.IOS:       {"show interfaces status err-disabled": 1},
+	vendors.NXOS:      {"show port-channel summary": 41},
+}
+
+type counts struct{ complete, partial, emptyBody, failed, unknown, unparsed int }
 
 func (c *counts) observe(r vendors.OutputReport) {
 	//nolint:exhaustive // not_requested and unset cannot account for an output
@@ -35,6 +45,9 @@ func (c *counts) observe(r vendors.OutputReport) {
 		c.complete++
 	case evidence.StatusPartial:
 		c.partial++
+		if len(r.Issues) == 1 && r.Issues["empty_body"] == 1 && r.Unparsed == 0 && r.Family != "" {
+			c.emptyBody++
+		}
 	case evidence.StatusFailed:
 		c.failed++
 	}
@@ -44,15 +57,28 @@ func (c *counts) observe(r vendors.OutputReport) {
 	c.unparsed += r.Unparsed
 }
 
+type commandEvidence struct {
+	counts
+	failures map[failure.Code]int
+}
+
 type vendorStats struct {
 	counts
 	failures               map[failure.Code]int
 	devices, raw, reported int
+	defaults               map[string]*commandEvidence
 	families               map[string]*counts
 	issues                 map[string]int
 }
 
-func (s *vendorStats) observe(r vendors.OutputReport) {
+func (s *vendorStats) observe(command string, r vendors.OutputReport) {
+	if entry := s.defaults[command]; entry != nil {
+		entry.observe(r)
+		if r.Failure != failure.CodeUnset {
+			entry.failures[r.Failure]++
+		}
+	}
+
 	s.reported++
 	if r.Failure != failure.CodeUnset {
 		s.failures[r.Failure]++
@@ -71,6 +97,22 @@ func (s *vendorStats) observe(r vendors.OutputReport) {
 	}
 }
 
+// Log only declared commands, including commands handled by a prefix decoder.
+func (s *vendorStats) profileReport(t *testing.T, platform string) {
+	t.Helper()
+	dims := vendors.ProfileDimensions(platform, false)
+	for _, command := range vendors.Profile(platform, false) {
+		r := s.defaults[command]
+		var feeds []evidence.Dimension
+		for _, dim := range dims {
+			if slices.Contains(vendors.CommandsFor(platform, []evidence.Dimension{dim}, false), command) {
+				feeds = append(feeds, dim)
+			}
+		}
+		t.Logf("profile %s %s dims=%v complete=%d partial=%d failed=%d failures=%v", platform, command, feeds, r.complete, r.partial, r.failed, r.failures)
+	}
+}
+
 func TestPrivateCorpus(t *testing.T) {
 	root := os.Getenv("SWTELE_CORPUS")
 	if root == "" {
@@ -85,23 +127,31 @@ func TestPrivateCorpus(t *testing.T) {
 	}
 	stats := map[string]*vendorStats{}
 	for _, v := range want {
-		stats[v] = &vendorStats{families: map[string]*counts{}, issues: map[string]int{}, failures: map[failure.Code]int{}}
+		defaults := map[string]*commandEvidence{}
+		for _, command := range vendors.Profile(v, false) {
+			defaults[command] = &commandEvidence{failures: map[failure.Code]int{}}
+		}
+		stats[v] = &vendorStats{defaults: defaults, families: map[string]*counts{}, issues: map[string]int{}, failures: map[failure.Code]int{}}
 	}
 	devs := load(t, root, stats)
 	for _, v := range want {
 		s := stats[v]
+		s.profileReport(t, v)
 		t.Logf("%s devices=%d raw=%d reported=%d complete=%d partial=%d failed=%d unknown=%d unparsed=%d issues=%v failures=%v",
 			v, s.devices, s.raw, s.reported, s.complete, s.partial, s.failed, s.unknown, s.unparsed, s.issues, s.failures)
 		for _, family := range slices.Sorted(maps.Keys(s.families)) {
 			r := s.families[family]
-			t.Logf("%s %s complete=%d partial=%d failed=%d unknown=%d unparsed=%d", v, family, r.complete, r.partial, r.failed, r.unknown, r.unparsed)
+			if r.emptyBody > emptyBodyCeiling[v][family] {
+				t.Errorf("%s %s missing bodies=%d exceeds reviewed count=%d", v, family, r.emptyBody, emptyBodyCeiling[v][family])
+			}
+			t.Logf("%s %s complete=%d partial=%d empty_body=%d failed=%d unknown=%d unparsed=%d", v, family, r.complete, r.partial, r.emptyBody, r.failed, r.unknown, r.unparsed)
 		}
 		knownFailures := 0
 		for _, n := range s.failures {
 			knownFailures += n
 		}
-		if s.devices == 0 || s.raw == 0 || s.raw != s.reported || s.raw != s.complete+s.failed ||
-			s.failed != knownFailures || s.partial+s.unknown+s.unparsed != 0 {
+		if s.devices == 0 || s.raw == 0 || s.raw != s.reported || s.raw != s.complete+s.partial+s.failed ||
+			s.failed != knownFailures || s.partial != s.emptyBody || s.unknown+s.unparsed != 0 {
 			t.Errorf("%s corpus coverage incomplete", v)
 		}
 	}
@@ -154,7 +204,15 @@ func load(t *testing.T, root string, stats map[string]*vendorStats) []*swtele.De
 		before := s.reported
 		s.devices++
 		s.raw += len(c.Outputs)
-		dev, err := vendors.Decode(t.Context(), device.Device{Platform: name, Mgmt: addr}, c, vendors.Options{Location: loc, OnOutput: s.observe})
+		seen := make([]bool, len(c.Outputs))
+		dev, err := vendors.Decode(t.Context(), device.Device{Platform: name, Mgmt: addr}, c, vendors.Options{Location: loc, OnOutput: func(r vendors.OutputReport) {
+			if r.Index < 0 || r.Index >= len(seen) || seen[r.Index] {
+				t.Error("invalid or duplicate capture index in decoder report")
+				return
+			}
+			seen[r.Index] = true
+			s.observe(c.Outputs[r.Index].Command, r)
+		}})
 		if err != nil {
 			decodeErrors++
 			continue

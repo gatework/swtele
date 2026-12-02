@@ -15,6 +15,42 @@ var nulls = map[string]bool{"": true, "-": true, "--": true, "---": true, "n/a":
 // Null reports a cell that means "not reported".
 func Null(s string) bool { return nulls[strings.ToLower(strings.TrimSpace(s))] }
 
+// CiscoPortStatus fills missing state from the Status column shared by IOS
+// and NX-OS. Conflicting detail from show interface takes precedence.
+// An unfamiliar status stays unconsumed so the command reports partial coverage.
+func CiscoPortStatus(i *swtele.Interface, status string) bool {
+	oper, cause := swtele.StateDown, swtele.CauseNone
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "connected":
+		oper = swtele.StateUp
+	case "monitoring":
+		oper = swtele.StateMonitoring
+	case "down":
+	case "notconnec", "notconnect":
+		cause = swtele.CauseNotConnected
+	case "disabled":
+		cause = swtele.CauseAdmin
+	case "xcvrabsen", "sfpabsent":
+		cause = swtele.CauseNoXcvr
+	case "suspnd", "suspended", "nooperme", "noopermem":
+		cause = swtele.CauseSuspended
+	case "err-disabled", "errdisable":
+		cause = swtele.CauseErrDisabled
+	default:
+		return Null(status)
+	}
+	if i.Oper == swtele.StateUnknown {
+		i.Oper = oper
+	}
+	if i.Oper == oper && i.DownCause == swtele.CauseNone && (cause != swtele.CauseAdmin || i.Admin != swtele.StateUp) {
+		i.DownCause = cause
+		if cause == swtele.CauseAdmin {
+			i.Admin = swtele.StateDown
+		}
+	}
+	return true
+}
+
 // Uint parses a non-negative count; null spellings are absent.
 func Uint(s string) swtele.Opt[uint64] {
 	s = strings.TrimSpace(s)

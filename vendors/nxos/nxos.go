@@ -47,10 +47,10 @@ type state struct {
 }
 
 var steps = []clidoc.Step[*state]{
-	clidoc.NewStep(cmdVersion, decodeVersion, swtele.DimSystem),
+	clidoc.NewVersionStep(cmdVersion, decodeVersion),
 	clidoc.NewStep(cmdInterface, decodeInterface, swtele.DimInterfaces, swtele.DimCounters, swtele.DimRates, swtele.DimFlap, swtele.DimAddresses),
-	clidoc.NewStep(cmdStatus, decodeStatus, swtele.DimInterfaces),
 	clidoc.NewStep(cmdDescription, decodeDescription, swtele.DimInterfaces),
+	clidoc.NewStep(cmdStatus, decodeStatus, swtele.DimInterfaces),
 	clidoc.NewStep(cmdErrDisabled, decodeErrDisabled, swtele.DimInterfaces),
 	clidoc.NewStep(cmdIPBrief, decodeIPBrief, swtele.DimAddresses),
 	clidoc.NewStep(cmdCounters, decodeCounters, swtele.DimCounters),

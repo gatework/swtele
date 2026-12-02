@@ -24,7 +24,7 @@ type state struct {
 }
 
 var steps = []clidoc.Step[*state]{
-	clidoc.NewStep("show version", decodeVersion, swtele.DimSystem),
+	clidoc.NewVersionStep("show version", decodeVersion),
 	clidoc.NewStep("show chassis", decodeChassis, swtele.DimSystem),
 	clidoc.NewStep("show module", decodeModules, swtele.DimSystem),
 	clidoc.NewStep("show interface", decodeInterface, swtele.DimInterfaces, swtele.DimAddresses),

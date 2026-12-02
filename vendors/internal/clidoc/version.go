@@ -7,6 +7,15 @@ import (
 	"github.com/gatework/swtele"
 )
 
+const missingVersion = "missing_version"
+
+// NewVersionStep keeps the required system identity check when the response has no body.
+func NewVersionStep[S any](command string, decode func(*Doc, S)) Step[S] {
+	s := NewStep(command, decode, swtele.DimSystem)
+	s.AllowEmpty = true
+	return s
+}
+
 // VersionFacts applies the NetOps template to this response body. Some
 // platforms have a second inventory command; only the captured lines belong here.
 func (d *Doc) VersionFacts(platform string) facts.Facts {
@@ -39,9 +48,12 @@ func (d *Doc) RecordVersion(sys *swtele.System, f facts.Facts) {
 	case f.Version != "":
 		sys.Version = f.Version
 	case f.Hostname != "" || f.Model != "" || f.Serial != "" || uptime.OK:
-		d.Issue("missing_version", nil)
+		d.Issue(missingVersion, nil)
 	default:
+		if d.Empty() {
+			d.Issue(IssueEmptyBody, nil)
+		}
 		d.failure = failure.CodeIncomplete
-		d.scan.Fail("missing_version")
+		d.scan.Fail(missingVersion)
 	}
 }

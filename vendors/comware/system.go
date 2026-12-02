@@ -159,6 +159,9 @@ func decodeVersion(doc *clidoc.Doc, st *state) {
 		text := strings.TrimSpace(l.Text)
 		if m := versionSW.FindStringSubmatch(text); m != nil {
 			f.Version = m[1] + " " + m[2]
+			if st.dev.Identity.Vendor == "" {
+				st.dev.Identity.Vendor = "H3C"
+			}
 			doc.Mark(l)
 			continue
 		}

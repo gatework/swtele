@@ -1,6 +1,7 @@
 package clidoc
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/gatework/netops/parse"
@@ -21,7 +22,7 @@ type Table struct {
 // FindTable locates the first line at or after from that carries every
 // label of one of variants, and collects the rows after it until a line
 // for which end returns true (nil ends at the first blank line). It marks
-// the header and rows as consumed; the caller marks nothing else for them.
+// the header; callers mark the rows they successfully decode.
 func (d *Doc) FindTable(from int, end func(string) bool, variants ...Header) (t Table, next int, ok bool) {
 	if end == nil {
 		end = func(s string) bool { return strings.TrimSpace(s) == "" }
@@ -52,6 +53,44 @@ func startsWithLabel(line, first string) bool {
 
 // Cells slices a row by the header offsets.
 func (t Table) Cells(row string) []string { return t.cols.Cells(row) }
+
+// Some Cisco tables print the header and rows with different widths. VLAN
+// and duplex delimit the free-form description and media columns in that layout.
+var ciscoStatusRow = regexp.MustCompile(`(?i)^\s*(\S+)(?:\s+(.+?))?\s+(\S+)\s+(\d+|routed|trunk|unassigned|--)\s+((?:a-)?(?:auto|full|half)|--)\s+(\S+)\s+(.+?)\s*$`)
+
+// CiscoStatusCells returns Port, Name, Status, Vlan, Duplex, Speed and Type
+// for a Cisco interface status row. Additional VLAN or duplex spellings still
+// use the column positions reported by the device.
+func CiscoStatusCells(cols parse.Columns, row string) []string {
+	cells := cols.Cells(row)
+	if alignedCiscoStatus(row, cells) {
+		return cells
+	}
+	if m := ciscoStatusRow.FindStringSubmatch(row); m != nil {
+		m[2] = strings.TrimSpace(m[2])
+		return m[1:]
+	}
+	return cells
+}
+
+// A description or media name may itself contain text such as "uplink 10 full".
+// Trust declared column boundaries when they leave the scalar fields and words intact.
+func alignedCiscoStatus(row string, cells []string) bool {
+	for i, cell := range cells {
+		if i != 1 && i != 6 && (cell == "" || strings.ContainsAny(cell, " \t")) {
+			return false
+		}
+		if cell == "" {
+			continue
+		}
+		rest, ok := strings.CutPrefix(strings.TrimLeft(row, " \t"), cell)
+		if !ok || rest != "" && rest[0] != ' ' && rest[0] != '\t' {
+			return false
+		}
+		row = rest
+	}
+	return len(cells) == 7
+}
 
 // Fields splits a row on whitespace into at most n fields; the last field
 // keeps the rest of the row. Use it where values may overflow their

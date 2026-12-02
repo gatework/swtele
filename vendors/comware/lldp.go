@@ -246,6 +246,14 @@ func lldpField(n *swtele.Neighbor, key, value string) {
 		if a, err := netip.ParseAddr(value); err == nil && !n.MgmtAddr.IsValid() {
 			n.MgmtAddr = a
 		}
+	case "pse powering status":
+		n.Power.PSEState = value
+	case "pd powered status":
+		n.Power.PDState = value
+	case "pd requested power value":
+		n.Power.Requested = value
+	case "pse allocated power value":
+		n.Power.Allocated = value
 	case "port vlan id(pvid)":
 		n.PVID = clidoc.Int(value)
 	}

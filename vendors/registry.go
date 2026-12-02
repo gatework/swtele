@@ -45,7 +45,8 @@ var aliases = map[string]string{
 	"cisco_ios": IOS, "cisco_xe": IOS, "ios": IOS,
 }
 
-// OutputReport summarizes the result of dispatching one raw output.
+// OutputReport summarizes one raw response. Index is its zero-based position
+// in the input capture, including earlier responses to a repeated command.
 type OutputReport = clidoc.OutputReport
 
 // Options tune decoding.
@@ -125,18 +126,7 @@ func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options)
 
 // Hostname derives the device name from its CLI prompt: "<sw1>",
 // "[sw1]", "sw1#" and "sw1(M)#" all name sw1.
-func Hostname(prompt string) string {
-	p := strings.TrimSpace(strings.ReplaceAll(prompt, "\x00", ""))
-	if strings.HasPrefix(p, ">>") {
-		return "" // Alteon menu prompts name the menu, not the device
-	}
-	p = strings.TrimPrefix(strings.TrimPrefix(p, "<"), "[")
-	p = strings.TrimRight(p, ">]#$ ")
-	if i := strings.Index(p, "("); i > 0 {
-		p = p[:i]
-	}
-	return p
-}
+func Hostname(prompt string) string { return capture.PromptHostname(prompt) }
 
 // Commands returns the commands a decoder understands.
 func Commands(name string) []string {

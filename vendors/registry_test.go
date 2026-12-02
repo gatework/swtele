@@ -15,8 +15,23 @@ import (
 	"github.com/gatework/swtele/vendors"
 )
 
+func TestHostnameUsesOnlyTheDeviceInThePrompt(t *testing.T) {
+	t.Parallel()
+	for prompt, want := range map[string]string{
+		"<leaf>": "leaf", "[leaf]": "leaf", "leaf(config)#": "leaf", "admin@leaf>": "leaf",
+		">> Port 1 Statistics#": "", "session banner #": "",
+	} {
+		if got := vendors.Hostname(prompt); got != want {
+			t.Errorf("Hostname(%q) = %q, want %q", prompt, got, want)
+		}
+	}
+}
+
 func TestCommandsFor(t *testing.T) {
 	t.Parallel()
+	if !vendors.HasProfile("h3c") || vendors.HasProfile("fortinet") {
+		t.Fatal("online profile membership changed")
+	}
 	got := vendors.CommandsFor("h3c", []evidence.Dimension{swtele.DimOptics}, false)
 	if len(got) != 1 || got[0] != "display transceiver diagnosis interface" {
 		t.Errorf("optics commands %v", got)
@@ -56,8 +71,16 @@ func TestAccountEveryOutput(t *testing.T) {
 		t.Fatalf("outputs=%d err=%v", len(reports), err)
 	}
 	seen := map[string]int{}
+	indices := make([]bool, len(c.Outputs))
 	var unknown, rejected int
 	for _, r := range reports {
+		if r.Index < 0 || r.Index >= len(indices) || indices[r.Index] {
+			t.Fatalf("invalid or repeated capture index %d", r.Index)
+		}
+		indices[r.Index] = true
+		if r.Family != "" && !strings.HasPrefix(c.Outputs[r.Index].Command, r.Family) {
+			t.Fatalf("wrong family %q at index %d", r.Family, r.Index)
+		}
 		seen[r.Family]++
 		if r.Family == prefix && r.Unparsed != 1 {
 			t.Errorf("unparsed prefix result %+v", r)
@@ -71,6 +94,95 @@ func TestAccountEveryOutput(t *testing.T) {
 	}
 	if d.System.Version != "6.0" || unknown != 1 || rejected != 1 || seen[""] != 2 || seen[prefix] != 1 || seen["show version"] != 2 || len(d.Issues) != 1 {
 		t.Errorf("families=%v model issues=%d", seen, len(d.Issues))
+	}
+}
+
+func TestCommandBodyCoverage(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		platform, command, body string
+		failure                 failure.Code
+		want                    evidence.Status
+		empty                   bool
+	}{
+		{vendors.Comware, "display arp all", "", "", evidence.StatusPartial, true},
+		{vendors.NXOS, "show version", "  ", "", evidence.StatusFailed, true},
+		{vendors.IOS, "show logging", "", "", evidence.StatusPartial, true},
+		{vendors.IOS, "show logging | include ", "", "", evidence.StatusPartial, true},
+		{vendors.IOS, "show logging | include -[0-3]-", "", "", evidence.StatusComplete, false},
+		{vendors.PANOS, "show lacp aggregate-ethernet all", "", "", evidence.StatusComplete, false},
+		{vendors.PANOS, "show routing protocol bgp summary", "", "", evidence.StatusComplete, false},
+		{vendors.IOS, "show lldp neighbors detail", "Total entries displayed: 0", "", evidence.StatusComplete, false},
+		{vendors.Comware, "display lldp neighbor-information list", "Local Interface  Chassis ID       Port ID  System Name", "", evidence.StatusComplete, false},
+		{vendors.PANOS, "show routing protocol bgp summary", "", failure.CodeTimeout, evidence.StatusFailed, false},
+		{vendors.IOS, "show logging | include -[0-3]-", "% Invalid input", "", evidence.StatusFailed, false},
+		{vendors.Comware, "display arp all", "", failure.CodeRejected, evidence.StatusFailed, false},
+	} {
+		o := out("switch#", tc.command, tc.body+"\n")
+		o.Failure = tc.failure
+		var reports []vendors.OutputReport
+		d, err := vendors.Decode(t.Context(), device.Device{Platform: tc.platform}, capture.Capture{Outputs: []capture.Output{o}}, vendors.Options{
+			OnOutput: func(r vendors.OutputReport) { reports = append(reports, r) },
+		})
+		if err != nil || len(reports) != 1 {
+			t.Fatalf("%s: reports=%d error=%v", tc.command, len(reports), err)
+		}
+		r := reports[0]
+		if r.Index != 0 || r.Status != tc.want || r.Unparsed != 0 || (r.Issues["empty_body"] == 1) != tc.empty {
+			t.Errorf("%s: %+v", tc.command, r)
+		}
+		if strings.HasPrefix(tc.command, "show logging") && r.Family != "show logging" {
+			t.Errorf("logging report lost its public command family: %q", r.Family)
+		}
+		if tc.failure != "" && r.Failure != tc.failure || tc.body == "% Invalid input" && r.Failure != failure.CodeRejected {
+			t.Errorf("%s: lost refusal or transport failure: %+v", tc.command, r)
+		}
+		if tc.command == "show version" && (r.Failure != failure.CodeIncomplete || r.Issues["missing_version"] != 1) {
+			t.Errorf("required version fact: %+v", r)
+		}
+		for _, dim := range d.Coverage.Dimensions() {
+			if got := d.Coverage.Status(dim); got != tc.want {
+				t.Errorf("%s %s coverage=%s want %s", tc.command, dim, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestLastRepeatedAnswerOwnsVersion(t *testing.T) {
+	t.Parallel()
+	const cmd = "show version"
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	good := capture.Output{Command: cmd, Raw: "StoneOS software, Version 6.0"}
+	refused := capture.Output{Command: cmd, Failure: failure.CodeRejected}
+	for _, tc := range []struct {
+		outs    []capture.Output
+		status  []evidence.Status
+		version string
+	}{
+		{[]capture.Output{good, refused}, []evidence.Status{evidence.StatusComplete, evidence.StatusFailed}, ""},
+		{[]capture.Output{refused, good}, []evidence.Status{evidence.StatusFailed, evidence.StatusComplete}, "6.0"},
+	} {
+		for i := range tc.outs {
+			tc.outs[i].RecordedAt = at.Add(time.Duration(i) * time.Hour)
+		}
+		var reports []vendors.OutputReport
+		for _, opts := range []vendors.Options{{}, {OnOutput: func(r vendors.OutputReport) { reports = append(reports, r) }}} {
+			d, err := vendors.Decode(t.Context(), device.Device{Platform: vendors.Hillstone}, capture.Capture{Outputs: tc.outs}, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.System.Version != tc.version || d.Coverage.Status(swtele.DimSystem) != tc.status[1] || !d.CollectedAt(swtele.DimSystem).Equal(tc.outs[1].RecordedAt) {
+				t.Fatalf("last answer: version=%q, coverage=%s collected=%s", d.System.Version, d.Coverage.Status(swtele.DimSystem), d.CollectedAt(swtele.DimSystem))
+			}
+		}
+		if len(reports) != 2 {
+			t.Fatal(reports)
+		}
+		for i, r := range reports {
+			if r.Index != i || r.Status != tc.status[i] {
+				t.Fatalf("duplicate report %d: %+v", i, r)
+			}
+		}
 	}
 }
 
@@ -112,6 +224,9 @@ func TestVersionEvidence(t *testing.T) {
 					t.Errorf("status %s, want %s", got, sample.want)
 				}
 				s := d.System
+				if tc.platform == vendors.Comware && strings.Contains(sample.body, "H3C Comware Software, Version 7.1.070, Release") && d.Identity.Vendor != "H3C" {
+					t.Errorf("missing vendor from version banner: %q", d.Identity.Vendor)
+				}
 				if sample.want == evidence.StatusFailed {
 					if s.Version != "" {
 						t.Errorf("unexpected version %q", s.Version)

@@ -131,6 +131,10 @@ LLDP agent nearest-bridge:
  System capabilities enabled   : Bridge,
                                  Telephone
  Port VLAN ID(PVID)  : 10
+ PSE powering status : delivering power
+ PD powered status   : powered
+ PD requested power value : 7.4 W
+ PSE allocated power value : 15.4 W
 LLDP neighbor-information of port 49[Ten-GigabitEthernet1/0/49]:
 LLDP agent nearest-bridge:
  LLDP neighbor index : 1
@@ -213,6 +217,10 @@ func TestDecode(t *testing.T) {
 	if phone.ChassisID != "phone-7" || phone.PVID.V != 10 || len(phone.Capabilities) != 2 {
 		t.Errorf("phone %+v", phone)
 	}
+	wantPower := swtele.AdvertisedPower{PSEState: "delivering power", PDState: "powered", Requested: "7.4 W", Allocated: "15.4 W"}
+	if phone.Power != wantPower || core.Power != (swtele.AdvertisedPower{}) {
+		t.Errorf("LLDP power phone=%+v, core=%+v", phone.Power, core.Power)
+	}
 	if core.System != "core1" || core.ChassisMAC.String() != "28:e4:24:bc:f0:00" || !strings.Contains(core.SysDesc, "S10508X") || core.MgmtAddr.String() != "198.51.100.1" {
 		t.Errorf("core %+v", core)
 	}
@@ -261,6 +269,29 @@ func TestUnparsedDegrades(t *testing.T) {
 	}
 	if s := dev.Coverage.Status(swtele.DimCPU); s != evidence.StatusPartial {
 		t.Errorf("cpu = %s", s)
+	}
+}
+
+func TestBriefFillsOnlyObservedGaps(t *testing.T) {
+	t.Parallel()
+	const header = "Interface Link Speed Duplex Type PVID Description\n"
+	c := capture.Capture{Outputs: []capture.Output{
+		out("display interface brief", header+"GE1/0/1 UP 1G F A 10 longer but stale\nGE1/0/2 STBY -- -- A 10 shortened\ntruncated row\n"),
+		out("display interface brief description", header+"GE1/0/2 STBY -- -- A 10 full table description\n"),
+		out("display interface", "GigabitEthernet1/0/1\nCurrent state: UP\nDescription: live\n"),
+	}}
+	d, err := comware.Decode(t.Context(), device.Device{}, c, comware.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i := d.Interfaces.Get("GE1/0/1"); i == nil || i.Desc != "live" {
+		t.Errorf("authoritative description = %+v", i)
+	}
+	if i := d.Interfaces.Get("GE1/0/2"); i == nil || i.Desc != "full table description" || i.AutoSpeed.OK || i.Oper != swtele.StateStandby {
+		t.Errorf("brief-only port = %+v", i)
+	}
+	if s := d.Coverage.Status(swtele.DimInterfaces); s != evidence.StatusPartial {
+		t.Errorf("malformed brief = %s", s)
 	}
 }
 

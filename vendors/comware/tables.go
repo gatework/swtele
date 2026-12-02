@@ -29,20 +29,23 @@ func decodeBrief(doc *clidoc.Doc, st *state) {
 		}
 		from = next
 		for _, row := range t.Rows {
+			var parsed bool
 			if t.Variant == 0 {
-				briefBridgeRow(doc, st, row.Text)
+				parsed = briefBridgeRow(st, row.Text)
 			} else {
-				briefRouteRow(st, row.Text)
+				parsed = briefRouteRow(st, row.Text)
 			}
-			doc.Mark(row)
+			if parsed {
+				doc.Mark(row)
+			}
 		}
 	}
 }
 
-func briefRouteRow(st *state, row string) {
+func briefRouteRow(st *state, row string) bool {
 	f := clidoc.Fields(row, 5)
 	if len(f) < 3 {
-		return
+		return false
 	}
 	i := port(st, f[0])
 	setLink(i, f[1])
@@ -52,19 +55,22 @@ func briefRouteRow(st *state, row string) {
 	if len(f) > 4 && i.Desc == "" {
 		i.Desc = f[4]
 	}
+	return true
 }
 
-func briefBridgeRow(_ *clidoc.Doc, st *state, row string) {
+func briefBridgeRow(st *state, row string) bool {
 	f := clidoc.Fields(row, 7)
 	if len(f) < 6 {
-		return
+		return false
 	}
 	i := port(st, f[0])
 	setLink(i, f[1])
 	if !i.Speed.OK {
 		i.Speed = clidoc.Speed(f[2])
 	}
-	i.AutoSpeed = swtele.Some(strings.Contains(f[2], "(a)") || strings.EqualFold(f[2], "auto"))
+	if !i.AutoSpeed.OK && !clidoc.Null(f[2]) {
+		i.AutoSpeed = swtele.Some(strings.Contains(f[2], "(a)") || strings.EqualFold(f[2], "auto"))
+	}
 	if i.Duplex == swtele.DuplexUnknown {
 		switch {
 		case strings.HasPrefix(f[3], "F"):
@@ -87,9 +93,10 @@ func briefBridgeRow(_ *clidoc.Doc, st *state, row string) {
 	if !sw.PVID.OK {
 		sw.PVID = clidoc.Int(f[5])
 	}
-	if len(f) > 6 && (i.Desc == "" || len(f[6]) > len(i.Desc)) {
+	if len(f) > 6 && i.Desc == "" {
 		i.Desc = f[6]
 	}
+	return true
 }
 
 func setLink(i *swtele.Interface, link string) {
