@@ -113,9 +113,9 @@ func (s *Store) MetricsFor(ctx context.Context, batch string, hosts map[string]b
 				return m, err
 			}
 		}
-	} else if !errors.Is(err, nstore.ErrNotFound) {
-		return metrics.Snapshot{}, err
 	}
+	// An unreadable or stale companion must not invalidate the committed metrics.
+	// readMetrics checks the context and propagates errors from the authoritative data.
 	m, err := s.readMetrics(ctx, batch)
 	if errors.Is(err, ErrNoMetrics) {
 		l, _, err := s.loadBatch(ctx, batch, &ledger.Selection{Hosts: hosts})

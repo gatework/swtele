@@ -106,3 +106,34 @@ JSON 的 `.result` 保存业务结果。`.freshness.devices[]` 按设备列出�
 `swtele risk --batch AFTER --resolved --rule optics.rx_power --json` 依据该批次与父批次（独立构建取前一批次）判断收光告警是否解除。`--new` 反向核对。缺少同一端口、同一通道的有效测量时，`freshness.not_comparable` 给出批次、对象、通道和原因。比较结果不完整时退出码为 1，JSON 保留可用结果。
 
 设备台账使用 schema 3。升级时保留原始资料，运行 `cache import DIR` 后用返回的快照 ID 执行 `ledger build`。旧批次可在 `ledger list` 中识别。未配置环境时，普通查询使用最新台账。升级步骤及脚本迁移见 [v0.9.0 发布说明](docs/releases/v0.9.0.md)。
+
+### 清单、网络登记与资产历史
+
+环境配置中的 YAML 清单提供默认设备身份。`inventory add` 可登记额外设备，`inventory update` 可覆盖名称、站点等指定字段。停用和恢复保存在当前环境的 `swtele.db`，共享清单继续由原文件维护。配置 Netdisco 后，`inventory sync` 显式联网并同步完整来源。普通清单查询直接读取现有数据。
+
+```sh
+swtele inventory list --environment lab --select site=campus --json
+swtele inventory remove 192.0.2.9 --environment lab
+swtele inventory list --environment lab --disabled
+swtele inventory restore 192.0.2.9 --environment lab
+swtele network scope add office --environment lab --kind vrf
+swtele network subnet add office-lan --environment lab --scope office --cidr 192.0.2.0/24
+swtele network subnet show 192.0.2.9 --environment lab --scope office --at 2026-12-01T09:00:00+08:00
+```
+
+同一地址可以属于不同范围。遇到重叠子网时，`--scope` 限定查找范围。`--at` 按该时刻有效的登记版本查找。默认数据根为 `~/.local/share/gatework`，可通过 `GATEWORK_DATA_HOME` 指定。SWTele 使用 `environments/<环境>/tools/swtele/`，未选环境时名称为 `default`。显式配置的旧 `data_dir` 继续按原有布局解析。
+
+```sh
+swtele cache status --environment lab --collection --select id=leaf --json
+swtele cache status --environment lab --batch BATCH --json
+swtele assets history --environment lab --select id=leaf --from 2026-11-01 --to 2026-12-01 --json
+swtele trend --environment lab --batch BATCH --select id=leaf --metric cpu --batches 3 --json
+```
+
+`cache status --collection` 同时列出最近采集尝试、最近台账观测、维度计数和回执。`unpublished_attempt` 表示当次尝试尚无对应台账观测。`--batch` 固定设备身份与当时的证据。查旧批次时，今天的采集状态不会覆盖旧结果。
+
+`assets history` 按批次返回设备身份、型号、版本、序列号和光模块观测。时间窗口含起点、排除终点。`system_coverage` 和 `optics_coverage` 分别描述系统和光模块维度，`unobserved` 表示本轮没有测到资产维度。保留下来的文件批次可直接查询。批次写入或回填时，SQLite 在同一事务中保存历史明细与资产观测，详细台账轮转后仍可查到已经归档的资产。
+
+`--offline` 下查询文件台账和 SQLite 历史不会初始化数据目录、重建磁盘索引或写入 SQLite 旁文件。活动 WAL 的已提交观测仍可读取。单设备 `trend` 优先通过可选索引读取所选设备的指标片段，旧文件自动走完整指标文档。文件数、字节数和分配次数见[单设备 trend 基准](qa/trend.md)。
+
+设备等逐行列表的 JSON 默认返回全部命中项。`--sort` 使用表格列名，`--desc-order` 反向排序。显式 `--limit N` 截取排序后的结果，`--limit 0` 返回全部。风险 JSON 按发现明细列排序。软件、硬件和光模块资产汇总按可见分组取数，保留所选组内的设备或端口成员。

@@ -8,11 +8,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,7 +113,16 @@ func TestReadOnlyLedgerQueryAndRowOrder(t *testing.T) {
 		}
 	}
 	dir := filepath.Join(root, "ledger", m.Batch)
-	if err := os.WriteFile(filepath.Join(dir, "metrics-index.json"), []byte("{"), 0600); err != nil {
+	index := filepath.Join(dir, "metrics-index.json")
+	if err := os.WriteFile(index, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.run(t, 0, "trend", "--offline", "--select", "id=sw-11", "--batch", m.Batch, "--metric", "cpu", "--json")
+	// The optional index can also be unreadable while the authoritative metrics are intact.
+	if err := os.Remove(index); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(index, 0700); err != nil {
 		t.Fatal(err)
 	}
 	f.run(t, 0, "trend", "--offline", "--select", "id=sw-11", "--batch", m.Batch, "--metric", "cpu", "--json")
@@ -159,6 +171,65 @@ func tree(t *testing.T, dir string) map[string]string {
 		t.Fatal(err)
 	}
 	return out
+}
+
+func TestInventorySyncCommitsOnlyCompleteNetdiscoResponses(t *testing.T) {
+	t.Parallel()
+	var fail atomic.Bool
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		hits.Add(1)
+		if req.Header.Get("Authorization") != "Apikey fixture" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if req.URL.Query().Get("offset") == "0" {
+			if fail.Load() {
+				fmt.Fprint(w, `[{"ip":"192.0.2.3","name":"uncommitted","vendor":"H3C","model":"S12508"}]`)
+				return
+			}
+			fmt.Fprint(w, `[{"ip":"192.0.2.2","name":"fetched","vendor":"H3C","model":"S12508"}]`)
+			return
+		}
+		if fail.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, "[]")
+	}))
+	t.Cleanup(srv.Close)
+	home := t.TempDir()
+	dir := writeEnvironment(t, home, "devices:\n- {id: local, mgmt: 192.0.2.1, platform: h3c}\n")
+	if err := os.WriteFile(filepath.Join(dir, "missing.env"), []byte("ND_API_KEY=from-file\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	settings := "environment: test\nnetdisco:\n  source: http\n  allow_insecure_http: true\n  url: " + srv.URL + "\n"
+	if err := os.WriteFile(filepath.Join(home, ".gatework", "swtele.yml"), []byte(settings), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := cliFixture{env: cli.Env{Home: home, Environ: map[string]string{"ND_API_KEY": "fixture"}}}
+	f.run(t, 2, "inventory", "sync", "--offline")
+	if hits.Load() != 0 {
+		t.Fatal("offline sync contacted Netdisco")
+	}
+	var receipt struct{ Changes struct{ Added int } }
+	payload(t, f.run(t, 0, "inventory", "sync", "--json"), &receipt)
+	var before, after []struct {
+		device.Device
+		Sources []string
+	}
+	payload(t, f.run(t, 0, "inventory", "list", "--offline", "--json"), &before)
+	if receipt.Changes.Added != 1 || len(before) != 2 || before[0].ID != "local" ||
+		before[1].Name != "fetched" || !reflect.DeepEqual(before[1].Sources, []string{"netdisco"}) {
+		t.Fatalf("sync receipt %+v, inventory %+v", receipt, before)
+	}
+	fail.Store(true)
+	f.run(t, 1, "inventory", "sync", "--json")
+	payload(t, f.run(t, 0, "inventory", "list", "--offline", "--json"), &after)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("failed sync changed inventory from %+v to %+v", before, after)
+	}
 }
 
 func TestHistoricalNetworkAndInventoryScope(t *testing.T) {

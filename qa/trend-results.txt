@@ -1,0 +1,29 @@
+Go 1.27.4, Darwin arm64, Apple M5, 2026-12-02
+
+$ go test -run '^$' -bench '^BenchmarkSingleDeviceTrend$' -benchtime=5x -count=3 -benchmem ./internal/cli
+goos: darwin
+goarch: arm64
+pkg: github.com/gatework/swtele/internal/cli
+cpu: Apple M5
+BenchmarkSingleDeviceTrend/indexed-10         	       5	   7134817 ns/op	 2273584 B/op	   12219 allocs/op
+BenchmarkSingleDeviceTrend/indexed-10         	       5	  34835142 ns/op	 2277542 B/op	   12237 allocs/op
+BenchmarkSingleDeviceTrend/indexed-10         	       5	  11150000 ns/op	 2271408 B/op	   12193 allocs/op
+BenchmarkSingleDeviceTrend/unindexed-compact-10         	       5	  66726575 ns/op	 6309624 B/op	   36766 allocs/op
+BenchmarkSingleDeviceTrend/unindexed-compact-10         	       5	  80222892 ns/op	 6312313 B/op	   36778 allocs/op
+BenchmarkSingleDeviceTrend/unindexed-compact-10         	       5	  54711275 ns/op	 6313636 B/op	   36778 allocs/op
+BenchmarkSingleDeviceTrend/legacy-indented-10           	       5	  74447717 ns/op	 7835742 B/op	   36782 allocs/op
+BenchmarkSingleDeviceTrend/legacy-indented-10           	       5	  42370675 ns/op	 7841624 B/op	   36798 allocs/op
+BenchmarkSingleDeviceTrend/legacy-indented-10           	       5	  42561892 ns/op	 7840352 B/op	   36797 allocs/op
+PASS
+ok  	github.com/gatework/swtele/internal/cli	33.702s
+
+$ python3 qa/trend_reads.py
+goos: darwin
+goarch: arm64
+pkg: github.com/gatework/swtele/internal/cli
+cpu: Apple M5
+BenchmarkSingleDeviceTrend/indexed-10         	       1	   6325792 ns/op	        11.00 data-files/op	    126471 read-B/op	 2283248 B/op	   12309 allocs/op
+BenchmarkSingleDeviceTrend/unindexed-compact-10         	       1	  16627875 ns/op	         8.000 data-files/op	    330128 read-B/op	 6302984 B/op	   36758 allocs/op
+BenchmarkSingleDeviceTrend/legacy-indented-10           	       1	  21527625 ns/op	         8.000 data-files/op	    645452 read-B/op	 7848496 B/op	   36825 allocs/op
+PASS
+ok  	github.com/gatework/swtele/internal/cli	16.946s
