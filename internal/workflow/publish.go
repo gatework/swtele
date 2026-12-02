@@ -165,6 +165,7 @@ func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, r
 			m.Unavailable[h] = a.sourceIdentity(ip)
 		}
 	}
+	m.Previous, m.AssessPolicy = expected, a.PublishedPolicy
 	published, err := a.Ledgers.Publish(ctx, expected, m, devs, inputs)
 	if err != nil && published.Batch == "" {
 		return out, fmt.Errorf("workflow: %w", err)

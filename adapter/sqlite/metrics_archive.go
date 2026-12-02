@@ -1,0 +1,180 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+
+	"math/big"
+
+	"strconv"
+	"time"
+
+	"github.com/gatework/netops/evidence"
+
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/metrics"
+)
+
+// dayBucket holds the two boundary observations for rollover arithmetic.
+type dayBucket struct {
+	workflow.DailyMetric
+	First   json.Number `json:"first"`
+	FirstAt int64       `json:"first_at"`
+	LastAt  int64       `json:"last_at"`
+}
+
+type sample struct {
+	generation            string
+	identity              string
+	metric                metrics.Metric
+	host, name, port, key string
+	batch                 string
+	at                    time.Time
+	value                 json.Number
+}
+
+func writeMetrics(ctx context.Context, tx *sql.Tx, p workflow.ArchiveBatch) error {
+	s := p.Snapshot
+	identities := map[string]string{}
+	generations := map[string]string{}
+	for _, d := range p.View.Ledger.Devices() {
+		if _, needed := s.Devices[d.Identity.Mgmt.String()]; !needed {
+			continue
+		}
+		id := d.SelectionIdentity(d.Identity)
+		b, err := json.Marshal(id)
+		if err != nil {
+			return storageError("register sampling identity", err)
+		}
+		key := string(evidence.DigestOf(b))
+		identities[d.Identity.Mgmt.String()] = key
+		generations[d.Identity.Mgmt.String()] = id.Normalize().ID
+		if _, err := tx.ExecContext(ctx, "INSERT INTO hist_identity VALUES(?,?) ON CONFLICT DO NOTHING", key, b); err != nil {
+			return storageError("register sampling identity", err)
+		}
+	}
+	for _, metric := range metrics.Metrics {
+		for _, series := range metrics.Trend([]metrics.Snapshot{s}, metric, nil, nil) {
+			for _, p := range series.Points {
+				x := sample{generation: generations[series.Mgmt], identity: identities[series.Mgmt], metric: metric, host: series.Mgmt, name: series.Device, port: series.Port, key: swtele.InterfaceKey(series.Port), batch: s.Batch, at: p.At.UTC(), value: p.Value}
+				if err := writeSample(ctx, tx, x); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func writeSample(ctx context.Context, tx *sql.Tx, s sample) error {
+	day := s.at.UTC().Truncate(24 * time.Hour)
+	// An expired raw point cannot reopen a finalized bucket. An old capture
+	// for a previously unseen series/day can still initialize its summary.
+	res, err := tx.ExecContext(ctx, `INSERT INTO hist_sample
+      SELECT ?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS
+      (SELECT 1 FROM hist_day WHERE metric=? AND host=? AND generation=? AND port_key=? AND day=? AND sealed=1)
+      ON CONFLICT DO NOTHING`, s.metric, s.host, s.generation, s.key, s.at.UnixNano(), s.batch, s.name, s.port, s.value.String(), s.identity, s.metric, s.host, s.generation, s.key, day.UnixNano())
+	if err != nil {
+		return storageError("insert metric point", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return storageError("insert metric point", err)
+	}
+	var b []byte
+	err = tx.QueryRowContext(ctx, "SELECT summary FROM hist_day WHERE metric=? AND host=? AND generation=? AND port_key=? AND day=?", s.metric, s.host, s.generation, s.key, day.UnixNano()).Scan(&b)
+	var bucket dayBucket
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		bucket = newBucket(s, day)
+	case err != nil:
+		return storageError("read metric bucket", err)
+	default:
+		if err := json.Unmarshal(b, &bucket); err != nil {
+			return storageError("read metric bucket", err)
+		}
+	}
+	if bucket.Count > 0 && s.at.UnixNano() < bucket.LastAt {
+		bucket = newBucket(s, day)
+		rows, err := tx.QueryContext(ctx, `SELECT sampled,value,name,port FROM hist_sample WHERE metric=? AND host=? AND generation=? AND port_key=? AND sampled>=? AND sampled<? ORDER BY sampled`, s.metric, s.host, s.generation, s.key, day.UnixNano(), day.Add(24*time.Hour).UnixNano())
+		if err != nil {
+			return storageError("rebuild metric bucket", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var at int64
+			var v string
+			if err := rows.Scan(&at, &v, &bucket.Device, &bucket.Port); err != nil {
+				return storageError("rebuild metric bucket", err)
+			}
+			bucket.add(at, json.Number(v))
+		}
+		if err := rows.Err(); err != nil {
+			return storageError("rebuild metric bucket", err)
+		}
+	} else {
+		bucket.Device = s.name
+		bucket.Port = s.port
+		bucket.add(s.at.UnixNano(), s.value)
+	}
+	b, err = json.Marshal(bucket)
+	if err != nil {
+		return storageError("store metric bucket", err)
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO hist_day(metric,host,generation,port_key,day,summary,identity) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(metric,host,generation,port_key,day) DO UPDATE SET summary=excluded.summary, identity=CASE WHEN excluded.summary->>'$.last_at' > hist_day.summary->>'$.last_at' THEN excluded.identity ELSE hist_day.identity END`, s.metric, s.host, s.generation, s.key, day.UnixNano(), b, s.identity)
+	return storageError("store metric bucket", err)
+}
+
+func newBucket(s sample, day time.Time) dayBucket {
+	return dayBucket{DailyMetric: workflow.DailyMetric{DeviceID: s.generation, Day: day, Mgmt: s.host, Device: s.name, Port: s.port, Metric: s.metric}}
+}
+
+func counter(v json.Number) uint64 { n, _ := strconv.ParseUint(v.String(), 10, 64); return n }
+func increment(b *workflow.DailyMetric, prior, next json.Number, elapsed time.Duration) {
+	old, n := counter(prior), counter(next)
+	if n < old {
+		b.Resets++
+		return
+	}
+	b.Intervals++
+	b.ElapsedSeconds += elapsed.Seconds()
+	total := new(big.Int)
+	total.SetString(b.Growth, 10)
+	b.Growth = total.Add(total, new(big.Int).SetUint64(n-old)).String()
+}
+func (b *dayBucket) add(at int64, v json.Number) {
+	if b.Count == 0 {
+		b.First, b.Min, b.Max, b.FirstAt = v, v, v, at
+	}
+	if b.Metric.Counter() {
+		if b.Count > 0 {
+			increment(&b.DailyMetric, b.Last, v, stamp(at).Sub(stamp(b.LastAt)))
+		}
+		if counter(v) < counter(b.Min) {
+			b.Min = v
+		}
+		if counter(v) > counter(b.Max) {
+			b.Max = v
+		}
+	} else {
+		x, _ := v.Float64()
+		lo, _ := b.Min.Float64()
+		hi, _ := b.Max.Float64()
+		if x < lo {
+			b.Min = v
+		}
+		if x > hi {
+			b.Max = v
+		}
+		if b.Mean == nil {
+			b.Mean = new(float64)
+		}
+		*b.Mean += (x - *b.Mean) / float64(b.Count+1)
+	}
+	b.Last, b.LastAt = v, at
+	b.Count++
+}

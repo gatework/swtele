@@ -5,6 +5,7 @@
 package ledger
 
 import (
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"regexp"
@@ -34,6 +35,9 @@ var ErrRebuildRequired = errors.New("ledger: incompatible batch; rebuild with le
 
 // Manifest describes one stored batch.
 type Manifest struct {
+	Previous        string          `json:"previous,omitempty"`
+	ReplayedFrom    string          `json:"replayed_from,omitempty"`
+	AssessPolicy    json.RawMessage `json:"assess_policy,omitempty"`
 	ExternalDigest  evidence.Digest `json:"external_sha256,omitempty"`
 	ObservationSkew time.Duration   `json:"observation_skew_ns,omitempty"`
 	Schema          int             `json:"schema"`

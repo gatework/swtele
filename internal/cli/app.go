@@ -149,6 +149,7 @@ func (a *app) root() *cobra.Command {
 		rf(a.capacityCmd(), dimsCapacity, nil), a.assetsCmd(),
 		rf(a.findingsCmd("flap [选择器...]", "抖动", shortFlap, []string{"flap."}, "  swtele flap role=core"), dimsFlap, nil),
 		rf(a.findingsCmd("health [选择器...]", "运行", shortHealth, []string{"health.", "stack.", "lag.", "routing.", "stp."}, "  swtele health --severity high"), dimsHealth, nil))
+	a.registerArchive(root)
 	return root
 }
 

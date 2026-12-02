@@ -176,6 +176,8 @@ var ErrNoCollector = errors.New("workflow: online collection is not configured")
 
 // App wires the ports.
 type App struct {
+	// PublishedPolicy freezes the effective risk policy alongside the ledger evidence.
+	PublishedPolicy []byte
 	Ledgers Ledgers
 	History History
 	// Keep is how long an endpoint unseen stays in the history.

@@ -43,6 +43,7 @@ const App = "swtele"
 
 // Config is ~/.gatework/swtele.yml. Every field is optional.
 type Config struct {
+	HistoryRetention workflow.Retention `yaml:"history_retention,omitempty"`
 	Environment string `yaml:"environment"`
 	// DataDir overrides ~/.local/share/gatework/swtele.
 	DataDir string `yaml:"data_dir"`
@@ -207,6 +208,9 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 		if r.OUI, err = oui.ReadFile(resolve(cfg.OUIFile)); err != nil {
 			return nil, fmt.Errorf("bootstrap: %w", err)
 		}
+	}
+	if err := r.configureArchive(opts.ReadOnly); err != nil {
+		return nil, err
 	}
 	return r, nil
 }
