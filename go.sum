@@ -14,8 +14,8 @@ github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/gatework/expect v0.6.1 h1:60ex8OnQIRQ3Zp0xwaisyBLgLYrpTCBE4UEt+vsUZJk=
 github.com/gatework/expect v0.6.1/go.mod h1:bmoo81yNGuZ5ttlywLx5xUad51hdCRG9RO9Jc1Q7LDU=
-github.com/gatework/fabric v0.14.0 h1:d6bqSk7xtJPyekPIqRr51Q4Yca4qCImszD7r6cxDb8w=
-github.com/gatework/fabric v0.14.0/go.mod h1:yUBe18qaQ+ClQFGWTVS1kO/76CG5f5fIkLIbTZ0XKco=
+github.com/gatework/fabric v0.15.0 h1:lTftcqc4jgZffy/U3r/XBvV4mYMYaiwMUIbJthEW6Eo=
+github.com/gatework/fabric v0.15.0/go.mod h1:yUBe18qaQ+ClQFGWTVS1kO/76CG5f5fIkLIbTZ0XKco=
 github.com/gatework/net-connector v0.20.0 h1:guvTymvEV8UJooSpIwLMUHLaazD3f0qSWQVABTy1KYg=
 github.com/gatework/net-connector v0.20.0/go.mod h1:xt5NjYbUwxB+zN6oMS9pmsJOrA5/CQNOhULoMQVeNpU=
 github.com/gatework/netops v0.20.0 h1:5NJ4s7Ox6TTqBRfYmJAabLG0RjwnqErrH0XBLUgfW4U=
