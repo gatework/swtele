@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"io"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -45,7 +46,7 @@ func (f *deviceFilters) add(cmd *cobra.Command) {
 	fl.BoolVar(&f.incomplete, "incomplete", false, flagIncomplete)
 }
 
-func (f *deviceFilters) predicate() (query.Device, error) {
+func (f *deviceFilters) predicate(cmd *cobra.Command) (query.Device, error) {
 	var ps []query.Device
 	add := func(on bool, p query.Device) {
 		if on {
@@ -55,9 +56,9 @@ func (f *deviceFilters) predicate() (query.Device, error) {
 	add(f.platform != "", query.Platform(f.platform))
 	add(f.model != "", query.Model(f.model))
 	add(f.version != "", query.Version(f.version))
-	add(f.cpuAbove > 0, query.CPUAbove(f.cpuAbove))
-	add(f.memAbove > 0, query.MemAbove(f.memAbove))
-	add(f.scoreBelow > 0, query.ScoreBelow(f.scoreBelow))
+	add(cmd.Flags().Changed("cpu-above"), query.CPUAbove(f.cpuAbove))
+	add(cmd.Flags().Changed("mem-above"), query.MemAbove(f.memAbove))
+	add(cmd.Flags().Changed("score-below"), query.ScoreBelow(f.scoreBelow))
 	add(f.tempAlarm, query.TempAlarm())
 	add(f.fanPSU, query.FanPSUFault())
 	add(f.irfNoMAD, query.IRFNoMAD())
@@ -84,11 +85,11 @@ func (a *app) devicesCmd() *cobra.Command {
 			"  swtele devices --irf-no-mad           # 多成员 IRF 未开 MAD\n" +
 			"  swtele devices site=hq --cpu-above 70 --sort CPU% --desc-order",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := a.session(cmd, args, true)
+			pred, err := f.predicate(cmd)
 			if err != nil {
 				return err
 			}
-			pred, err := f.predicate()
+			s, err := a.session(cmd, args, true)
 			if err != nil {
 				return err
 			}
@@ -104,31 +105,70 @@ func (a *app) devicesCmd() *cobra.Command {
 			}
 			rows := query.Filter(all, pred)
 			t := &report.Table{Columns: []string{"设备", "地址", "平台", "型号", "版本", "CPU%", "内存%", "最高温度℃", "端口 up/物理", "健康分", "风险"}}
-			for _, r := range rows {
-				d := r.Device
-				up, phys := 0, 0
-				for _, i := range d.Interfaces.All() {
-					if i.Kind == swtele.KindPhysical {
-						phys++
-						if i.Up() {
-							up++
-						}
-					}
-				}
-				score, findings := "-", "-"
-				if r.Score >= 0 {
-					score, findings = strconv.Itoa(r.Score), strconv.Itoa(r.Findings)
-				}
-				t.Add(d.Name(), d.Identity.Mgmt.String(), platformText(d.Identity.Platform), modelText(d), dash(d.System.Version),
-					optPct(query.CPU(d)), optPct(query.Memory(d)), optNum(query.Temperature(d)),
-					fmt.Sprintf("%d/%d", up, phys), score, findings)
+			summaries := make([]deviceSummary, 0, len(rows))
+			for _, row := range rows {
+				item := summarizeDevice(row)
+				t.Add(item.Device, item.Mgmt.String(), platformText(item.Platform), modelText(row.Device), dash(item.Version),
+					optPct(item.CPU.Get()), optPct(item.Memory.Get()), optNum(item.Temperature.Get()),
+					fmt.Sprintf("%d/%d", item.Up, item.Physical), scoreText(row.Score), strconv.Itoa(item.Findings))
+				summaries = append(summaries, item)
 			}
-			return emitRows(a, &o, "设备列表", t, rows, matched(len(rows), len(all), "台设备"), s.dataNote())
+			return emitSummaries(a, &o, "设备列表", t, summaries, matched(len(rows), len(all), "台设备"), s.dataNote())
 		},
 	}
 	f.add(cmd)
 	o.add(cmd, 200)
 	return cmd
+}
+
+func assessmentScore(as assess.Assessment) int {
+	if as.Incomplete() || !slices.ContainsFunc(as.Rules, func(r assess.RuleOutcome) bool { return r.State == assess.RuleRan }) {
+		return -1
+	}
+	return check.Score(as)
+}
+
+func scoreText(score int) string {
+	if score < 0 {
+		return "待补观测"
+	}
+	return strconv.Itoa(score)
+}
+
+func observed[T any](v T, ok bool) swtele.Opt[T] { return swtele.Opt[T]{V: v, OK: ok} }
+
+type deviceSummary struct {
+	Device      string              `json:"device"`
+	Mgmt        netip.Addr          `json:"mgmt"`
+	Platform    string              `json:"platform"`
+	Model       string              `json:"model,omitempty"`
+	Version     string              `json:"version,omitempty"`
+	CPU         swtele.Opt[float64] `json:"cpu_percent"`
+	Memory      swtele.Opt[float64] `json:"memory_percent"`
+	Temperature swtele.Opt[float64] `json:"temperature_c"`
+	Physical    int                 `json:"physical_ports"`
+	Up          int                 `json:"up_ports"`
+	Score       swtele.Opt[int]     `json:"score"`
+	Findings    int                 `json:"findings"`
+}
+
+func summarizeDevice(r query.DeviceRow) deviceSummary {
+	d := r.Device
+	s := deviceSummary{
+		Device: d.Name(), Mgmt: d.Identity.Mgmt, Platform: d.Identity.Platform,
+		Model: d.System.Model, Version: d.System.Version,
+		CPU: observed(query.CPU(d)), Memory: observed(query.Memory(d)), Temperature: observed(query.Temperature(d)),
+		Score: observed(r.Score, r.Score >= 0), Findings: r.Findings,
+	}
+	for _, i := range d.Interfaces.All() {
+		if i.Kind == swtele.KindPhysical {
+			s.Physical++
+			if i.Up() {
+				s.Up++
+			}
+		}
+	}
+	return s
 }
 
 func optPct(v float64, ok bool) string {
@@ -164,7 +204,7 @@ func (a *app) scores(cmd *cobra.Command, s *session) (map[*swtele.Device]int, ma
 	}
 	scores, counts := map[*swtele.Device]int{}, map[*swtele.Device]int{}
 	for _, da := range res {
-		scores[da.Device] = check.Score(da.Assessment)
+		scores[da.Device] = assessmentScore(da.Assessment)
 		for _, f := range da.Assessment.Findings {
 			if f.Severity >= assess.SeverityLow {
 				counts[da.Device]++
@@ -178,7 +218,7 @@ func (a *app) deviceCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "device [选择器...]", Aliases: []string{"设备"}, Short: shortDevice,
 		Args: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 0 && !cmd.Flags().Changed("select") {
+			if len(args) == 0 && !cmd.Flags().Changed("select") && !cmd.Flags().Changed("exclude") {
 				return invalid("请用位置参数或 --select 指定设备")
 			}
 			return nil

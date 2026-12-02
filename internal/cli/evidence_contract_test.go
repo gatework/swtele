@@ -27,7 +27,6 @@ import (
 	"github.com/gatework/swtele/catalog"
 	"github.com/gatework/swtele/internal/cli"
 	"github.com/gatework/swtele/ledger"
-	"github.com/gatework/swtele/query"
 )
 
 type cliFixture struct {
@@ -89,17 +88,17 @@ func TestReadOnlyLedgerQueryAndRowOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	fs := []string{"devices", "--batch", m.Batch, "--sort", "地址", "--desc-order"}
-	var rows []query.DeviceRow
+	var rows []struct{ Mgmt netip.Addr }
 	payload(t, f.run(t, 0, append(fs, "--limit", "1", "--json")...), &rows)
-	if len(rows) != 1 || rows[0].Device.Identity.Mgmt.String() != "192.0.2.11" {
+	if len(rows) != 1 || rows[0].Mgmt.String() != "192.0.2.11" {
 		t.Fatalf("wrong ordered JSON: %+v", rows)
 	}
 	got, err := csv.NewReader(strings.NewReader(string(f.run(t, 0, append(fs, "--limit", "1", "--format", "csv")...)))).ReadAll()
-	if err != nil || len(got) != 2 || got[1][1] != rows[0].Device.Identity.Mgmt.String() {
+	if err != nil || len(got) != 2 || got[1][1] != rows[0].Mgmt.String() {
 		t.Fatalf("CSV order %v: %v", got, err)
 	}
 	payload(t, f.run(t, 0, append(fs, "--limit", "0", "--format", "json")...), &rows)
-	if len(rows) != 3 || rows[2].Device.Identity.Mgmt.String() != "192.0.2.2" {
+	if len(rows) != 3 || rows[2].Mgmt.String() != "192.0.2.2" {
 		t.Fatal("unlimited descending order lost")
 	}
 	var groups map[string][]swtele.Device

@@ -56,6 +56,40 @@ func emitRows[T any](a *app, o *outFlags, title string, t *report.Table, rows []
 	return a.writeQuery(shown)
 }
 
+// emitProjected builds machine records only for rows the caller will receive.
+func emitProjected[T, R any](a *app, o *outFlags, title string, t *report.Table, rows []T, project func(T) R, notes ...string) error {
+	if a.outputFormat(o.format) != "json" {
+		return a.emit(o, title, t, nil, notes...)
+	}
+	selected, err := selectedRows(o, t, rows)
+	if err != nil {
+		return err
+	}
+	result := make([]R, len(selected))
+	for i, v := range selected {
+		result[i] = project(v)
+	}
+	return writeListResult(a, o, result)
+}
+
+// emitSummaries renders lists whose table and API already use the same records.
+func emitSummaries[T any](a *app, o *outFlags, title string, table *report.Table, rows []T, notes ...string) error {
+	if a.outputFormat(o.format) != "json" {
+		return a.emit(o, title, table, nil, notes...)
+	}
+	shown, err := selectedRows(o, table, rows)
+	if err != nil {
+		return err
+	}
+	return writeListResult(a, o, shown)
+}
+
+// v2 list results contain one compact record per displayed row.
+func writeListResult(a *app, o *outFlags, result any) error {
+	schema := strings.ReplaceAll(o.command.CommandPath(), " ", ".") + ".v2"
+	return ncli.WriteResult(o.command.OutOrStdout(), schema, result, a.freshness)
+}
+
 func selectedRows[T any](o *outFlags, t *report.Table, rows []T) ([]T, error) {
 	if len(rows) != len(t.Rows) {
 		return nil, fmt.Errorf("输出行数不一致：%d/%d", len(t.Rows), len(rows))

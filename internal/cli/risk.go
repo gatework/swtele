@@ -107,6 +107,86 @@ func (f *riskFilters) add(cmd *cobra.Command, fixedRules bool) {
 	cmd.MarkFlagsMutuallyExclusive("new", "resolved")
 }
 
+func (f *riskFilters) ruleMatches(id assess.RuleID) bool {
+	matches := func(prefix string) bool { return strings.HasPrefix(string(id), prefix) }
+	return (len(f.rules) == 0 || slices.ContainsFunc(f.rules, matches)) && !slices.ContainsFunc(f.exclude, matches)
+}
+
+func (f *riskFilters) validateRules() error {
+	if len(f.rules)+len(f.exclude) == 0 {
+		return nil
+	}
+	cat, err := check.Catalog()
+	if err != nil {
+		return err
+	}
+	ids := cat.IDs()
+	for status := range lifecycleText {
+		ids = append(ids, assess.RuleID("lifecycle."+string(status)))
+	}
+	for _, prefix := range append(slices.Clone(f.rules), f.exclude...) {
+		if !slices.ContainsFunc(ids, func(id assess.RuleID) bool { return strings.HasPrefix(string(id), prefix) }) {
+			return invalid("未知规则前缀 %q", prefix)
+		}
+	}
+	return nil
+}
+
+// Explain rules that could not assess the selected devices.
+func (a *app) assessmentCoverage(cmd *cobra.Command, res []workflow.DeviceAssessment, f *riskFilters) error {
+	cat, err := check.Catalog()
+	if err != nil {
+		return err
+	}
+	missing := map[string]bool{}
+	devices, skipped := 0, 0
+	for _, da := range res {
+		before := skipped
+		for _, o := range da.Assessment.Rules {
+			if !f.missingRule(cat, da.Device, o) {
+				continue
+			}
+			skipped++
+			for _, dim := range o.Missing {
+				missing[string(dim)] = true
+			}
+		}
+		if skipped != before {
+			devices++
+		}
+	}
+	if skipped > 0 {
+		coverage := ruleCoverage{devices, skipped, slices.Sorted(maps.Keys(missing))}
+		if a.freshness != nil {
+			a.freshness.Assessment = &coverage
+		}
+		if !a.quiet && !a.json {
+			fmt.Fprintf(cmd.ErrOrStderr(), "%d 台设备共 %d 项规则未能评估，缺少完整观测：%s\n", devices, skipped, strings.Join(coverage.Missing, "、"))
+		}
+	}
+	return nil
+}
+
+func (f *riskFilters) missingRule(cat *assess.Catalog[*check.Target], d *swtele.Device, o assess.RuleOutcome) bool {
+	if !f.ruleMatches(o.Rule) || o.State != assess.RuleSkipped && o.State != assess.RuleFailed {
+		return false
+	}
+	r, ok := cat.Lookup(o.Rule)
+	if !ok || f.category != "" && string(r.Meta().Category) != f.category {
+		return false
+	}
+	if strings.HasPrefix(string(o.Rule), "stack.mad_") && d.Coverage.Complete(swtele.DimStack) && (d.Stack == nil || d.Stack.Kind != swtele.StackIRF || len(d.Stack.Members) == 1) {
+		return false
+	}
+	return true
+}
+
+type ruleCoverage struct {
+	Devices int      `json:"devices"`
+	Skipped int      `json:"skipped"`
+	Missing []string `json:"missing_dimensions,omitempty"`
+}
+
 // select applies the filters; with --new or --resolved it compares with
 // the findings of the previous batch.
 func (a *app) selectFindings(cmd *cobra.Command, s *session, f *riskFilters) ([]assess.Finding, error) {
@@ -118,13 +198,13 @@ func (a *app) selectFindings(cmd *cobra.Command, s *session, f *riskFilters) ([]
 		if x.Severity < floor || f.category != "" && string(x.Category) != f.category {
 			return false
 		}
-		if len(f.rules) > 0 && !slices.ContainsFunc(f.rules, func(p string) bool { return strings.HasPrefix(string(x.Rule), p) }) {
-			return false
-		}
-		return !slices.ContainsFunc(f.exclude, func(p string) bool { return strings.HasPrefix(string(x.Rule), p) })
+		return f.ruleMatches(x.Rule)
 	}
 	res, err := s.assess(cmd.Context())
 	if err != nil {
+		return nil, err
+	}
+	if err := a.assessmentCoverage(cmd, res, f); err != nil {
 		return nil, err
 	}
 	if !f.newOnly && !f.resolved {
@@ -197,6 +277,9 @@ func (a *app) findingsCmd(use, alias, short string, fixed []string, example stri
 			if len(fixed) > 0 {
 				f.rules = fixed
 			}
+			if err := f.validateRules(); err != nil {
+				return err
+			}
 			s, err := a.session(cmd, args, true)
 			if err != nil {
 				return err
@@ -224,7 +307,7 @@ func (a *app) findingsCmd(use, alias, short string, fixed []string, example stri
 					fmt.Fprintf(a.out(), "不可比较　%s　%s　%s　%s　%s\n", g.Batch, g.Subject, g.Lane, g.Rule, gapText(g.Reason))
 				}
 			}
-			return a.emitFindings(&o, fs, f.detail, s.dataNote())
+			return a.emitFindings(&o, fs, f.detail || len(f.rules) > 0 && !cmd.Flags().Changed("detail"), s.dataNote())
 		},
 	}
 	cmd.Flags().StringVar(&a.failOn, "fail-on", "", "存在达到该严重级的发现时返回 3")
@@ -234,20 +317,7 @@ func (a *app) findingsCmd(use, alias, short string, fixed []string, example stri
 }
 
 func (a *app) emitFindings(o *outFlags, fs []assess.Finding, detail bool, note string) error {
-	if a.json && !detail && (o.sort == "数量" || o.sort == "涉及设备") {
-		// The JSON rows are findings. Give each the totals from its displayed rule group.
-		groups := ruleSummary(fs)
-		byRule := make(map[[2]string][]string, len(groups.Rows))
-		for _, row := range groups.Rows {
-			byRule[[2]string{row[0], row[4]}] = row
-		}
-		t := &report.Table{Columns: groups.Columns}
-		for _, x := range fs {
-			t.Add(byRule[[2]string{severityText[x.Severity], string(x.Rule)}]...)
-		}
-		return emitRows(a, o, "风险发现", t, fs)
-	}
-	if detail || a.json {
+	if detail {
 		t := &report.Table{Columns: []string{"级别", "设备", "对象", "问题", "说明", "规则"}}
 		for _, x := range fs {
 			dev := x.Subject.Parts()[0].Key
@@ -255,13 +325,26 @@ func (a *app) emitFindings(o *outFlags, fs []assess.Finding, detail bool, note s
 		}
 		return emitRows(a, o, "风险明细", t, fs, fmt.Sprintf("共 %d 条发现", len(fs)), note)
 	}
-	return a.emit(o, "风险汇总", ruleSummary(fs), fs,
-		fmt.Sprintf("共 %d 条发现；--detail 查看明细，--rule 规则前缀 限定范围", len(fs)), note)
+	table, groups := groupFindings(fs)
+	return emitSummaries(a, o, "风险汇总", table, groups, fmt.Sprintf("共 %d 条发现；--detail 查看明细，--rule 规则前缀 限定范围", len(fs)), note)
 }
 
 // ruleSummary groups findings by rule: title, worst severity, count and
 // devices concerned.
 func ruleSummary(fs []assess.Finding) *report.Table {
+	t, _ := groupFindings(fs)
+	return t
+}
+
+type findingGroup struct {
+	Rule     assess.RuleID   `json:"rule"`
+	Severity assess.Severity `json:"severity"`
+	Title    string          `json:"title"`
+	Count    int             `json:"count"`
+	Devices  int             `json:"devices"`
+}
+
+func groupFindings(fs []assess.Finding) (*report.Table, []findingGroup) {
 	type key struct {
 		rule assess.RuleID
 		sev  assess.Severity
@@ -280,17 +363,19 @@ func ruleSummary(fs []assess.Finding) *report.Table {
 			by[k] = g
 		}
 		g.n++
-		g.devices[findingField(x, "mgmt")] = true
+		g.devices[cmp.Or(findingField(x, "mgmt"), x.Subject.Parts()[0].Key)] = true
 	}
 	keys := slices.SortedFunc(maps.Keys(by), func(x, y key) int {
 		return cmp.Or(cmp.Compare(y.sev, x.sev), cmp.Compare(by[y].n, by[x].n), strings.Compare(string(x.rule), string(y.rule)))
 	})
 	t := &report.Table{Columns: []string{"级别", "问题", "数量", "涉及设备", "规则"}}
+	var groups []findingGroup
 	for _, k := range keys {
 		g := by[k]
+		groups = append(groups, findingGroup{k.rule, k.sev, g.title, g.n, len(g.devices)})
 		t.Add(severityText[k.sev], g.title, strconv.Itoa(g.n), strconv.Itoa(len(g.devices)), string(k.rule))
 	}
-	return t
+	return t, groups
 }
 
 // printRisks prints the health score and the findings of d in the
@@ -302,7 +387,7 @@ func (a *app) printRisks(cmd *cobra.Command, s *session, d *swtele.Device) error
 	}
 	as := res[0].Assessment
 	fs := slices.DeleteFunc(slices.Clone(as.Findings), func(f assess.Finding) bool { return f.Severity < assess.SeverityLow })
-	fmt.Fprintf(a.out(), "  健康分：%d，风险 %d 条\n", check.Score(as), len(fs))
+	fmt.Fprintf(a.out(), "  健康分：%s，已发现风险 %d 条\n", scoreText(assessmentScore(as)), len(fs))
 	for n, f := range fs {
 		if n == 8 {
 			fmt.Fprintf(a.out(), "    ……另有 %d 条，见 swtele risk %s --detail\n", len(fs)-8, d.Identity.Mgmt)

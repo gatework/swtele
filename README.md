@@ -140,4 +140,4 @@ swtele trend --environment lab --batch BATCH --select id=leaf --metric cpu --bat
 
 SQLite 历史库可离线读取 schema 1 至 4。初始化或升级到 schema 4 时，为指定设备和端口的原始采样与按日汇总建立索引。文件台账有独立的格式版本。
 
-设备等逐行列表的 JSON 默认返回全部命中项。`--sort` 使用表格列名，`--desc-order` 反向排序。显式 `--limit N` 截取排序后的结果，`--limit 0` 返回全部。风险 JSON 按发现明细列排序。软件、硬件和光模块资产汇总按可见分组取数，保留所选组内的设备或端口成员。
+设备等逐行列表的 JSON 默认返回全部命中项。`--sort` 使用表格列名，`--desc-order` 反向排序。显式 `--limit N` 截取排序后的结果，`--limit 0` 返回全部。设备、端口、错包、光模块及拓扑列表的 v2 结果按显示对象给出摘要。用 `device --select id=leaf-01 --json` 取得完整设备模型。健康分缺少观测时返回 `null`。`risk` 的默认 v2 结果按规则和级别统计，`--detail` 或指定 `--rule` 可逐条查看原始发现。软件、硬件和光模块资产汇总保留所选组内的设备或端口成员。
