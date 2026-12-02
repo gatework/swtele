@@ -65,6 +65,17 @@ events_file: ~/.local/share/gatework/environments/campus/tools/swtele/events.jso
 
 `swtele settings show --json` 显示配置来源和路径。用 `swtele settings validate FILE` 检查 YAML 字段及类型。
 
+可以在 SWTele 设置文件中声明外部观测源。每个来源使用唯一名称，路径相对于该设置文件，指向 Fabric 或 Wireless 导出的命令回显目录。
+
+```yaml
+observation_sources:
+  - {name: dc-east, kind: fabric, path: exports/fabric/latest}
+  - {name: campus-wlan, kind: wireless, path: exports/wireless/latest}
+observation_skew: 30m
+```
+
+每次发布台账时，SWTele 解析各来源当时的目录，保留命令的采样时间、覆盖状态和来源名称，将观测写入该批次的 `external.json`。批次清单保存文件摘要及逐源摘要。`observation_skew` 控制关联不同采样时间的证据时允许的最大间隔，默认 30 分钟。用 `swtele ledger evpn --batch ID` 查看该批的 Fabric 记录，用 `swtele path access 192.0.2.10 --batch ID` 查看接入证据。`swtele ledger backfill` 可从保留的批次恢复历史索引，即使导出目录已轮换。
+
 `swtele settings import FILE --dry-run` 预览默认位置；去掉 `--dry-run` 后，命令在 `~/.gatework/swtele.yml` 建立指向源文件的符号链接。源文件须保留在原处，重复导入同一文件可直接成功，替换已有配置需要 `--replace`。
 
 ### 环境查询与历史批次
