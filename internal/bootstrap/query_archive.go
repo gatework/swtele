@@ -215,10 +215,14 @@ func (r *Resources) ExternalPublicationCount(ctx context.Context) (int64, error)
 // HasFabric tests for fabric observations bound to the exact batch.
 func (r *Resources) HasFabric(ctx context.Context, batch string) (bool, error) {
 	var ok bool
-	err := sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
-		return withPublications(ctx, db, &ok, func() error {
-			return db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM observation_publications WHERE batch=? AND kind='fabric')", batch).Scan(&ok)
-		})
+	err := r.readObservationID(ctx, batch, func(db *sql.DB) error {
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM observation_publications WHERE batch=? AND kind='fabric')", batch).Scan(&ok); err != nil {
+			return fmt.Errorf("bootstrap: check batch fabric sources: %w", err)
+		}
+		return nil
+	}, func(snaps []overlay.Snapshot) error {
+		ok = slices.ContainsFunc(snaps, func(s overlay.Snapshot) bool { return s.Kind == overlay.Fabric })
+		return nil
 	})
 	return ok, err
 }
@@ -226,10 +230,39 @@ func (r *Resources) HasFabric(ctx context.Context, batch string) (bool, error) {
 // EVPNBindings reads filtered fabric evidence from a fixed publication.
 func (r *Resources) EVPNBindings(ctx context.Context, batch string, sc overlay.Scope, ip netip.Addr, mac swtele.MAC) ([]overlay.Binding, error) {
 	var out []overlay.Binding
-	err := sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
-		return withPublications(ctx, db, &out, func() error { var err error; out, err = readEVPNBindings(ctx, db, batch, sc, ip, mac); return err })
+	err := r.readObservationID(ctx, batch, func(db *sql.DB) error {
+		var err error
+		out, err = readEVPNBindings(ctx, db, batch, sc, ip, mac)
+		return err
+	}, func(snaps []overlay.Snapshot) error {
+		out = frozenEVPNBindings(snaps, sc, ip, mac)
+		return nil
 	})
 	return out, err
+}
+
+// frozenEVPNBindings matches the indexed query's source order, raw producer
+// rows and routing-domain filters. The decoded sidecar belongs to this read.
+func frozenEVPNBindings(snaps []overlay.Snapshot, sc overlay.Scope, ip netip.Addr, mac swtele.MAC) []overlay.Binding {
+	slices.SortFunc(snaps, func(a, b overlay.Snapshot) int { return cmp.Compare(a.Origin, b.Origin) })
+	ip = ip.Unmap()
+	macText := mac.String()
+	out := []overlay.Binding{}
+	for _, s := range snaps {
+		if s.Kind != overlay.Fabric || sc.Origin != "" && sc.Origin != s.Origin {
+			continue
+		}
+		for _, b := range s.Bindings {
+			if sc.VRF != "" && sc.VRF != b.VRF || sc.VNI != 0 && sc.VNI != b.VNI || sc.VLAN != 0 && sc.VLAN != b.VLAN {
+				continue
+			}
+			if ip.IsValid() && ip != b.IP.Unmap() || !mac.IsZero() && b.MAC != macText {
+				continue
+			}
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 // readEVPNBindings returns every recorded producer row in the selected fabric and

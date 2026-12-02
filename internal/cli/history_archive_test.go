@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +63,28 @@ func TestHistoryArchiveCommands(t *testing.T) {
 		}
 	}
 	checkFacts()
+	var evpn []overlay.Binding
+	checkEVPN := func() {
+		t.Helper()
+		l.run(t, 0, &evpn, "ledger", "evpn", "--at", at.Format(time.RFC3339), "--fabric", "lab", "--vrf", "blue", "--ip", ip.String(), "--mac", hw.String(), "--vni", "5027")
+		if len(evpn) != 1 || evpn[0].IP != ip || evpn[0].MAC != hw.String() {
+			t.Fatalf("EVPN: %+v", evpn)
+		}
+	}
+	checkEVPN()
+	dir := filepath.Join(l.store.Root(), "ledger", ids[0])
+	sidecar := filepath.Join(dir, "external.json")
+	if err := os.Rename(sidecar, sidecar+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := Run(t.Context(), []string{"ledger", "evpn", "--batch", ids[0], "--json"}, Env{Home: l.home, Stdout: &stdout, Stderr: &stderr})
+	if code == 0 || !strings.Contains(stdout.String()+stderr.String(), "external observation evidence unavailable") {
+		t.Fatalf("missing sidecar returned a definitive answer: exit %d, %s %s", code, &stdout, &stderr)
+	}
+	if err := os.Rename(sidecar+".saved", sidecar); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat(filepath.Join(l.store.Root(), "swtele.db")); !os.IsNotExist(err) {
 		t.Fatalf("query created a database: %v", err)
 	}
@@ -84,10 +108,13 @@ func TestHistoryArchiveCommands(t *testing.T) {
 	if len(risks) != 1 || risks[0].Policy == "" || risks[0].PolicySource != "publication" || risks[0].Scope != "observed" {
 		t.Fatalf("risk rows %+v", risks)
 	}
-	var evpn []overlay.Binding
-	l.run(t, 0, &evpn, "ledger", "evpn", "--at", at.Format(time.RFC3339), "--fabric", "lab", "--vrf", "blue", "--ip", ip.String(), "--vni", "5027")
-	if len(evpn) != 1 || evpn[0].IP != ip || evpn[0].MAC != hw.String() {
-		t.Fatalf("EVPN: %+v", evpn)
+	rotated := filepath.Join(l.store.Root(), "ledger", ".rotated")
+	if err := os.Rename(dir, rotated); err != nil {
+		t.Fatal(err)
+	}
+	checkEVPN()
+	if err := os.Rename(rotated, dir); err != nil {
+		t.Fatal(err)
 	}
 	l.run(t, 0, &evpn, "ledger", "evpn", "--batch", ids[1])
 	if len(evpn) != 0 {

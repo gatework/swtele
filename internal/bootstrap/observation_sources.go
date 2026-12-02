@@ -106,14 +106,45 @@ func (r *Resources) ReadObservationBatch(ctx context.Context, m ledger.Manifest,
 		}
 		return indexed(db)
 	})
-	if err != nil || complete {
-		return err
+	if err == nil && complete {
+		return nil
 	}
-	sources, err := r.frozenSources(ctx, m)
-	if err != nil {
-		return fmt.Errorf("bootstrap: batch %s external observation evidence unavailable: %w", m.Batch, err)
+	if ctx.Err() != nil {
+		return fmt.Errorf("bootstrap: read external observations: %w", ctx.Err())
+	}
+	sources, readErr := r.frozenSources(ctx, m)
+	if readErr != nil {
+		return fmt.Errorf("bootstrap: batch %s external observation evidence unavailable: %w", m.Batch, errors.Join(err, readErr))
 	}
 	return frozen(sources)
+}
+
+// readObservationID resolves the authoritative manifest when the caller has only
+// the selected publication ID. A rotated file can still have a retained manifest.
+func (r *Resources) readObservationID(ctx context.Context, batch string, indexed func(*sql.DB) error, frozen func([]overlay.Snapshot) error) error {
+	if batch == "" {
+		return frozen(nil)
+	}
+	m, err := r.App.Ledgers.Manifest(ctx, batch)
+	if errors.Is(err, ledger.ErrNoBatch) {
+		points, err := sqlite.BatchPoints(ctx, r.Data)
+		if err != nil {
+			return err
+		}
+		p, ok := points[batch]
+		if !ok {
+			return fmt.Errorf("%w: %s", ledger.ErrNoBatch, batch)
+		}
+		archived, err := sqlite.LoadBatchManifest(ctx, r.Data, p)
+		if err != nil {
+			return err
+		}
+		return r.ReadObservationBatch(ctx, archived, indexed, frozen)
+	}
+	if err != nil {
+		return err
+	}
+	return r.ReadObservationBatch(ctx, m, indexed, frozen)
 }
 
 func (r *Resources) frozenSources(ctx context.Context, m ledger.Manifest) ([]overlay.Snapshot, error) {
