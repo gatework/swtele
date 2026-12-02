@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,7 +14,10 @@ import (
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/query"
+	"github.com/gatework/swtele/topology"
 )
+
+const portStatuses = "up、down、admin-down、standby、testing、monitoring、unknown、err-disabled、stp-down"
 
 // portFilters are the scenario filters of the port and errors commands.
 type portFilters struct {
@@ -27,7 +31,7 @@ type portFilters struct {
 func (f *portFilters) add(cmd *cobra.Command) {
 	fl := cmd.Flags()
 	fl.StringVar(&f.port, "port", "", flagPort)
-	fl.StringVar(&f.status, "status", "", flagStatus)
+	fl.StringVar(&f.status, "status", "", flagStatus+"、standby、testing、monitoring、unknown")
 	fl.StringVar(&f.idle, "idle", "", flagIdle)
 	fl.StringVar(&f.flapping, "flapping", "", flagFlapping)
 	fl.StringVar(&f.speedBelow, "speed-below", "", flagSpeedBelow)
@@ -47,16 +51,55 @@ func (f *portFilters) add(cmd *cobra.Command) {
 	fl.StringVar(&f.kind, "kind", "", flagKind)
 }
 
+// portStateText distinguishes observed operating modes from a missing state.
+func portStateText(i *swtele.Interface, cfg *swtele.PortConfig) string {
+	if i.Disabled(cfg) {
+		return stateText(i, cfg)
+	}
+	switch i.Oper {
+	case swtele.StateStandby:
+		return "备用"
+	case swtele.StateTesting:
+		return "测试中"
+	case swtele.StateMonitoring:
+		return "镜像监控"
+	case swtele.StateUp, swtele.StateDown:
+		return stateText(i, cfg)
+	case swtele.StateUnknown:
+		return "未知"
+	}
+	return string(i.Oper)
+}
+
+func (f *portFilters) validate() error {
+	for _, opt := range []struct {
+		value, key string
+		allowed    []string
+	}{
+		{f.kind, "kind", []string{"crc", "giants", "runts", "discards", "pause"}},
+		{f.mode, "mode", []string{"access", "trunk", "hybrid", "routed"}},
+		{f.role, "role", []string{"edge", "infra", "stack", "unused", "unknown"}},
+	} {
+		if opt.value != "" && !slices.Contains(opt.allowed, opt.value) {
+			return invalid("无效的 --%s %q（可选 %s）", opt.key, opt.value, strings.Join(opt.allowed, "、"))
+		}
+	}
+	return nil
+}
+
 // predicate builds the conjunction of the given filters.
 func (f *portFilters) predicate(cmd *cobra.Command) (query.Port, error) {
+	if err := f.validate(); err != nil {
+		return nil, err
+	}
 	var ps []query.Port
 	if f.port != "" {
 		k := swtele.InterfaceKey(f.port)
 		ps = append(ps, func(r query.PortRow) bool { return r.Port.Key() == k })
 	}
 	if f.status != "" {
-		if !slices.Contains([]string{"up", "down", "admin-down", "err-disabled", "stp-down"}, f.status) {
-			return nil, invalid("无效的状态 %q（可选 up、down、admin-down、err-disabled、stp-down）", f.status)
+		if !slices.Contains(strings.Split(portStatuses, "、"), f.status) {
+			return nil, invalid("无效的状态 %q（可选 %s）", f.status, portStatuses)
 		}
 		ps = append(ps, query.Status(f.status))
 	}
@@ -90,11 +133,11 @@ func (f *portFilters) predicate(cmd *cobra.Command) (query.Port, error) {
 	add(f.role != "", query.Role(f.role))
 	add(f.desc != "", query.Desc(f.desc))
 	add(f.vlan > 0, query.VLAN(f.vlan))
-	add(f.macsAbove > 0, query.MACsAbove(f.macsAbove))
+	add(cmd.Flags().Changed("macs-above"), query.MACsAbove(f.macsAbove))
 	add(cmd.Flags().Changed("util-above"), query.UtilAbove(f.utilAbove))
 	add(cmd.Flags().Changed("rate-above"), query.RateAbove(f.rateAbove))
 	add(f.errors, query.Errors())
-	add(f.growing, query.Growing())
+	add(f.growing, func(r query.PortRow) bool { n, ok := query.KindGrowth(r, f.kind); return ok && n > 0 })
 	add(f.halfDuplex, query.HalfDuplex())
 	add(f.noDesc, query.NoDesc())
 	add(f.descMismatch, query.DescMismatch())
@@ -114,17 +157,17 @@ func (a *app) portCmd() *cobra.Command {
 			"  swtele port --role edge --macs-above 5 # 疑似私接交换机的接入口\n" +
 			"  swtele port --no-desc                  # up 但缺描述的端口",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := a.session(cmd, args, f.growing || f.port != "")
+			pred, err := f.predicate(cmd)
 			if err != nil {
 				return err
 			}
-			pred, err := f.predicate(cmd)
+			s, err := a.session(cmd, args, f.growing || f.port != "")
 			if err != nil {
 				return err
 			}
 			all := s.q.Ports(s.devs)
 			rows := query.Filter(all, pred)
-			if f.port != "" && len(rows) == 1 && !a.json {
+			if f.port != "" && len(rows) == 1 && a.human(&o) && o.sort == "" && !cmd.Flags().Changed("limit") {
 				return a.printPort(cmd, s, rows[0])
 			}
 			t := &report.Table{Columns: []string{"设备", "端口", "状态", "速率", "模式", "VLAN", "描述", "聚合", "角色", "邻居", "终端", "CRC"}}
@@ -134,10 +177,10 @@ func (a *app) portCmd() *cobra.Command {
 				if i.Switching != nil {
 					mode = dash(modeText[i.Switching.Mode])
 				}
-				t.Add(r.Device.Name(), i.Name, stateText(i, r.Config), speed(i.Speed), mode, vlanText(i), dash(i.Desc), dash(i.Aggregate),
+				t.Add(r.Device.Name(), i.Name, portStateText(i, r.Config), speed(i.Speed), mode, vlanText(i), dash(i.Desc), dash(i.Aggregate),
 					dash(roleText[r.Role]), peerText(r.Peer, r.HasPeer), strconv.Itoa(r.MACs), count(i.Counters.CRC))
 			}
-			return emitRows(a, &o, "端口台账", t, rows, matched(len(rows), len(all), "个端口"), s.dataNote())
+			return emitProjected(a, &o, "端口台账", t, rows, summarizePort, matched(len(rows), len(all), "个端口"), s.dataNote())
 		},
 	}
 	f.add(cmd)
@@ -148,7 +191,7 @@ func (a *app) portCmd() *cobra.Command {
 // printPort is the detail view of one port.
 func (a *app) printPort(cmd *cobra.Command, s *session, r query.PortRow) error {
 	w, d, i := a.out(), r.Device, r.Port
-	fmt.Fprintf(w, "%s %s：%s，速率 %s %s，MTU %s\n", d.Name(), i.Name, stateText(i, r.Config), speed(i.Speed), dash(duplexText[i.Duplex]), dash(optInt(i.MTU)))
+	fmt.Fprintf(w, "%s %s：%s，速率 %s %s，MTU %s\n", d.Name(), i.Name, portStateText(i, r.Config), speed(i.Speed), dash(duplexText[i.Duplex]), dash(optInt(i.MTU)))
 	fmt.Fprintf(w, "描述：%s\n", dash(i.Desc))
 	fmt.Fprintf(w, "类型：%s，介质 %s，MAC %s，拓扑角色 %s", dash(kindText[i.Kind]), dash(i.Media), dash(i.MAC.String()), dash(roleText[r.Role]))
 	if i.Aggregate != "" {
@@ -271,12 +314,12 @@ func (a *app) errorsCmd() *cobra.Command {
 			"  swtele errors --growing             # 较上一批次仍在增长\n" +
 			"  swtele errors role=core --kind crc  # 核心设备的 CRC",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := a.session(cmd, args, true)
+			f.errors = f.kind == "" && !f.growing
+			pred, err := f.predicate(cmd)
 			if err != nil {
 				return err
 			}
-			f.errors = f.kind == "" && !f.growing
-			pred, err := f.predicate(cmd)
+			s, err := a.session(cmd, args, true)
 			if err != nil {
 				return err
 			}
@@ -285,25 +328,29 @@ func (a *app) errorsCmd() *cobra.Command {
 			// Up ports first: errors on a dead port are history; then the
 			// growing ones, then the worst share of errored packets.
 			slices.SortStableFunc(rows, func(x, y query.PortRow) int {
-				gx, _ := query.Growth(x)
-				gy, _ := query.Growth(y)
+				gx, _ := query.KindGrowth(x, f.kind)
+				gy, _ := query.KindGrowth(y, f.kind)
 				return cmp.Or(cmp.Compare(boolRank(y.Port.Up()), boolRank(x.Port.Up())), cmp.Compare(gy, gx),
 					cmp.Compare(y.Port.Counters.InboundErrorRate().Or(-1), x.Port.Counters.InboundErrorRate().Or(-1)))
 			})
+			if f.kind != "" {
+				return a.emitCounterKind(&o, s, rows, f.kind, len(all))
+			}
+
 			t := &report.Table{Columns: []string{"设备", "端口", "状态", "CRC", "输入错误", "入包", "错误率", "较上批增长", "描述", "邻居"}}
 			for _, r := range rows {
 				i, grow := r.Port, "-"
 				if g, ok := query.Growth(r); ok {
 					grow = strconv.FormatUint(g, 10)
 				}
-				t.Add(r.Device.Name(), i.Name, stateText(i, r.Config), count(i.Counters.CRC), count(i.Counters.In.Errors), count(i.Counters.In.Packets),
+				t.Add(r.Device.Name(), i.Name, portStateText(i, r.Config), count(i.Counters.CRC), count(i.Counters.In.Errors), count(i.Counters.In.Packets),
 					rateText(i.Counters.InboundErrorRate()), grow, dash(i.Desc), peerText(r.Peer, r.HasPeer))
 			}
 			notes := []string{matched(len(rows), len(all), "个端口"), s.dataNote()}
 			if s.v.Prev == nil {
 				notes = append(notes, "提示：没有上一批次，无法判断错包是否仍在增长")
 			}
-			return emitRows(a, &o, "错包端口", t, rows, notes...)
+			return emitProjected(a, &o, "错包端口", t, rows, summarizePort, notes...)
 		},
 	}
 	f.add(cmd)
@@ -316,4 +363,83 @@ func boolRank(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+var counterNames = map[string]string{"crc": "CRC", "giants": "超长帧", "runts": "短帧", "in_discards": "入向丢弃", "out_discards": "出向丢弃", "in_pause": "入向暂停帧", "out_pause": "出向暂停帧"}
+
+func (a *app) emitCounterKind(o *outFlags, s *session, rows []query.PortRow, kind string, total int) error {
+	t := &report.Table{Columns: []string{"设备", "端口", "状态"}}
+	for _, name := range query.CounterNames(kind) {
+		label := counterNames[name]
+		t.Columns = append(t.Columns, label, label+"增长")
+	}
+	for _, r := range rows {
+		cells := []string{r.Device.Name(), r.Port.Name, portStateText(r.Port, r.Config)}
+		for _, v := range query.ReadCounters(r, kind) {
+			delta := count(v.Delta)
+			if v.Reset {
+				delta = "计数清零或重启"
+			}
+			cells = append(cells, count(v.Total), delta)
+		}
+		t.Add(cells...)
+	}
+	notes := []string{matched(len(rows), total, "个端口"), s.dataNote()}
+	if s.v.Prev == nil {
+		notes = append(notes, "提示：没有上一批次，无法判断计数是否仍在增长")
+	}
+	type entry struct {
+		portSummary
+		Counters []query.CounterReading `json:"counters"`
+	}
+	return emitProjected(a, o, "端口计数", t, rows, func(r query.PortRow) entry {
+		return entry{summarizePort(r), query.ReadCounters(r, kind)}
+	}, notes...)
+}
+
+type portEnd struct {
+	Device string     `json:"device"`
+	Port   string     `json:"port"`
+	Mgmt   netip.Addr `json:"mgmt,omitzero"`
+}
+
+func observedEnd(e topology.End) portEnd {
+	p := portEnd{Device: e.Name, Port: e.Port}
+	if e.Device != nil {
+		p.Device = e.Device.Name()
+		p.Mgmt = e.Device.Identity.Mgmt
+	}
+	return p
+}
+
+type portSummary struct {
+	portEnd
+	Oper      swtele.State       `json:"oper,omitempty"`
+	Admin     swtele.State       `json:"admin,omitempty"`
+	Speed     swtele.Opt[uint64] `json:"speed_bps"`
+	Desc      string             `json:"description,omitempty"`
+	Aggregate string             `json:"aggregate,omitempty"`
+	Switching *swtele.Switchport `json:"switching,omitempty"`
+	Role      topology.Role      `json:"role"`
+	Peer      *portEnd           `json:"peer,omitempty"`
+	MACs      int                `json:"macs"`
+	CRC       swtele.Opt[uint64] `json:"crc"`
+	Errors    swtele.Opt[uint64] `json:"input_errors"`
+	Packets   swtele.Opt[uint64] `json:"input_packets"`
+	Growth    swtele.Opt[uint64] `json:"error_growth"`
+}
+
+func summarizePort(r query.PortRow) portSummary {
+	i := r.Port
+	s := portSummary{
+		portEnd: portEnd{r.Device.Name(), i.Name, r.Device.Identity.Mgmt},
+		Oper:    i.Oper, Admin: i.Admin, Speed: i.Speed, Desc: i.Desc, Aggregate: i.Aggregate, Switching: i.Switching,
+		Role: r.Role, MACs: r.MACs, CRC: i.Counters.CRC, Errors: i.Counters.In.Errors,
+		Packets: i.Counters.In.Packets, Growth: observed(query.Growth(r)),
+	}
+	if r.HasPeer {
+		p := observedEnd(r.Peer)
+		s.Peer = &p
+	}
+	return s
 }

@@ -132,4 +132,29 @@ func TestDiscover(t *testing.T) {
 	if len(got) != 1 || got[0].Name != "edge-9" || got[0].Platform != "h3c" || len(got[0].SeenBy) != 2 || got[0].Mgmt.String() != "192.0.2.9" {
 		t.Errorf("discover %+v", got)
 	}
+
+	other := swtele.New(device.Device{Name: "other", Mgmt: netip.MustParseAddr("192.0.2.2")}, d.Observed)
+	second := d.Neighbors[0]
+	second.MgmtAddr = netip.MustParseAddr("192.0.2.10")
+	other.Neighbors = []swtele.Neighbor{second}
+	l = ledger.New("two", d.Observed, []*swtele.Device{other, d})
+	// Restrict only the evidence displayed, never the address-ownership check.
+	scoped := topology.Build(l).DiscoverFrom(l, []*swtele.Device{d})
+	if len(scoped) != 2 {
+		t.Fatalf("ambiguous short name attributed to an address: %+v", scoped)
+	}
+	for _, c := range scoped {
+		if len(c.SeenBy) != 1 || c.SeenBy[0].Device != d || c.Mgmt == second.MgmtAddr ||
+			c.Mgmt.IsValid() != (c.SeenBy[0].Port == "XGE1/0/1") {
+			t.Fatalf("observer or address mismatch: %+v", c)
+		}
+	}
+	d.Neighbors[0].System = "edge-9.example"
+	d.Neighbors[1].System = "edge-9.other"
+	d.Neighbors = append(d.Neighbors, d.Neighbors[0])
+	l = ledger.New("fqdn", d.Observed, []*swtele.Device{d})
+	scoped = topology.Build(l).Discover(l)
+	if len(scoped) != 2 || len(scoped[0].SeenBy) != 1 || len(scoped[1].SeenBy) != 1 {
+		t.Fatalf("distinct domains or duplicate advertisements: %+v", scoped)
+	}
 }

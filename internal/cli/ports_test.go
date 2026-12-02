@@ -18,13 +18,14 @@ import (
 	"github.com/gatework/swtele/capacity"
 	"github.com/gatework/swtele/internal/cli"
 	"github.com/gatework/swtele/metrics"
+	"github.com/gatework/swtele/query"
 )
 
 const firstCRC uint64 = 1 << 55
 
 func portDevice(at, sample time.Time, renewed bool) *swtele.Device {
 	d := swtele.New(device.Device{Name: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
-	for _, dim := range []evidence.Dimension{swtele.DimInterfaces, swtele.DimCounters, swtele.DimRates, swtele.DimFlap} {
+	for _, dim := range []evidence.Dimension{swtele.DimInterfaces, swtele.DimCounters, swtele.DimRates, swtele.DimFlap, swtele.DimOptics, swtele.DimOpticsInv} {
 		d.Observe(dim, evidence.StatusComplete)
 		d.Collect(dim, sample)
 	}
@@ -40,9 +41,13 @@ func portDevice(at, sample time.Time, renewed bool) *swtele.Device {
 	one.Counters.CRC, one.Rates.OutBps = swtele.Some(firstCRC), swtele.Some(900.)
 	one.Counters.In.Packets = swtele.Some[uint64](1e9)
 	three.Counters.CRC, three.Rates.InBps = swtele.Some[uint64](30), swtele.Some(0.)
+	two.Counters.Out.Discards = swtele.Some[uint64](10)
+	one.Counters.Out.Discards = swtele.Some[uint64](9)
+	one.Optics = &swtele.Transceiver{Present: true, Lanes: []swtele.Lane{{RxPower: swtele.Reading{Value: swtele.Some(-8.), Th: swtele.Thresholds{LowWarn: swtele.Some(-12.)}}}}}
 	four.Oper, four.Flap.Never = swtele.StateDown, true
 	d.Config = &swtele.DeviceConfig{Ports: map[string]*swtele.PortConfig{four.Name: {Shutdown: swtele.Some(true)}}}
 	if renewed {
+		two.Counters.Out.Discards = swtele.Some[uint64](17)
 		one.Counters.CRC, one.Counters.In.Packets = swtele.Some(firstCRC+17), swtele.Some[uint64](1e9+1e3)
 		two.Counters.CRC = swtele.Some[uint64](7)
 		three.Counters.CRC = swtele.Some[uint64](0)
@@ -103,10 +108,51 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 		if err := json.Unmarshal([]byte(run(args...)), &doc); err != nil {
 			return err
 		}
-		if want := "swtele." + args[0] + ".v1"; doc.Schema != want {
+		version := ".v1"
+		switch args[0] {
+		case "port", "errors", "optics":
+			version = ".v2"
+		}
+		if want := "swtele." + args[0] + version; doc.Schema != want {
 			t.Fatalf("schema = %q, want %q", doc.Schema, want)
 		}
 		return json.Unmarshal(doc.Result, target)
+	}
+	var ports []struct {
+		Device, Port string
+		CRC          uint64
+	}
+	if err := readResult(&ports, "port", "--sort", "CRC", "--desc-order", "--limit", "1", "--format", "json"); err != nil || len(ports) != 1 || ports[0].Port != "GE1/0/1" || ports[0].CRC != 36028797018963985 {
+		t.Fatalf("sorted JSON port = %+v, %v", ports, err)
+	}
+	single, err := csv.NewReader(strings.NewReader(run("port", "--port", "GE1/0/1", "--format", "csv"))).ReadAll()
+	if err != nil || len(single) != 2 || single[1][1] != "GE1/0/1" {
+		t.Fatalf("single port CSV = %v, %v", single, err)
+	}
+	counterRows, err := csv.NewReader(strings.NewReader(run("errors", "--kind", "discards", "--growing", "--format", "csv"))).ReadAll()
+	if err != nil || len(counterRows) != 2 || counterRows[1][1] != "GE1/0/2" || counterRows[0][5] != "出向丢弃" || counterRows[1][5] != "17" || counterRows[1][6] != "7" {
+		t.Fatalf("discard growth: %v, %v", counterRows, err)
+	}
+	var directional []struct {
+		Port     string
+		Counters []query.CounterReading
+	}
+	if err := readResult(&directional, "errors", "--kind", "discards", "--growing", "--json"); err != nil || len(directional) != 1 || directional[0].Port != "GE1/0/2" || len(directional[0].Counters) != 2 {
+		t.Fatalf("directional growth: %+v, %v", directional, err)
+	}
+	in, out := directional[0].Counters[0], directional[0].Counters[1]
+	if in.Name != "in_discards" || in.Total.OK || in.Delta.OK || out.Name != "out_discards" || out.Total != swtele.Some[uint64](17) || out.Delta != swtele.Some[uint64](7) {
+		t.Fatalf("discard observations: in=%+v out=%+v", in, out)
+	}
+	if text := run("optics", "--abnormal", "--abnormal-margin", "5"); !strings.Contains(text, "收光余量不足") || !strings.Contains(text, "异常 1") {
+		t.Fatalf("optical margin: %s", text)
+	}
+	var modules []struct{ Issues []struct{ What string } }
+	if err := readResult(&modules, "optics", "--abnormal", "--abnormal-margin", "5", "--json"); err != nil || len(modules) != 1 || len(modules[0].Issues) != 1 || modules[0].Issues[0].What != "margin" {
+		t.Fatalf("optical issues: %+v, %v", modules, err)
+	}
+	if err := readResult(&modules, "optics", "--margin-below", "0", "--json"); err != nil || len(modules) != 0 {
+		t.Fatalf("zero optical margin: %+v, %v", modules, err)
 	}
 	var capRows []capacity.Summary
 	if err := readResult(&capRows, "capacity", "--json"); err != nil || len(capRows) != 1 ||
@@ -140,5 +186,21 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 	}
 	if p := trend("GE1/0/3", "util"); len(p) != 2 || p[1].Value.String() != "0" || len(trend("GE1/0/2", "util")) != 0 {
 		t.Fatalf("zero and missing rates = %+v", p)
+	}
+}
+
+func TestPortAndOpticFiltersRejectInvalidBounds(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{
+		{"optics", "--abnormal-margin", "NaN"}, {"optics", "--margin-below", "-Inf"},
+		{"optics", "--abnormal-spread", "-1"}, {"errors", "--kind", "bad"},
+		{"port", "--macs-above", "-1"}, {"port", "--vlan", "4095"},
+		{"port", "--rate-above", "+Inf"}, {"port", "--util-above", "101"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := cli.Run(t.Context(), args, cli.Env{Home: t.TempDir(), Stdout: &stdout, Stderr: &stderr})
+		if code != cli.ExitUsage || stdout.Len() != 0 || !strings.Contains(stderr.String(), args[1]) {
+			t.Errorf("%v: exit %d, stdout=%q stderr=%q", args, code, &stdout, &stderr)
+		}
 	}
 }
