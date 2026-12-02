@@ -166,3 +166,39 @@ func TestEqualTimestampBatches(t *testing.T) {
 		t.Fatalf("empty batch leaked %+v %v", ss, err)
 	}
 }
+
+func TestSourceSetCommitsTogether(t *testing.T) {
+	t.Parallel()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "observations.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := t.Context()
+	if err := observations.Init(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	wlan := overlay.Snapshot{Kind: overlay.Wireless, Origin: "wlan", At: at}
+	dc := overlay.Snapshot{Kind: overlay.Fabric, Origin: "dc", At: at}
+	if err := observations.SaveBatch(ctx, db, "batch", at, wlan); err != nil {
+		t.Fatal(err)
+	}
+	conflict := wlan
+	conflict.At = at.Add(time.Hour)
+	if err := observations.SaveBatchSources(ctx, db, "batch", at, []overlay.Snapshot{dc, conflict}); err == nil {
+		t.Fatal("conflicting source replaced an immutable binding")
+	}
+	ss, err := observations.Batch(ctx, db, "batch")
+	if err != nil || len(ss) != 1 || ss[0].Origin != wlan.Origin || !ss[0].At.Equal(at) {
+		t.Fatalf("failed transaction left a partial batch: %+v %v", ss, err)
+	}
+	for range 2 {
+		if err := observations.SaveBatchSources(ctx, db, "batch", at, []overlay.Snapshot{dc, wlan}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := observations.SaveBatchSources(ctx, db, "batch", at, []overlay.Snapshot{dc}); err == nil {
+		t.Fatal("accepted a different source set for a bound batch")
+	}
+}

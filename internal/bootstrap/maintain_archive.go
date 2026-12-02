@@ -281,10 +281,5 @@ func (r *Resources) restoreArchiveSources(ctx context.Context, m ledger.Manifest
 	if err := observations.Init(ctx, db); err != nil {
 		return err
 	}
-	for _, snap := range snapshots {
-		if err := observations.SaveBatch(ctx, db, m.Batch, m.At, snap); err != nil {
-			return err
-		}
-	}
-	return nil
+	return observations.SaveBatchSources(ctx, db, m.Batch, m.At, snapshots)
 }
