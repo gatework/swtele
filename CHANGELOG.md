@@ -8,6 +8,7 @@
 - `report --export` 可同时保存 JSON、Markdown 或文本报表。`collect --max-age` 可复用有效期内的完整证据，`--quiet` 隐藏成功提示，查询时加 `--verbose` 可列出实际刷新的设备。
 - `inventory show` 显示 YAML、Netdisco 与手工字段的来源，`inventory update --inherit name,site` 可逐项恢复继承。SQLite 历史查询可只读打开 schema 1 至 4；schema 4 为逐端口原始和日汇总查询建立索引。
 - 设备、端口、光模块、拓扑等列表及风险汇总使用 v2 摘要 JSON。完整设备模型可从 `device --select id=leaf-01 --json` 读取，单条风险用 `risk --detail` 查看。证据不足时健康分为 null，ARP/FDB 查询区分空表、未取得的表和已裁剪的明细。
+- 可按设备和端口查看 ARP/FDB 的上报来源。资产列表按型号、版本或光模块分组输出；无正文的设备命令保留缺证状态，与设备明确报告的空表分别呈现。
 
 ## v0.9.0（2026-12-02）
 
