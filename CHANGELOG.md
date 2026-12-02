@@ -6,6 +6,8 @@
 - 接入路径、手工拓扑、资产及风险历史保留批次、设备身份与观测时间。可将 Fabric 与 Wireless 的观测固定到台账批次，按原证据复盘。
 - 查询先筛选、排序和限额，再输出 JSON、CSV 或文本。按单台设备查看趋势时，可直接读取所选设备的指标片段。
 - `report --export` 可同时保存 JSON、Markdown 或文本报表。`collect --max-age` 可复用有效期内的完整证据，`--quiet` 隐藏成功提示，查询时加 `--verbose` 可列出实际刷新的设备。
+- `inventory show` 显示 YAML、Netdisco 与手工字段的来源，`inventory update --inherit name,site` 可逐项恢复继承。SQLite 历史查询可只读打开 schema 1 至 4；schema 4 为逐端口原始和日汇总查询建立索引。
+- 设备、端口、光模块、拓扑等列表及风险汇总使用 v2 摘要 JSON。完整设备模型可从 `device --select id=leaf-01 --json` 读取，单条风险用 `risk --detail` 查看。证据不足时健康分为 null，ARP/FDB 查询区分空表、未取得的表和已裁剪的明细。
 
 ## v0.9.0（2026-12-02）
 
