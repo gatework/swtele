@@ -36,24 +36,19 @@ func (a *app) topologyCmd() *cobra.Command {
 			devs := expand(s, hops)
 			var ps []query.Link
 			if state != "" {
-				if !slices.Contains([]string{"one-way", "shared", "unmanaged", "confirmed"}, state) {
-					return invalid("无效的链路状态 %q（可选 confirmed、one-way、shared、unmanaged）", state)
+				if !slices.Contains([]string{"one-way", "shared", "unmanaged", "confirmed", "unobserved"}, state) {
+					return invalid("无效的链路状态 %q（可选 confirmed、one-way、shared、unmanaged、unobserved）", state)
 				}
 				ps = append(ps, query.LinkState(state))
+			}
+			if mismatch != "" && mismatchNames[mismatch] == "" {
+				return invalid("无效的 --mismatch %q（可选 speed、duplex、mtu、pvid、vlans）", mismatch)
 			}
 			if mismatch != "" || anyMismatch {
 				ps = append(ps, query.Mismatch(mismatch))
 			}
 			all := s.q.Links(devs)
 			rows := query.Filter(all, query.All(ps...))
-			switch a.outputFormat(o.format) {
-			case "mermaid":
-				fmt.Fprint(a.out(), mermaid(rows))
-				return nil
-			case "dot":
-				fmt.Fprint(a.out(), dot(rows))
-				return nil
-			}
 			t := &report.Table{Columns: []string{"本端", "端口", "对端", "对端端口", "状态", "速率", "不一致"}}
 			stats := map[topology.State]int{}
 			for _, r := range rows {
@@ -67,6 +62,18 @@ func (a *app) topologyCmd() *cobra.Command {
 					diff = append(diff, mismatchNames[m])
 				}
 				t.Add(r.Link.A.Device.Name(), r.Link.A.Port, peerName(r.Link.B), dash(r.Link.B.Port), linkText[r.Link.State], sp, dash(strings.Join(diff, "、")))
+			}
+			if format := a.outputFormat(o.format); format == "dot" || format == "mermaid" {
+				shown, err := selectedRows(&o, t, rows)
+				if err != nil {
+					return err
+				}
+				render := mermaid
+				if format == "dot" {
+					render = dot
+				}
+				_, err = fmt.Fprint(a.out(), render(shown))
+				return err
 			}
 			return emitRows(a, &o, "拓扑", t, rows,
 				fmt.Sprintf("%s：双向确认 %d，单向 %d，共享网段 %d，非受管邻居 %d，对端未观测 %d", matched(len(rows), len(all), "条链路"),
@@ -183,10 +190,6 @@ func (a *app) discoverCmd() *cobra.Command {
 					rows = append(rows, c)
 				}
 			}
-			if a.outputFormat(o.format) == "yaml" {
-				fmt.Fprint(a.out(), inventoryYAML(rows))
-				return nil
-			}
 			t := &report.Table{Columns: []string{"名称", "管理地址", "推断平台", "型号", "见于", "端口数"}}
 			for _, c := range rows {
 				mgmt := "-"
@@ -195,6 +198,14 @@ func (a *app) discoverCmd() *cobra.Command {
 				}
 				first := c.SeenBy[0]
 				t.Add(c.Name, mgmt, dash(c.Platform), dash(c.Model), first.Device.Name()+" "+first.Port, fmt.Sprint(len(c.SeenBy)))
+			}
+			if a.outputFormat(o.format) == "yaml" {
+				shown, err := selectedRows(&o, t, rows)
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprint(a.out(), inventoryYAML(shown))
+				return err
 			}
 			return emitRows(a, &o, "待纳管设备", t, rows, fmt.Sprintf("共 %d 台；--format yaml 输出清单片段（无管理地址的以注释列出）", len(rows)), s.dataNote())
 		},
