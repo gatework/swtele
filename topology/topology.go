@@ -310,6 +310,11 @@ func (g *Graph) Peer(d *swtele.Device, port string) (End, bool) {
 	return link.A, true
 }
 
+// Connected reports reachability through reciprocal neighbor links.
+func (g *Graph) Connected(a, b *swtele.Device) bool {
+	return a != nil && b != nil && (a == b || g.components[a] != 0 && g.components[a] == g.components[b])
+}
+
 // Only ports with multiple advertisements need their remote systems
 // compared; most ports on an access switch have a single neighbor.
 func (g *Graph) addNeighbors(l *ledger.Ledger, d *swtele.Device, observations map[[2]portKey]int) {
@@ -469,11 +474,6 @@ func (g *Graph) add(d *swtele.Device, n swtele.Neighbor, remote *swtele.Device, 
 	}
 	observations[key] = len(g.Links)
 	g.Links = append(g.Links, link)
-}
-
-// Connected reports reachability through reciprocal neighbor links.
-func (g *Graph) Connected(a, b *swtele.Device) bool {
-	return a != nil && b != nil && (a == b || g.components[a] != 0 && g.components[a] == g.components[b])
 }
 
 func (g *Graph) connectedComponents(devices []*swtele.Device) map[*swtele.Device]int {

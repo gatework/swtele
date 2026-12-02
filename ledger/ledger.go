@@ -265,6 +265,32 @@ func (l *Ledger) Select(sel device.Selector) []*swtele.Device {
 	return out
 }
 
+// Owners returns every device claiming a MAC, including shared gateway addresses.
+func (l *Ledger) Owners(mac swtele.MAC) []*swtele.Device { return l.identities.macs[mac].devices() }
+
+// AddressOwners returns all recorded devices claiming the IP.
+func (l *Ledger) AddressOwners(ip netip.Addr) []*swtele.Device {
+	return l.identities.addresses[ip.Unmap()].devices()
+}
+
+func (c claim) devices() []*swtele.Device {
+	if c.first == nil {
+		return nil
+	}
+	return append([]*swtele.Device{c.first}, c.other...)
+}
+
+// KnownNeighbor identifies an observed or inventoried neighbor outside the
+// current view. A lone shared interface address also precludes claiming an
+// unmanaged access port, but inconsistent identity attributes do not name a peer.
+func (l *Ledger) KnownNeighbor(n swtele.Neighbor) bool {
+	ids := l.identities
+	if l.scope != nil {
+		ids = *l.scope
+	}
+	return ids.remote(n) != nil || n.System == "" && n.ChassisMAC.IsZero() && ids.addresses[n.MgmtAddr.Unmap()].first != nil
+}
+
 func (l *Ledger) findRouters() {
 	for _, d := range l.devices {
 		n := 0
@@ -356,30 +382,4 @@ func (l *Ledger) index(d *swtele.Device) {
 			l.ports[portKey{d, key.port}]++
 		}
 	}
-}
-
-// Owners returns every device claiming a MAC, including shared gateway addresses.
-func (l *Ledger) Owners(mac swtele.MAC) []*swtele.Device { return l.identities.macs[mac].devices() }
-
-// AddressOwners returns all recorded devices claiming the IP.
-func (l *Ledger) AddressOwners(ip netip.Addr) []*swtele.Device {
-	return l.identities.addresses[ip.Unmap()].devices()
-}
-
-func (c claim) devices() []*swtele.Device {
-	if c.first == nil {
-		return nil
-	}
-	return append([]*swtele.Device{c.first}, c.other...)
-}
-
-// KnownNeighbor identifies an observed or inventoried neighbor outside the
-// current view. A lone shared interface address also precludes claiming an
-// unmanaged access port, but inconsistent identity attributes do not name a peer.
-func (l *Ledger) KnownNeighbor(n swtele.Neighbor) bool {
-	ids := l.identities
-	if l.scope != nil {
-		ids = *l.scope
-	}
-	return ids.remote(n) != nil || n.System == "" && n.ChassisMAC.IsZero() && ids.addresses[n.MgmtAddr.Unmap()].first != nil
 }
