@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/batch"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/device"
 
@@ -126,8 +127,8 @@ func (a *app) root() *cobra.Command {
 		if cmd.Flags().Changed("batch") && strings.TrimSpace(a.batch) == "" {
 			return invalid("--batch 需要指定批次 ID，请用 ledger list 查看")
 		}
-		if cmd.Flags().Changed("parallel") && a.parallel <= 0 {
-			return invalid("--parallel 必须大于 0")
+		if cmd.Flags().Changed("parallel") && (a.parallel <= 0 || a.parallel > batch.MaxWorkers) {
+			return invalid("--parallel 必须在 1 到 %d 之间", batch.MaxWorkers)
 		}
 		if cmd.Flags().Changed("fail-on") {
 			if a.failOn == "" {
@@ -183,7 +184,7 @@ func (a *app) cacheCommand(group cachecmd.Factory) *cobra.Command {
 		if profile == nil {
 			return cachecmd.Scope{}, invalid("请使用 --environment 指定设备环境")
 		}
-		sel, err := ncli.DeviceSelector(cmd)
+		sel, err := deviceSelector(cmd)
 		if err != nil {
 			return cachecmd.Scope{}, err
 		}

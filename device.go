@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/gatework/netops/cache"
@@ -96,6 +97,23 @@ func (d *Device) SameInventoryDevice(id device.Device) bool {
 		return false
 	}
 	return cmp.Or(d.Identity.ID, d.Identity.Mgmt.Unmap().String()) == cmp.Or(id.ID, id.Mgmt.Unmap().String())
+}
+
+// PlatformKey identifies equivalent platform names in device filters.
+// Platforms with different transports retain distinct keys even if they share a decoder.
+func PlatformKey(platform string) string {
+	switch strings.ToLower(platform) {
+	case "cisco_nxos", "nxos":
+		return "nxos"
+	case "palo_alto", "panos":
+		return "panos"
+	case "stoneos", "hillstone":
+		return "hillstone"
+	case "radware", "alteon":
+		return "alteon"
+	default:
+		return platform
+	}
 }
 
 // SelectionIdentity fills missing inventory attributes from this device's recorded observations.

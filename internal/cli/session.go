@@ -32,6 +32,11 @@ func selectable(cmd *cobra.Command) *cobra.Command {
 	return cmd
 }
 
+func deviceSelector(cmd *cobra.Command) (device.Selector, error) {
+	sel, err := ncli.DeviceSelector(cmd)
+	return sel.WithPlatformKey(swtele.PlatformKey), err
+}
+
 func selectDevices(cmd *cobra.Command, args []string) (selection, error) {
 	var s selection
 	var err error
@@ -39,7 +44,8 @@ func selectDevices(cmd *cobra.Command, args []string) (selection, error) {
 	if err != nil {
 		return s, invalid("无效的设备选择器：%w", err)
 	}
-	s.flags, err = ncli.DeviceSelector(cmd)
+	s.positional = s.positional.WithPlatformKey(swtele.PlatformKey)
+	s.flags, err = deviceSelector(cmd)
 	if err != nil {
 		return s, invalid("无效的设备选择器：%w", err)
 	}

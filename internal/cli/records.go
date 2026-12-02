@@ -12,7 +12,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/report"
 
 	"github.com/gatework/swtele"
@@ -106,7 +105,7 @@ func (a *app) diffCmd() *cobra.Command {
 				}
 				requested = append(requested, kind)
 			}
-			sel, err := ncli.DeviceSelector(cmd)
+			sel, err := deviceSelector(cmd)
 			if err != nil {
 				return err
 			}

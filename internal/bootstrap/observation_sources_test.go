@@ -33,12 +33,17 @@ func TestObservationSettings(t *testing.T) {
 	for _, body := range []string{
 		"observation_skew: -1m",
 		"observation_sources: [{name: dc, kind: fabric}]",
+		"observation_sources: [{name: dc, kind: fabric, path: '  '}]",
 		"observation_sources: [{kind: wireless, path: wlan}]",
 		"observation_sources: [{name: a, kind: private-invalid, path: dc}]",
 		"observation_sources: [{name: a, kind: fabric, path: dc}, {name: a, kind: wireless, path: wlan}]",
 	} {
-		if err := ValidateSettings([]byte(body)); !errors.Is(err, nboot.ErrConfig) || strings.Contains(err.Error(), "private-invalid") {
-			t.Fatalf("unsafe or missing source error: %v", err)
+		doc := nboot.SettingsFile{Path: filepath.Join(t.TempDir(), "settings.yml"), Body: []byte(body)}
+		_, _, resolved := resolveSettings(t.Context(), nboot.Env{}, Settings{}, doc)
+		for _, err := range []error{ValidateSettings(doc.Body), resolved} {
+			if !errors.Is(err, nboot.ErrConfig) || strings.Contains(err.Error(), "private-invalid") {
+				t.Fatalf("unsafe or missing source error: %v", err)
+			}
 		}
 	}
 }

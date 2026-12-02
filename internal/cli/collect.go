@@ -38,12 +38,12 @@ func (a *app) configs(ctx context.Context, r *bootstrap.Resources, flag string) 
 }
 
 // collectOnce collects, imports and summarizes one run.
-func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, selectors device.Selector, configs string) (workflow.CollectResult, workflow.ImportResult, error) {
+func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, selectors device.Selector, configs string, events workflow.CollectionEvents) (workflow.CollectResult, workflow.ImportResult, error) {
 	cfg, _, err := a.configs(ctx, r, configs)
 	if err != nil {
 		return workflow.CollectResult{}, workflow.ImportResult{}, err
 	}
-	cr, ir, err := r.App.Collect(ctx, selectors, cfg, workflow.CollectionEvents{})
+	cr, ir, err := r.App.Collect(ctx, selectors, cfg, events)
 	if errors.Is(err, bootstrap.ErrNoCredentials) {
 		return cr, ir, invalid("缺少设备凭据：请在 ~/.gatework/.env 中设置 NC_DEVICE_USERNAME 与 NC_DEVICE_PASSWORD（或按平台的 NC_<平台>_USERNAME/PASSWORD），未连接任何设备")
 	}
@@ -51,6 +51,18 @@ func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, selectors
 		return cr, ir, errors.New("未配置在线采集：请在 ~/.gatework/swtele.yml 中设置 inventory（设备清单），并在 ~/.gatework/.env 中提供 NC_DEVICE_USERNAME/NC_DEVICE_PASSWORD")
 	}
 	return cr, ir, err
+}
+
+func (a *app) collectionProgress(cmd *cobra.Command) (workflow.CollectionEvents, func()) {
+	if a.quiet || a.json {
+		return workflow.CollectionEvents{}, func() {}
+	}
+	progress := term.NewBatchProgress(cmd.Context(), cmd.ErrOrStderr(), a.env.Environ["TERM"] == "dumb")
+	return workflow.CollectionEvents{
+		Targets:  func(n int) { progress.Begin("采集设备回显", n) },
+		Started:  progress.Start,
+		Finished: progress.Finish,
+	}, progress.Close
 }
 
 func (a *app) collectCmd() *cobra.Command {
@@ -74,7 +86,9 @@ func (a *app) collectCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cr, ir, err := a.collectOnce(cmd.Context(), r, selectors, configs)
+			events, finish := a.collectionProgress(cmd)
+			cr, ir, err := a.collectOnce(cmd.Context(), r, selectors, configs, events)
+			finish()
 			if a.json {
 				if writeErr := a.invocation.WriteResult(map[string]any{"collect": cr, "import": ir}, nil); writeErr != nil {
 					return writeErr
@@ -216,7 +230,7 @@ func (a *app) bus(r *bootstrap.Resources) (*event.Bus, error) {
 // watchRun is one scheduled run: collect, import, assess, and publish the
 // high findings and endpoint moves.
 func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.Bus, selectors device.Selector) (string, error) {
-	cr, ir, err := a.collectOnce(ctx, r, selectors, "")
+	cr, ir, err := a.collectOnce(ctx, r, selectors, "", workflow.CollectionEvents{})
 	if err != nil {
 		return "", err
 	}

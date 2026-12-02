@@ -168,6 +168,66 @@ func TestLedgerDiffReportsOutOfScopeAndFailedDevices(t *testing.T) {
 	}
 }
 
+func TestSettingsRejectInvalidCollectionLimits(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	settings := filepath.Join(home, "swtele.yml")
+	for _, tc := range []struct{ body, field string }{
+		{"parallel: -1", "parallel"},
+		{"parallel: 501", "parallel"},
+		{"device_timeout: private-invalid", "device_timeout"},
+		{"ssh: {login_timeout: -1s}", "ssh.login_timeout"},
+		{"ssh: {command_timeout: 0s}", "ssh.command_timeout"},
+	} {
+		if err := os.WriteFile(settings, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"settings", "validate"}, {"ledger", "list", "--offline"}} {
+			var out, diag bytes.Buffer
+			code := Run(t.Context(), append([]string{"--settings", settings}, args...), Env{Home: home, Stdout: &out, Stderr: &diag})
+			if code != ExitUsage || !strings.Contains(diag.String(), tc.field) || strings.Contains(diag.String(), "private-invalid") {
+				t.Errorf("%s %v: code=%d stderr=%s", tc.field, args, code, &diag)
+			}
+		}
+	}
+}
+
+func TestCollectionSettingsUseEffectiveOverrides(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	settings := filepath.Join(home, "swtele.yml")
+	if err := os.WriteFile(settings, []byte("parallel: -1\nssh: {login_timeout: invalid}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(home, ".gatework", "environments")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "lab.yml"), []byte("inventory: devices.yml\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "devices.yml"), []byte("devices: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		overrides []string
+		want      int
+		field     string
+	}{
+		{[]string{"--environment", "lab", "--parallel", "500"}, ExitOK, ""},
+		{[]string{"--environment", "lab"}, ExitUsage, "parallel"},
+		{[]string{"--parallel", "1"}, ExitUsage, "ssh.login_timeout"},
+		{[]string{"--environment", "lab", "--parallel", "501"}, ExitUsage, "--parallel"},
+	} {
+		args := append([]string{"--settings", settings, "--offline", "ledger", "list"}, tc.overrides...)
+		var out, diag bytes.Buffer
+		code := Run(t.Context(), args, Env{Home: home, Stdout: &out, Stderr: &diag})
+		if code != tc.want || !strings.Contains(diag.String(), tc.field) {
+			t.Errorf("%v: code=%d stderr=%s", tc.overrides, code, &diag)
+		}
+	}
+}
+
 func TestDuplicateInventoryIsAUsageErrorBeforeCollection(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ reason, entry string }{

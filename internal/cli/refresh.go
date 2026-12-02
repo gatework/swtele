@@ -146,7 +146,7 @@ func (a *app) refreshNote(res workflow.RefreshResult, maxAge, verbose bool) {
 	if len(res.Failed) > 0 {
 		fmt.Fprintf(w, "未取得本轮观测 %d 台（%s）\n", len(res.Failed), term.SingleLine(strings.Join(res.Failed, "、")))
 	}
-	if a.quiet {
+	if a.quiet || a.json {
 		return
 	}
 	if res.Batch == "" {
@@ -209,7 +209,9 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	if err != nil {
 		return nil, err
 	}
-	res, v, err := app.Refresh(ctx, base, workflow.RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, Configs: cfg, Inventory: true})
+	events, finish := a.collectionProgress(cmd)
+	res, v, err := app.Refresh(ctx, base, workflow.RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, Configs: cfg, Inventory: true, Events: events})
+	finish()
 	if err != nil && res.Batch != "" {
 		return nil, a.publishedError(err, nil, &res)
 	}

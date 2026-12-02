@@ -40,9 +40,13 @@ func contains(field, v string) bool {
 	return strings.Contains(strings.ToLower(field), strings.ToLower(v))
 }
 
-// Platform matches the platform by substring; Model and Version likewise.
+// Platform matches a platform substring or an equivalent platform name.
 func Platform(v string) Device {
-	return func(r DeviceRow) bool { return contains(r.Device.Identity.Platform, v) }
+	key := swtele.PlatformKey(v)
+	return func(r DeviceRow) bool {
+		platform := r.Device.Identity.Platform
+		return contains(platform, v) || swtele.PlatformKey(platform) == key
+	}
 }
 
 // Model matches the model by substring.

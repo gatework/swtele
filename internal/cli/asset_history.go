@@ -13,7 +13,7 @@ func (a *app) assetHistoryCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "history", Short: "查看逐批次设备型号、软件、序列号和光模块观测", Args: cobra.NoArgs,
 		Example: "  swtele assets history --environment lab --select id=leaf1 --from 2026-01-01 --json",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			sel, err := ncli.DeviceSelector(cmd)
+			sel, err := deviceSelector(cmd)
 			if err != nil {
 				return err
 			}

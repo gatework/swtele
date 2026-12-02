@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/batch"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/evidence"
 
@@ -29,16 +30,33 @@ type ObservationSource struct {
 	Path string       `yaml:"path"`
 }
 
-// ValidateSettings checks the typed document and its external source declarations
-// without reading a source, inventory or credentials.
+// ValidateSettings checks collection limits and observation sources without I/O.
 func ValidateSettings(body []byte) error {
 	var cfg Config
-	return decodeSettings(body, &cfg)
+	if err := nboot.DecodeYAML(body, &cfg); err != nil {
+		return err
+	}
+	return validateSettings(&cfg)
 }
 
-func decodeSettings(body []byte, cfg *Config) error {
-	if err := nboot.DecodeYAML(body, cfg); err != nil {
-		return err
+func validateSettings(cfg *Config) error {
+	if cfg.Parallel < 0 || cfg.Parallel > batch.MaxWorkers {
+		return errors.Join(nboot.ErrConfig, nboot.FieldError("parallel"))
+	}
+	for _, setting := range []struct {
+		field nboot.FieldError
+		value string
+	}{
+		{"device_timeout", cfg.DeviceTimeout},
+		{"ssh.login_timeout", cfg.SSH.LoginTimeout},
+		{"ssh.command_timeout", cfg.SSH.CommandTimeout},
+	} {
+		if setting.value != "" {
+			d, err := time.ParseDuration(setting.value)
+			if err != nil || d <= 0 {
+				return errors.Join(nboot.ErrConfig, setting.field)
+			}
+		}
 	}
 	if cfg.ObservationSkew < 0 {
 		return errors.Join(nboot.ErrConfig, nboot.FieldError("observation_skew"))

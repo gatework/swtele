@@ -113,6 +113,7 @@ JSON 的 `.result` 保存业务结果。`.freshness.devices[]` 按设备列出�
 
 ```sh
 swtele inventory list --environment lab --select site=campus --json
+swtele inventory list --environment lab --select platform=cisco_nxos --exclude id=lab-core --json
 swtele inventory show 192.0.2.9 --environment lab --offline --json
 swtele inventory update 192.0.2.9 --environment lab --inherit name,site
 swtele inventory remove 192.0.2.9 --environment lab

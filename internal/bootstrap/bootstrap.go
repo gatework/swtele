@@ -263,18 +263,11 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 	path := document.Path
 	var cfg Config
 	if path != "" {
-		if err := decodeSettings(document.Body, &cfg); err != nil {
+		if err := nboot.DecodeYAML(document.Body, &cfg); err != nil {
 			return Config{}, nil, fmt.Errorf("bootstrap: %s: %w", path, err)
 		}
 	}
-	for i := range cfg.ObservationSources {
-		src := &cfg.ObservationSources[i]
-		src.Path = nboot.ResolvePath(src.Path, filepath.Dir(path), env.Home)
-	}
 	cfg.Parallel = cmp.Or(opts.Parallel, cfg.Parallel)
-	if cfg.Parallel < 0 {
-		return Config{}, nil, fmt.Errorf("%w: parallel must be positive", nboot.ErrConfig)
-	}
 	profile, err := env.ReadEnvironment(ctx, opts.Environment, cfg.Environment)
 	if err != nil {
 		return Config{}, nil, err
@@ -282,7 +275,21 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 	if profile != nil {
 		cfg.Inventory = profile.Inventory
 		ssh := profile.SSH
-		cfg.SSH = SSH{Port: ssh.Port, KnownHosts: ssh.KnownHosts, HostKeyPolicy: ssh.HostKeyPolicy, Jump: ssh.Jump, Legacy: ssh.Legacy, ConnectRetries: ssh.ConnectRetries, LoginTimeout: ssh.LoginTimeout.String(), CommandTimeout: ssh.CommandTimeout.String()}
+		cfg.SSH = SSH{Port: ssh.Port, KnownHosts: ssh.KnownHosts, HostKeyPolicy: ssh.HostKeyPolicy,
+			Jump: ssh.Jump, Legacy: ssh.Legacy, ConnectRetries: ssh.ConnectRetries}
+		if ssh.LoginTimeout > 0 {
+			cfg.SSH.LoginTimeout = ssh.LoginTimeout.String()
+		}
+		if ssh.CommandTimeout > 0 {
+			cfg.SSH.CommandTimeout = ssh.CommandTimeout.String()
+		}
+	}
+	if err := validateSettings(&cfg); err != nil {
+		return Config{}, nil, fmt.Errorf("bootstrap: %s: %w", path, err)
+	}
+	for i := range cfg.ObservationSources {
+		src := &cfg.ObservationSources[i]
+		src.Path = nboot.ResolvePath(src.Path, filepath.Dir(path), env.Home)
 	}
 	return cfg, profile, nil
 }

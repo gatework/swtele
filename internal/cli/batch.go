@@ -47,7 +47,7 @@ func (a *app) buildCmd() *cobra.Command {
 			if r.Environment == nil {
 				return invalid("ledger build 需要设备环境，请指定 --environment")
 			}
-			sel, err := ncli.DeviceSelector(cmd)
+			sel, err := deviceSelector(cmd)
 			if err != nil {
 				return err
 			}

@@ -9,7 +9,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/report"
 	"github.com/gatework/netops/term"
@@ -31,7 +30,7 @@ func (a *app) inventoryCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		sel, err := ncli.DeviceSelector(cmd)
+		sel, err := deviceSelector(cmd)
 		if err != nil {
 			return invalid("无效的设备选择器: %w", err)
 		}
@@ -50,6 +49,7 @@ func (a *app) inventoryCmd() *cobra.Command {
 		}
 		return emitRows(a, &o, "清单设备", t, rows)
 	}}
+	list.Example = "  swtele inventory list --select platform=cisco_nxos --exclude id=lab-core --json"
 	o.add(list, 100)
 	list.Flags().BoolVar(&disabled, "disabled", false, "列出已停用设备，可用 inventory restore <管理地址> 恢复")
 	list.Flags().StringArray("select", nil, "按管理 IP、设备名或 site=hq 等条件筛选，可重复")

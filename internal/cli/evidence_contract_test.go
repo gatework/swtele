@@ -73,8 +73,13 @@ func TestReadOnlyLedgerQueryAndRowOrder(t *testing.T) {
 	}
 	at := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
 	var devs []*swtele.Device
-	for _, n := range []byte{3, 2, 11} {
-		d := swtele.New(device.Device{ID: fmt.Sprint("sw-", n), Mgmt: netip.AddrFrom4([4]byte{192, 0, 2, n})}, at)
+	for _, host := range []struct {
+		ip       byte
+		platform string
+	}{{3, "cisco_ios"}, {2, "cisco_xe"}, {11, "panos"}} {
+		n := host.ip
+		id := device.Device{ID: fmt.Sprint("sw-", n), Mgmt: netip.AddrFrom4([4]byte{192, 0, 2, n}), Platform: host.platform}
+		d := swtele.New(id, at)
 		d.Observe(swtele.DimSystem, evidence.StatusComplete)
 		d.Collect(swtele.DimSystem, at)
 		d.System.Model = fmt.Sprintf("model-%02d", n)
@@ -89,6 +94,21 @@ func TestReadOnlyLedgerQueryAndRowOrder(t *testing.T) {
 	}
 	fs := []string{"devices", "--batch", m.Batch, "--sort", "地址", "--desc-order"}
 	var rows []struct{ Mgmt netip.Addr }
+	for _, tc := range []struct {
+		filter []string
+		addr   string
+	}{
+		{[]string{"--platform", "palo_alto"}, "192.0.2.11"},
+		{[]string{"--select", "platform=palo_alto"}, "192.0.2.11"},
+		{[]string{"platform=palo_alto"}, "192.0.2.11"},
+		{[]string{"--select", "platform=cisco_ios"}, "192.0.2.3"},
+	} {
+		args := append([]string{"devices", "--batch", m.Batch, "--json"}, tc.filter...)
+		payload(t, f.run(t, 0, args...), &rows)
+		if len(rows) != 1 || rows[0].Mgmt.String() != tc.addr {
+			t.Fatalf("platform filter %v: got %+v, want %s", tc.filter, rows, tc.addr)
+		}
+	}
 	payload(t, f.run(t, 0, append(fs, "--limit", "1", "--json")...), &rows)
 	if len(rows) != 1 || rows[0].Mgmt.String() != "192.0.2.11" {
 		t.Fatalf("wrong ordered JSON: %+v", rows)

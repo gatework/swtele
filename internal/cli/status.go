@@ -79,7 +79,7 @@ func observedMembers(l *ledger.Ledger, m ledger.Manifest, sel device.Selector) m
 
 func (a *app) collectionStatus(cmd *cobra.Command) error {
 	ctx := cmd.Context()
-	sel, err := ncli.DeviceSelector(cmd)
+	sel, err := deviceSelector(cmd)
 	if err != nil {
 		return err
 	}
