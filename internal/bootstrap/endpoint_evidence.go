@@ -50,9 +50,21 @@ func (r *Resources) archiveEndpointRows(ctx context.Context, v *workflow.View, i
 	return observedWindow(v, rows, cutoff), nil
 }
 
-// EndpointRecords reconstructs the retained history knowable at one publication.
-// Unindexed file batches contribute their own frozen evidence in publication order.
+// EndpointRecords returns current journal records or reconstructs the history of a fixed publication.
+// A journal miss falls back to the latest retained publication.
 func (r *Resources) EndpointRecords(ctx context.Context, batch, ip, mac string) ([]locate.Record, error) {
+	if batch == "" && r.App.History != nil {
+		var records []locate.Record
+		var err error
+		if ip == "" && mac == "" {
+			records, err = r.App.History.All(ctx)
+		} else {
+			records, err = r.App.History.Find(ctx, ip, mac)
+		}
+		if err != nil || len(records) != 0 {
+			return records, err
+		}
+	}
 	a := r.Archive()
 	points, err := a.points(ctx)
 	if err != nil {
@@ -62,9 +74,6 @@ func (r *Resources) EndpointRecords(ctx context.Context, batch, ip, mac string) 
 	if index < 0 {
 		if batch != "" {
 			return nil, fmt.Errorf("%w: %s", ledger.ErrNoBatch, batch)
-		}
-		if r.App.History != nil {
-			return r.App.History.Find(ctx, ip, mac)
 		}
 		return []locate.Record{}, nil
 	}
