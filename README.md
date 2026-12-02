@@ -33,13 +33,14 @@ swtele errors | flap | health                 # 错包、抖动、设备运行�
 swtele ledger list --environment lab          # 查看设备和端口数量
 swtele ledger diff BEFORE AFTER --environment lab
 swtele history 192.0.2.10                     # 终端接入轨迹
-swtele collect site=hq                        # 在线采集（需 inventory 与凭据）
+swtele collect --select site=hq                        # 在线采集（需 inventory 与凭据）
 swtele watch --every '@every 4h'              # 定时采集、评估、输出事件
 ```
 
-数据在 `~/.local/share/gatework/swtele`。配置文件 `~/.gatework/swtele.yml` 可选，可设置以下字段：
+台账、历史数据库与采集记录保存在所选环境的 `tools/swtele/`。运行 `swtele settings show` 可查看实际路径。以下示例使用 `~/.gatework/swtele.yml` 为 `campus` 环境设置采集选项。
 
 ```yaml
+environment: campus
 timezone: 8              # 设备时间未带时区时按 UTC+8 解释
 inventory: inventory.yml # netops 清单：按管理地址补设备名、平台、站点
 policy: policy.yml       # netops assess 策略：启停规则、调整阈值
@@ -51,7 +52,7 @@ ssh: {host_key_policy: strict, connect_retries: 1}
 parallel: 16
 extra_commands: false    # 联机采集时是否发送额外探针
 schedule: "@every 4h"    # watch 的计划
-events_file: ~/.local/share/gatework/swtele/events.jsonl
+events_file: ~/.local/share/gatework/environments/campus/tools/swtele/events.jsonl
 ```
 
 在线采集的凭据放在 `~/.gatework/.env`：`NC_DEVICE_USERNAME`、`NC_DEVICE_PASSWORD`。

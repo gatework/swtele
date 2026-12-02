@@ -109,7 +109,7 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 
 ## 存储
 
-- `~/.local/share/gatework/swtele/ledger/<批次>/{manifest.json,devices/<ip>.json}` 与 `ledger/LATEST`，均为原子写。
+- `~/.local/share/gatework/environments/<环境>/tools/swtele/ledger/<批次>/{manifest.json,devices/<ip>.json}` 与 `ledger/LATEST`，均为原子写。
 - 批次体积主要来自设备 MAC 表。资产与设备详情使用设备索引，端点定位与路径会加载全网设备。
 - 增长类规则会自动比较上一批次。
 
