@@ -159,13 +159,9 @@ func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, r
 	if m.Refreshed != nil {
 		m.Failed = slices.Concat(m.Failed, out.Unsupported)
 	}
-	m.Unavailable = map[string]device.Device{}
-	for _, h := range slices.Concat(m.Failed, m.Unsupported) {
-		if ip, err := netip.ParseAddr(h); err == nil {
-			m.Unavailable[h] = a.sourceIdentity(ip)
-		}
+	if err := a.preparePublication(ctx, expected, &m); err != nil {
+		return out, err
 	}
-	m.Previous, m.AssessPolicy = expected, a.PublishedPolicy
 	published, err := a.Ledgers.Publish(ctx, expected, m, devs, inputs)
 	if err != nil && published.Batch == "" {
 		return out, fmt.Errorf("workflow: %w", err)
@@ -184,6 +180,22 @@ func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, r
 		return out, &BatchCommittedError{Batch: published.Batch, Err: err}
 	}
 	return out, nil
+}
+
+func (a *App) preparePublication(ctx context.Context, expected string, m *ledger.Manifest) error {
+	m.Unavailable = map[string]device.Device{}
+	for _, h := range slices.Concat(m.Failed, m.Unsupported) {
+		if ip, err := netip.ParseAddr(h); err == nil {
+			m.Unavailable[h] = a.sourceIdentity(ip)
+		}
+	}
+	m.Previous, m.AssessPolicy = expected, a.PublishedPolicy
+	if a.FreezeExternal != nil {
+		if err := a.FreezeExternal(ctx, m); err != nil {
+			return fmt.Errorf("workflow: freeze external observations: %w", err)
+		}
+	}
+	return nil
 }
 
 // publishedView uses the exact parent already loaded by the caller. History

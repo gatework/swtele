@@ -35,15 +35,19 @@ var ErrRebuildRequired = errors.New("ledger: incompatible batch; rebuild with le
 
 // Manifest describes one stored batch.
 type Manifest struct {
-	Previous        string          `json:"previous,omitempty"`
-	ReplayedFrom    string          `json:"replayed_from,omitempty"`
-	AssessPolicy    json.RawMessage `json:"assess_policy,omitempty"`
-	ExternalDigest  evidence.Digest `json:"external_sha256,omitempty"`
-	ObservationSkew time.Duration   `json:"observation_skew_ns,omitempty"`
-	Schema          int             `json:"schema"`
-	Batch           string          `json:"batch"`
-	At              time.Time       `json:"at"`
-	Source          string          `json:"source,omitempty"`
+	// External holds the staged observation sidecar until the file store publishes it.
+	External       []byte          `json:"-"`
+	Previous       string          `json:"previous,omitempty"`
+	ReplayedFrom   string          `json:"replayed_from,omitempty"`
+	AssessPolicy   json.RawMessage `json:"assess_policy,omitempty"`
+	ExternalDigest evidence.Digest `json:"external_sha256,omitempty"`
+	// ExternalSources maps each named source to the digest of its indexed snapshot.
+	ExternalSources map[string]evidence.Digest `json:"external_sources,omitempty"`
+	ObservationSkew time.Duration              `json:"observation_skew_ns,omitempty"`
+	Schema          int                        `json:"schema"`
+	Batch           string                     `json:"batch"`
+	At              time.Time                  `json:"at"`
+	Source          string                     `json:"source,omitempty"`
 	// Totals summarize the fleet represented by the device index.
 	Totals Totals `json:"summary"`
 	// Parent is the batch a refresh derived this one from, and Refreshed

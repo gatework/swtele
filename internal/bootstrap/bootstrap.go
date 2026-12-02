@@ -43,8 +43,10 @@ const App = "swtele"
 
 // Config is ~/.gatework/swtele.yml. Every field is optional.
 type Config struct {
-	HistoryRetention workflow.Retention `yaml:"history_retention,omitempty"`
-	Environment string `yaml:"environment"`
+	ObservationSources []ObservationSource `yaml:"observation_sources,omitempty"`
+	ObservationSkew    time.Duration       `yaml:"observation_skew,omitempty"`
+	HistoryRetention   workflow.Retention  `yaml:"history_retention,omitempty"`
+	Environment        string              `yaml:"environment"`
 	// DataDir overrides ~/.local/share/gatework/swtele.
 	DataDir string `yaml:"data_dir"`
 	// Timezone is the zone of device clocks that print no offset, as a
@@ -236,9 +238,13 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 	path := document.Path
 	var cfg Config
 	if path != "" {
-		if err := nboot.DecodeYAML(document.Body, &cfg); err != nil {
+		if err := decodeSettings(document.Body, &cfg); err != nil {
 			return Config{}, nil, fmt.Errorf("bootstrap: %s: %w", path, err)
 		}
+	}
+	for i := range cfg.ObservationSources {
+		src := &cfg.ObservationSources[i]
+		src.Path = nboot.ResolvePath(src.Path, filepath.Dir(path), env.Home)
 	}
 	cfg.Parallel = cmp.Or(opts.Parallel, cfg.Parallel)
 	if cfg.Parallel < 0 {

@@ -136,6 +136,10 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 	if err := s.installInputs(ctx, inputs); err != nil {
 		return err
 	}
+	return writeManifest(ctx, b, m)
+}
+
+func writeManifest(ctx context.Context, b *nstore.Store, m *ledger.Manifest) error {
 	if len(m.Receipts) > 0 {
 		body, err := json.Marshal(m.Receipts)
 		if err != nil {
@@ -148,6 +152,9 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 			return err
 		}
 		m.ReceiptDigest = evidence.DigestOf(body)
+	}
+	if err := writeExternal(ctx, b, m); err != nil {
+		return err
 	}
 	body, err := json.Marshal(m)
 	if err != nil {

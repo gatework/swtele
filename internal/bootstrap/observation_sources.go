@@ -1,0 +1,136 @@
+package bootstrap
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"strings"
+	"time"
+
+	nboot "github.com/gatework/netops/bootstrap"
+
+	"github.com/gatework/swtele/adapter/observations"
+	"github.com/gatework/swtele/adapter/sqlite"
+	"github.com/gatework/swtele/adapter/store"
+	"github.com/gatework/swtele/ledger"
+	"github.com/gatework/swtele/overlay"
+)
+
+// ObservationSource names a Fabric or Wireless command export. Paths are
+// relative to the settings document and a latest link is resolved once per read.
+type ObservationSource struct {
+	Name string       `yaml:"name"`
+	Kind overlay.Kind `yaml:"kind"`
+	Path string       `yaml:"path"`
+}
+
+// ValidateSettings checks the typed document and its external source declarations
+// without reading a source, inventory or credentials.
+func ValidateSettings(body []byte) error {
+	var cfg Config
+	return decodeSettings(body, &cfg)
+}
+
+func decodeSettings(body []byte, cfg *Config) error {
+	if err := nboot.DecodeYAML(body, cfg); err != nil {
+		return err
+	}
+	if cfg.ObservationSkew < 0 {
+		return errors.Join(nboot.ErrConfig, nboot.FieldError("observation_skew"))
+	}
+	seen := make(map[string]bool, len(cfg.ObservationSources))
+	for _, src := range cfg.ObservationSources {
+		if strings.TrimSpace(src.Name) == "" || strings.TrimSpace(src.Path) == "" || seen[src.Name] || src.Kind != overlay.Fabric && src.Kind != overlay.Wireless {
+			return errors.Join(nboot.ErrConfig, nboot.FieldError("observation_sources"))
+		}
+		seen[src.Name] = true
+	}
+	return nil
+}
+
+func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) error {
+	if m.ReplayedFrom != "" {
+		parent, err := r.App.Ledgers.Manifest(ctx, m.ReplayedFrom)
+		if err != nil {
+			return err
+		}
+		body, err := store.ReadExternal(ctx, r.Data, parent)
+		if err != nil {
+			return err
+		}
+		m.External, m.ExternalDigest, m.ObservationSkew = body, parent.ExternalDigest, parent.ObservationSkew
+		m.ExternalSources = parent.ExternalSources
+		return nil
+	}
+	m.ObservationSkew = cmp.Or(r.Config.ObservationSkew, 30*time.Minute)
+	if len(r.Config.ObservationSources) == 0 {
+		return nil
+	}
+	sources := make([]overlay.Snapshot, 0, len(r.Config.ObservationSources))
+	for _, src := range r.Config.ObservationSources {
+		snap, err := observations.Read(ctx, src.Kind, src.Name, src.Path)
+		if err != nil {
+			return fmt.Errorf("bootstrap: freeze observation source %s: %w", src.Name, err)
+		}
+		sources = append(sources, snap)
+	}
+	body, err := json.Marshal(sources)
+	if err != nil {
+		return fmt.Errorf("bootstrap: encode external observations: %w", err)
+	}
+	m.ExternalSources, err = observations.SourceDigests(sources)
+	if err != nil {
+		return err
+	}
+	m.External = body
+	return nil
+}
+
+// ReadObservationBatch uses the exact manifest's complete projection, falling
+// back to its verified sidecar if SQLite has not indexed every source.
+// The callbacks replace their output because a concurrent SQLite write can retry a read.
+func (r *Resources) ReadObservationBatch(ctx context.Context, m ledger.Manifest, indexed func(*sql.DB) error, frozen func([]overlay.Snapshot) error) error {
+	if m.ExternalDigest == "" {
+		return frozen(nil)
+	}
+	var complete bool
+	err := sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
+		var err error
+		complete, err = observations.Projected(ctx, db, m)
+		if err != nil || !complete {
+			return err
+		}
+		return indexed(db)
+	})
+	if err != nil || complete {
+		return err
+	}
+	sources, err := r.frozenSources(ctx, m)
+	if err != nil {
+		return fmt.Errorf("bootstrap: batch %s external observation evidence unavailable: %w", m.Batch, err)
+	}
+	return frozen(sources)
+}
+
+func (r *Resources) frozenSources(ctx context.Context, m ledger.Manifest) ([]overlay.Snapshot, error) {
+	body, err := store.ReadExternal(ctx, r.Data, m)
+	if err != nil {
+		return nil, err
+	}
+	var snaps []overlay.Snapshot
+	if err := json.Unmarshal(body, &snaps); err != nil {
+		return nil, fmt.Errorf("bootstrap: decode frozen external observations: %w", err)
+	}
+	refs, err := observations.SourceDigests(snaps)
+	if err != nil {
+		return nil, err
+	}
+	if len(snaps) == 0 || len(m.ExternalSources) != 0 && !maps.Equal(refs, m.ExternalSources) {
+		return nil, fmt.Errorf("bootstrap: batch %s external source list mismatch", m.Batch)
+	}
+	return snaps, nil
+}

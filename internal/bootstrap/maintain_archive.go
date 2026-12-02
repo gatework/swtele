@@ -10,9 +10,7 @@ import (
 	"io/fs"
 	"time"
 
-	"github.com/gatework/netops/evidence"
 	nstore "github.com/gatework/netops/store"
-	"github.com/gatework/swtele/overlay"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/observations"
@@ -157,6 +155,7 @@ func (r *Resources) configureArchive(readOnly bool) error {
 		return fmt.Errorf("bootstrap: freeze risk policy: %w", err)
 	}
 	r.App.PublishedPolicy = body
+	r.App.FreezeExternal = r.freezeObservations
 	record := r.App.RecordAssets
 	r.App.RecordAssets = func(ctx context.Context, m ledger.Manifest, devs []*swtele.Device) error {
 		if err := record(ctx, m, devs); err != nil {
@@ -261,36 +260,25 @@ func (r *Resources) syncArchive(ctx context.Context, h *sqlite.History, preview 
 // restoreArchiveSources replays only the digest-checked sidecar frozen with this batch.
 // Source discovery and collection remain with the observation producer.
 func (r *Resources) restoreArchiveSources(ctx context.Context, m ledger.Manifest) error {
-	dir, err := nstore.OpenExisting(r.Data)
-	if err != nil {
-		return fmt.Errorf("bootstrap: open frozen evidence: %w", err)
-	}
-	body, err := dir.Read(ctx, "ledger/"+m.Batch+"/external.json", 256<<20)
+	snapshots, err := r.frozenSources(ctx, m)
 	if errors.Is(err, nstore.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
-		// A rotated file ledger can still own durable SQLite publications.
-		var n int
+		// A rotated ledger may still have its complete set of source versions.
+		var complete bool
 		err = sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
-			return withPublications(ctx, db, func() error {
-				return db.QueryRowContext(ctx, "SELECT count(*) FROM observation_publications WHERE batch=?", m.Batch).Scan(&n)
-			})
+			var err error
+			complete, err = observations.Projected(ctx, db, m)
+			return err
 		})
 		if err != nil {
 			return err
 		}
-		if n == 0 {
+		if !complete {
 			return fmt.Errorf("bootstrap: missing frozen external observations for batch %s", m.Batch)
 		}
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("bootstrap: read frozen sources: %w", err)
-	}
-	if evidence.DigestOf(body) != m.ExternalDigest {
-		return fmt.Errorf("bootstrap: external snapshot digest mismatch for %s", m.Batch)
-	}
-	var snapshots []overlay.Snapshot
-	if err := json.Unmarshal(body, &snapshots); err != nil {
-		return fmt.Errorf("bootstrap: decode external snapshots: %w", err)
 	}
 	db, err := sqlite.OpenWriter(ctx, r.Data)
 	if err != nil {
