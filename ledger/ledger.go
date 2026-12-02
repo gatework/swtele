@@ -34,11 +34,12 @@ var ErrRebuildRequired = errors.New("ledger: incompatible batch; rebuild with le
 
 // Manifest describes one stored batch.
 type Manifest struct {
-	ObservationSkew time.Duration `json:"observation_skew_ns,omitempty"`
-	Schema          int           `json:"schema"`
-	Batch           string        `json:"batch"`
-	At              time.Time     `json:"at"`
-	Source          string        `json:"source,omitempty"`
+	ExternalDigest  evidence.Digest `json:"external_sha256,omitempty"`
+	ObservationSkew time.Duration   `json:"observation_skew_ns,omitempty"`
+	Schema          int             `json:"schema"`
+	Batch           string          `json:"batch"`
+	At              time.Time       `json:"at"`
+	Source          string          `json:"source,omitempty"`
 	// Totals summarize the fleet represented by the device index.
 	Totals Totals `json:"summary"`
 	// Parent is the batch a refresh derived this one from, and Refreshed
@@ -372,12 +373,13 @@ func (c claim) devices() []*swtele.Device {
 	return append([]*swtele.Device{c.first}, c.other...)
 }
 
-// KnownNeighbor reports a managed identity claim, including ambiguous claims.
-// A matching but unresolved identity cannot establish an unmanaged access port.
+// KnownNeighbor identifies an observed or inventoried neighbor outside the
+// current view. A lone shared interface address also precludes claiming an
+// unmanaged access port, but inconsistent identity attributes do not name a peer.
 func (l *Ledger) KnownNeighbor(n swtele.Neighbor) bool {
 	ids := l.identities
 	if l.scope != nil {
 		ids = *l.scope
 	}
-	return ids.named(n.System).first != nil || ids.macs[n.ChassisMAC].first != nil || ids.addresses[n.MgmtAddr.Unmap()].first != nil
+	return ids.remote(n) != nil || n.System == "" && n.ChassisMAC.IsZero() && ids.addresses[n.MgmtAddr.Unmap()].first != nil
 }

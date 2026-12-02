@@ -68,7 +68,7 @@ func (a *app) topologyCmd() *cobra.Command {
 				}
 				t.Add(r.Link.A.Device.Name(), r.Link.A.Port, peerName(r.Link.B), dash(r.Link.B.Port), linkText[r.Link.State], sp, dash(strings.Join(diff, "、")))
 			}
-			return a.emit(&o, "拓扑", t, rows,
+			return emitRows(a, &o, "拓扑", t, rows,
 				fmt.Sprintf("%s：双向确认 %d，单向 %d，共享网段 %d，非受管邻居 %d，对端未观测 %d", matched(len(rows), len(all), "条链路"),
 					stats[topology.Confirmed], stats[topology.OneWay], stats[topology.Shared], stats[topology.Unmanaged], stats[topology.Unobserved]), s.dataNote())
 		},
@@ -78,6 +78,7 @@ func (a *app) topologyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&mismatch, "mismatch", "", flagMismatch)
 	cmd.Flags().BoolVar(&anyMismatch, "any-mismatch", false, flagAnyMismatch)
 	o.add(cmd, 300)
+	cmd.AddCommand(a.objectCmd("node", "手工节点"), a.objectCmd("link", "手工链路"), a.refreshable(a.topologyMapCmd(), dimsTopology, neighbors))
 	return cmd
 }
 
@@ -195,7 +196,7 @@ func (a *app) discoverCmd() *cobra.Command {
 				first := c.SeenBy[0]
 				t.Add(c.Name, mgmt, dash(c.Platform), dash(c.Model), first.Device.Name()+" "+first.Port, fmt.Sprint(len(c.SeenBy)))
 			}
-			return a.emit(&o, "待纳管设备", t, rows, fmt.Sprintf("共 %d 台；--format yaml 输出清单片段（无管理地址的以注释列出）", len(rows)), s.dataNote())
+			return emitRows(a, &o, "待纳管设备", t, rows, fmt.Sprintf("共 %d 台；--format yaml 输出清单片段（无管理地址的以注释列出）", len(rows)), s.dataNote())
 		},
 	}
 	o.add(cmd, 300)
