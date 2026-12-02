@@ -21,6 +21,17 @@ func TestParseMAC(t *testing.T) {
 			t.Errorf("ParseMAC(%q) accepted", in)
 		}
 	}
+	for _, tc := range []struct{ mac, oui string }{
+		{"7c:7a:3c:7b:31:e2", "7c:7a:3c"},
+		{"fa:c0:82:00:00:01", ""},
+		{"01:00:5e:00:00:01", ""},
+		{"00:00:00:00:00:00", ""},
+	} {
+		m, err := swtele.ParseMAC(tc.mac)
+		if err != nil || m.OUI() != tc.oui {
+			t.Errorf("OUI for %s = %q, %v, want %q", tc.mac, m.OUI(), err, tc.oui)
+		}
+	}
 }
 
 func TestOptJSON(t *testing.T) {

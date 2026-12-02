@@ -5,11 +5,10 @@
 // path is the shortest walk over confirmed links whose two ends carry the
 // VLAN. Across VLANs the path runs to the source's gateway, marks a
 // layer-3 hop, and continues from the destination's gateway; routes
-// between gateways are not inferred.
+// between gateways use time-correlated runtime forwarding tables when available.
 package path
 
 import (
-	"fmt"
 	"slices"
 
 	"github.com/gatework/swtele"
@@ -22,15 +21,19 @@ import (
 type Hop struct {
 	Device *swtele.Device `json:"-"`
 	Name   string         `json:"device"`
-	// In and Out are the ports the traffic enters and leaves by; In is
-	// empty at the first hop and Out at the last.
+	// In and Out identify ingress and egress, including a known terminal's
+	// switch port at the start or end of the segment.
 	In   string `json:"in,omitempty"`
 	Out  string `json:"out,omitempty"`
 	VLAN int    `json:"vlan,omitempty"`
-	// Routed marks a layer-3 gateway, where the VLAN changes.
+	// InVLAN is set when a gateway changes from this ingress VLAN to VLAN.
+	InVLAN int `json:"in_vlan,omitempty"`
+	// Routed marks a layer-3 gateway, including the boundary of an
+	// access branch whose onward route is unresolved.
 	Routed bool `json:"routed,omitempty"`
-	// Unchecked marks a link whose VLAN carriage is unknown (no
-	// switchport data on one end).
+	// Unchecked describes the link arriving from the previous hop when
+	// port state, VLAN carriage or STP forwarding is unverified.
+	// The first hop of a segment has no such link.
 	Unchecked bool `json:"unchecked,omitempty"`
 }
 
@@ -40,7 +43,7 @@ type Status string
 const (
 	// Found means a full path joins the source and destination.
 	Found Status = "found"
-	// Partial means both ends were located without a carrying path.
+	// Partial means access evidence exists at both ends but no single end-to-end path is established.
 	Partial Status = "partial"
 	// Unlocated means an end could not be located on an access port.
 	Unlocated Status = "unlocated"
@@ -52,6 +55,12 @@ type Result struct {
 	To     locate.Location `json:"to"`
 	Status Status          `json:"status"`
 	Hops   []Hop           `json:"hops,omitempty"`
+	// Branches retain independent access segments when an end-to-end path is missing.
+	FromBranches     []Branch      `json:"from_branches,omitempty"`
+	ToBranches       []Branch      `json:"to_branches,omitempty"`
+	Routes           []RouteBranch `json:"routes,omitempty"`
+	GatewayUnchecked bool          `json:"gateway_unchecked,omitempty"`
+	RoutesTruncated  bool          `json:"routes_truncated,omitempty"`
 	// Reason explains a Partial or Unlocated result.
 	Reason string `json:"reason,omitempty"`
 }
@@ -68,98 +77,9 @@ func New(l *ledger.Ledger, g *topology.Graph, x *locate.Locator) *Tracer {
 	return &Tracer{l: l, g: g, x: x}
 }
 
-// end is a located endpoint: its access device, port and VLAN, and its
-// gateway device.
-type end struct {
-	dev  *swtele.Device
-	port string
-	vlan int
-	gw   *swtele.Device
-	gwIf string
-}
-
-// Trace returns the path from src to dst (IP or MAC each).
+// Trace locates both addresses and traces the path between them.
 func (t *Tracer) Trace(src, dst string) Result {
-	r := Result{From: t.x.Locate(src), To: t.x.Locate(dst)}
-	a, errA := t.end(r.From)
-	b, errB := t.end(r.To)
-	if errA != nil || errB != nil {
-		r.Status, r.Reason = Unlocated, firstErr(errA, errB).Error()
-		return r
-	}
-	if a.vlan == b.vlan || a.vlan == 0 || b.vlan == 0 {
-		hops, ok := t.walk(a.dev, a.port, b.dev, b.port, max(a.vlan, b.vlan))
-		r.Hops = hops
-		if !ok {
-			r.Status, r.Reason = Partial, fmt.Sprintf("在 VLAN %d 中找不到连接 %s 与 %s 的已确认链路", a.vlan, a.dev.Name(), b.dev.Name())
-			return r
-		}
-		r.Status = Found
-		return r
-	}
-	if a.gw == nil || b.gw == nil {
-		r.Status, r.Reason = Partial, "跨 VLAN，但台账中找不到网关设备"
-		return r
-	}
-	up, ok1 := t.walk(a.dev, a.port, a.gw, a.gwIf, a.vlan)
-	down, ok2 := t.walk(b.gw, b.gwIf, b.dev, b.port, b.vlan)
-	switch {
-	case !ok1:
-		r.Hops, r.Status, r.Reason = up, Partial, fmt.Sprintf("源端到网关 %s 的路径在 VLAN %d 中不通", a.gw.Name(), a.vlan)
-		return r
-	case !ok2:
-		up = append(up, down...)
-		r.Hops, r.Status, r.Reason = up, Partial, fmt.Sprintf("网关 %s 到目的端的路径在 VLAN %d 中不通", b.gw.Name(), b.vlan)
-		return r
-	}
-	up[len(up)-1].Routed = true
-	if a.gw == b.gw {
-		// One gateway routes between the two VLANs: merge its hops.
-		down[0].In, down[0].Routed = up[len(up)-1].In, true
-		up = up[:len(up)-1]
-	} else {
-		down[0].Routed = true
-	}
-	up = append(up, down...)
-	r.Hops, r.Status = up, Found
-	return r
-}
-
-func firstErr(errs ...error) error {
-	for _, err := range errs {
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (t *Tracer) end(loc locate.Location) (end, error) {
-	var e end
-	p, attached := loc.Attachment()
-	switch {
-	case loc.Confidence == locate.Device && len(loc.Access) == 0:
-		d := t.l.Device(loc.Device)
-		if d == nil {
-			return e, fmt.Errorf("%s 是网络设备 %s 的地址，但找不到它的上联口", loc.Query, loc.Device)
-		}
-		e.dev, e.port = d, loc.Interface
-	case !attached:
-		return e, fmt.Errorf("%s 未定位到接入口（%s）", loc.Query, loc.Confidence)
-	default:
-		e.dev, e.port, e.vlan = t.l.Device(p.Mgmt), p.Interface, p.VLAN
-		if e.dev == nil {
-			return e, fmt.Errorf("%s 的接入设备 %s 不在台账中", loc.Query, p.Device)
-		}
-	}
-	if len(loc.Gateways) > 0 {
-		g := loc.Gateways[0]
-		e.gw, e.gwIf = t.l.Device(g.Mgmt), g.Interface
-		if e.vlan == 0 {
-			e.vlan = g.VLAN
-		}
-	}
-	return e, nil
+	return t.TraceLocations(t.x.Locate(src), t.x.Locate(dst))
 }
 
 // step is a device reached by the search: in is its port the link
@@ -175,6 +95,13 @@ type step struct {
 // confirmed links carrying vlan. It returns the hops and whether to was
 // reached; when not, the hops are just the first device.
 func (t *Tracer) walk(from *swtele.Device, fromPort string, to *swtele.Device, toPort string, vlan int) ([]Hop, bool) {
+	if hops, ok := t.walkLinks(from, fromPort, to, toPort, vlan, false); ok {
+		return hops, true
+	}
+	return t.walkLinks(from, fromPort, to, toPort, vlan, true)
+}
+
+func (t *Tracer) walkLinks(from *swtele.Device, fromPort string, to *swtele.Device, toPort string, vlan int, allowUnchecked bool) ([]Hop, bool) {
 	steps := []step{{dev: from, prev: -1}}
 	seen := map[*swtele.Device]bool{from: true}
 	found := -1
@@ -189,13 +116,12 @@ func (t *Tracer) walk(from *swtele.Device, fromPort string, to *swtele.Device, t
 			if l.State != topology.Confirmed || nb == nil || seen[nb] {
 				continue
 			}
-			okA, knownA := carries(s.dev, l.A.Port, vlan)
-			okB, knownB := carries(nb, l.B.Port, vlan)
-			if !okA || !okB {
+			carriage := linkCarriage(l.A, l.B, vlan)
+			if carriage == "blocked" || carriage == "unknown" && !allowUnchecked {
 				continue
 			}
 			seen[nb] = true
-			steps = append(steps, step{dev: nb, in: l.B.Port, via: l.A.Port, prev: n, unchecked: !knownA || !knownB})
+			steps = append(steps, step{dev: nb, in: l.B.Port, via: l.A.Port, prev: n, unchecked: carriage == "unknown"})
 		}
 	}
 	if found < 0 {
@@ -224,15 +150,24 @@ func carries(d *swtele.Device, port string, vlan int) (ok, known bool) {
 	if i == nil {
 		return true, false
 	}
+	if i.Admin == swtele.StateDown || i.Oper != swtele.StateUnknown && !i.Up() {
+		return false, true
+	}
+	up := i.Up()
 	if i.Aggregate != "" {
-		if agg := d.Interfaces.Get(i.Aggregate); agg != nil && agg.Switching != nil {
+		agg := d.Interfaces.Get(i.Aggregate)
+		if agg == nil {
+			return true, false
+		}
+		if agg.Admin == swtele.StateDown || agg.Oper != swtele.StateUnknown && !agg.Up() {
+			return false, true
+		}
+		up = up && agg.Up()
+		if agg.Switching != nil {
 			i = agg
 		}
 	}
 	sw := i.Switching
-	if !i.Up() {
-		return false, true
-	}
 	if sw == nil || vlan == 0 {
 		return true, false
 	}
@@ -241,11 +176,11 @@ func carries(d *swtele.Device, port string, vlan int) (ok, known bool) {
 		return false, true
 	case swtele.ModeAccess:
 		p, known := sw.PVID.Get()
-		return !known || p == vlan, known
+		return !known || p == vlan, known && up
 	case swtele.ModeUnknown, swtele.ModeTrunk, swtele.ModeHybrid:
 	}
 	if sw.Allowed == nil {
 		return true, false
 	}
-	return sw.Allowed.Contains(vlan) || sw.PVID.Or(-1) == vlan, true
+	return sw.Allowed.Contains(vlan) || sw.PVID.Or(-1) == vlan, up
 }

@@ -3,13 +3,16 @@ package swtele
 import (
 	"net/netip"
 	"time"
+
+	"github.com/gatework/netops/evidence"
 )
 
 // Routing is the layer-3 state of a device.
 type Routing struct {
-	ARP    []ARPEntry `json:"arp,omitempty"`
-	Peers  []Peer     `json:"peers,omitempty"`
-	Routes []Route    `json:"routes,omitempty"`
+	ARP        []ARPEntry        `json:"arp,omitempty"`
+	Peers      []Peer            `json:"peers,omitempty"`
+	Routes     []Route           `json:"routes,omitempty"`
+	Forwarding []ForwardingTable `json:"forwarding,omitempty"`
 }
 
 // ARPEntry binds an IPv4 address to a MAC on an interface.
@@ -54,6 +57,18 @@ type Peer struct {
 	Established bool `json:"established"`
 }
 
+// Dimension identifies the runtime evidence for this peer's protocol.
+func (p Peer) Dimension() evidence.Dimension {
+	switch p.Proto {
+	case ProtoOSPF:
+		return DimOSPF
+	case ProtoBGP:
+		return DimBGP
+	case ProtoStatic:
+	}
+	return ""
+}
+
 // Route is one route; the first phase reads static routes from
 // configuration only.
 type Route struct {
@@ -61,4 +76,31 @@ type Route struct {
 	Prefix   netip.Prefix `json:"prefix"`
 	Proto    Protocol     `json:"protocol"`
 	NextHops []string     `json:"next_hops,omitempty"`
+}
+
+// ForwardingTable is a runtime table observed for one VRF and address family.
+// An empty complete table is meaningful. Configured static routes live in Config.
+type ForwardingTable struct {
+	VRF        string            `json:"vrf"`
+	Family     string            `json:"family"`
+	ObservedAt time.Time         `json:"observed_at"`
+	Coverage   evidence.Status   `json:"coverage"`
+	Entries    []ForwardingEntry `json:"entries"`
+}
+
+// ForwardingEntry describes an observed prefix and all reported forwarding choices.
+type ForwardingEntry struct {
+	Prefix    netip.Prefix `json:"prefix"`
+	Protocol  Protocol     `json:"protocol"`
+	Selected  Opt[bool]    `json:"selected,omitzero"`
+	Installed Opt[bool]    `json:"installed,omitzero"`
+	NextHops  []NextHop    `json:"next_hops,omitempty"`
+}
+
+// NextHop describes a local, connected, discard or recursive forwarding choice.
+type NextHop struct {
+	Action    string     `json:"action"`
+	Address   netip.Addr `json:"address,omitzero"`
+	Interface string     `json:"interface,omitempty"`
+	VRF       string     `json:"vrf,omitempty"`
 }

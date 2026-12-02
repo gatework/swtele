@@ -1,6 +1,10 @@
 package swtele
 
-import "time"
+import (
+	"slices"
+	"strings"
+	"time"
+)
 
 // CounterChange describes two samples of the same cumulative counter.
 // A measured zero delta is distinct from missing samples and a reset.
@@ -86,7 +90,40 @@ func (i *Interface) Disabled(config *PortConfig) bool {
 	return i.Admin == StateDown || config != nil && config.Shutdown.Or(false)
 }
 
-// DownFor reports the observed idle duration of an enabled, down port.
+// SparePort reports an enabled, down physical port with no known fault or
+// aggregation membership. A spare can have unknown or short downtime.
+func (d *Device) SparePort(i *Interface, config *PortConfig) bool {
+	if i.Kind != KindPhysical || i.Oper != StateDown || i.Disabled(config) || i.Aggregate != "" || config != nil && config.Aggregate != "" {
+		return false
+	}
+	switch i.DownCause {
+	case CauseAdmin, CauseErrDisabled, CauseSTP, CauseSuspended, CauseAggregate:
+		return false
+	case CauseNone, CauseNotConnected, CauseNoXcvr, CauseOther:
+		// An empty cage, a disconnected link or an unspecified cause can still be spare.
+	}
+	key := i.Key()
+	for _, group := range d.Aggregates {
+		if slices.ContainsFunc(group.Members, func(m AggMember) bool { return InterfaceKey(m.Port) == key }) {
+			return false
+		}
+	}
+	for _, p := range d.L2.STP.Ports {
+		if InterfaceKey(p.Port) != key {
+			continue
+		}
+		if p.Down {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(p.State)) {
+		case "blocking", "blocked", "discarding":
+			return false
+		}
+	}
+	return true
+}
+
+// DownFor reports the observed downtime of an enabled, down port.
 // Never distinguishes an unused port with no last-up timestamp.
 func (i *Interface) DownFor(config *PortConfig, observed time.Time) (duration time.Duration, never, known bool) {
 	if i.Oper != StateDown || i.Disabled(config) {

@@ -77,11 +77,11 @@ const (
 	LevelAlarm   Level = "alarm"
 )
 
-// Level grades the reading against its own thresholds. A reading without
-// value is unknown; one without thresholds is normal.
+// Level grades the reading against its own thresholds. Both a measured
+// value and at least one threshold are required.
 func (r Reading) Level() Level {
 	v, ok := r.Value.Get()
-	if !ok {
+	if !ok || r.Th.IsZero() {
 		return LevelUnknown
 	}
 	switch {

@@ -29,11 +29,12 @@ type State string
 
 // States.
 const (
-	StateUnknown State = ""
-	StateUp      State = "up"
-	StateDown    State = "down"
-	StateStandby State = "standby"
-	StateTesting State = "testing"
+	StateUnknown    State = ""
+	StateUp         State = "up"
+	StateDown       State = "down"
+	StateStandby    State = "standby"
+	StateTesting    State = "testing"
+	StateMonitoring State = "monitoring"
 )
 
 // DownCause explains why a port is down.

@@ -93,6 +93,9 @@ func (ids neighborIdentities) remote(n swtele.Neighbor) *swtele.Device {
 	var addr claim
 	if a.IsGlobalUnicast() {
 		addr = ids.addresses[a]
+		if managed := addr.managedAt(a); managed != nil {
+			addr = claim{first: managed}
+		}
 	}
 	evidence := [...]claim{ids.macs[n.ChassisMAC], name, addr}
 	var resolved *swtele.Device

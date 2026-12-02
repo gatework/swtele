@@ -108,7 +108,15 @@ func fleet() *ledger.Ledger {
 		{MAC: w1, VLAN: 10, Port: "GigabitEthernet1/0/7", Kind: swtele.MACDynamic},
 		{MAC: w2, VLAN: 10, Port: "GigabitEthernet1/0/7", Kind: swtele.MACDynamic},
 	}
-	return ledger.New("t", time.Unix(0, 0), []*swtele.Device{core, access})
+	devices := []*swtele.Device{core, access}
+	for _, d := range devices {
+		d.Collect(swtele.DimARP, time.Unix(0, 0))
+		d.Collect(swtele.DimMAC, time.Unix(0, 0))
+		d.Collect(swtele.DimNeighbors, time.Unix(0, 0))
+		d.Collect(swtele.DimAddresses, time.Unix(0, 0))
+		d.Collect(swtele.DimSTP, time.Unix(0, 0))
+	}
+	return ledger.New("t", time.Unix(0, 0), devices)
 }
 
 func TestLocate(t *testing.T) {
@@ -121,6 +129,9 @@ func TestLocate(t *testing.T) {
 	x := locate.New(l, g, locate.Options{})
 
 	pc := x.Locate("192.0.2.10")
+	if mapped := x.Locate("::ffff:192.0.2.10"); mapped.IP != pc.IP || mapped.Confidence != pc.Confidence || len(mapped.Access) != 1 {
+		t.Errorf("mapped IPv4: %+v", mapped)
+	}
 	if pc.Confidence != locate.Exact || len(pc.Access) != 1 || pc.Access[0].Device != "access" || pc.Access[0].Interface != "GE1/0/5" {
 		t.Errorf("pc %+v", pc)
 	}
@@ -133,6 +144,9 @@ func TestLocate(t *testing.T) {
 	w := x.Locate("192.0.2.11")
 	if w.Confidence != locate.Shared || w.Access[0].Interface != "GigabitEthernet1/0/7" || w.Access[0].Neighbor != "ap-3f" {
 		t.Errorf("wireless %+v", w)
+	}
+	if peer, ok := w.AccessPeer(); !ok || peer.Kind != locate.PeerAP || peer.Evidence != "advertised_capability" || peer.Owns(w.IP, w.MAC) {
+		t.Errorf("AP-facing switch port: peer %+v, found %t", peer, ok)
 	}
 
 	// Located by MAC alone, without ARP.
@@ -166,5 +180,42 @@ func TestLocate(t *testing.T) {
 	aged := locate.New(l, topology.Build(l), locate.Options{}).Locate("192.0.2.10")
 	if aged.Confidence != locate.GatewayOnly || len(aged.Path) != 1 || len(aged.Access)+len(aged.Candidates) != 0 {
 		t.Errorf("managed transit after peer aged the entry: %+v", aged)
+	}
+}
+
+func TestAccessPeerIdentity(t *testing.T) {
+	t.Parallel()
+	l := fleet()
+	access := l.Device("access")
+	n := &access.Neighbors[1]
+	n.Protocol, n.Port = "lldp", "Ethernet1"
+	n.Capabilities = []string{"Bridge", "Router"}
+	n.SysDesc = "Comware Platform Software\nH3C WA6320-HI\nCopyright"
+	n.MgmtAddr, n.ChassisMAC = netip.MustParseAddr("192.0.2.15"), mac("0200-0000-0300")
+	query := func() locate.Location {
+		return locate.New(l, topology.Build(l), locate.Options{}).Locate("192.0.2.11")
+	}
+	got := query()
+	peer, ok := got.AccessPeer()
+	if !ok || peer.Kind != locate.PeerAP || peer.Model != "H3C WA6320-HI" || peer.Port != "Ethernet1" || peer.Evidence != "advertised_model" {
+		t.Fatalf("advertised AP model: %+v, found %t", peer, ok)
+	}
+	if peer.Owns(got.IP, got.MAC) || !peer.Owns(n.MgmtAddr, got.MAC) || !peer.Owns(netip.Addr{}, n.ChassisMAC) {
+		t.Error("peer identity must match the advertised management IP or chassis MAC")
+	}
+	n.SysDesc = "Upstream of H3C WA6320-HI"
+	access.Interfaces.Get(n.LocalPort).Desc = "TO_AP-3F"
+	if peer, ok = query().AccessPeer(); !ok || peer.Kind != locate.PeerUnknown {
+		t.Fatalf("incidental AP references identified equipment: %+v", peer)
+	}
+	n.Capabilities = []string{"W"}
+	got = query()
+	if peer, ok = got.AccessPeer(); !ok || peer.Kind != locate.PeerAP || got.Confidence != locate.Shared {
+		t.Fatalf("LLDP WLAN capability: %+v", got)
+	}
+	access.Neighbors = append(access.Neighbors, swtele.Neighbor{LocalPort: n.LocalPort, System: "other", ChassisID: "other-switch", Port: "Ethernet2", Protocol: "lldp"})
+	got = query()
+	if _, ok := got.AccessPeer(); ok || len(got.Access) != 1 || len(got.Access[0].Peers) != 2 || got.Access[0].Neighbor != "" {
+		t.Fatalf("several neighbors on one port: %+v", got)
 	}
 }

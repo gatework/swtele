@@ -79,10 +79,11 @@ const (
 
 // Graph is the topology of one ledger.
 type Graph struct {
-	Links []Link
-	roles map[portKey]Role
-	byDev map[*swtele.Device][]int // indexes into Links, either end
-	peers map[portKey]int          // preferred link index for either end or an aggregate
+	components map[*swtele.Device]int
+	Links      []Link
+	roles      map[portKey]Role
+	byDev      map[*swtele.Device][]int // indexes into Links, either end
+	peers      map[portKey]int          // preferred link index for either end or an aggregate
 }
 
 type portKey struct {
@@ -116,7 +117,9 @@ func Build(l *ledger.Ledger) *Graph {
 	slices.SortFunc(g.Links, func(a, b Link) int {
 		return cmp.Or(a.A.Device.Identity.Mgmt.Compare(b.A.Device.Identity.Mgmt), cmp.Compare(a.A.Port, b.A.Port))
 	})
+	g.MarkUnobserved(l.KnownNeighbor)
 	g.indexLinks(devices)
+	g.components = g.connectedComponents(devices)
 	return g
 }
 
@@ -466,4 +469,40 @@ func (g *Graph) add(d *swtele.Device, n swtele.Neighbor, remote *swtele.Device, 
 	}
 	observations[key] = len(g.Links)
 	g.Links = append(g.Links, link)
+}
+
+// Connected reports reachability through reciprocal neighbor links.
+func (g *Graph) Connected(a, b *swtele.Device) bool {
+	return a != nil && b != nil && (a == b || g.components[a] != 0 && g.components[a] == g.components[b])
+}
+
+func (g *Graph) connectedComponents(devices []*swtele.Device) map[*swtele.Device]int {
+	groups := make(map[*swtele.Device]int, len(devices))
+	for i, root := range devices {
+		if groups[root] != 0 {
+			continue
+		}
+		id := i + 1
+		groups[root] = id
+		queue := []*swtele.Device{root}
+		for len(queue) > 0 {
+			d := queue[0]
+			queue = queue[1:]
+			for _, idx := range g.byDev[d] {
+				k := g.Links[idx]
+				if k.State != Confirmed {
+					continue
+				}
+				next := k.B.Device
+				if next == d {
+					next = k.A.Device
+				}
+				if next != nil && groups[next] == 0 {
+					groups[next] = id
+					queue = append(queue, next)
+				}
+			}
+		}
+	}
+	return groups
 }

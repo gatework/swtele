@@ -22,12 +22,21 @@ type Neighbor struct {
 	PortDesc  string `json:"port_description,omitempty"`
 	ChassisID string `json:"chassis_id,omitempty"`
 	// ChassisMAC is ChassisID when it is a MAC address.
-	ChassisMAC   MAC        `json:"chassis_mac,omitzero"`
-	MgmtAddr     netip.Addr `json:"mgmt_address,omitzero"`
-	Platform     string     `json:"platform,omitempty"`
-	SysDesc      string     `json:"system_description,omitempty"`
-	Capabilities []string   `json:"capabilities,omitempty"`
-	PVID         Opt[int]   `json:"pvid,omitzero"`
+	ChassisMAC   MAC             `json:"chassis_mac,omitzero"`
+	MgmtAddr     netip.Addr      `json:"mgmt_address,omitzero"`
+	Platform     string          `json:"platform,omitempty"`
+	SysDesc      string          `json:"system_description,omitempty"`
+	Capabilities []string        `json:"capabilities,omitempty"`
+	Power        AdvertisedPower `json:"advertised_power,omitzero"`
+	PVID         Opt[int]        `json:"pvid,omitzero"`
+}
+
+// AdvertisedPower records IEEE 802.3 LLDP power declarations in their reported units.
+type AdvertisedPower struct {
+	PSEState  string `json:"pse_state,omitempty"`
+	PDState   string `json:"pd_state,omitempty"`
+	Requested string `json:"requested,omitempty"`
+	Allocated string `json:"allocated,omitempty"`
 }
 
 // LogEvent is one notable device log message.

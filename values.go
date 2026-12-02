@@ -106,9 +106,17 @@ func (m MAC) String() string {
 	return b.String()
 }
 
-// OUI returns the organizationally unique identifier, the first three
-// octets, as "xx:xx:xx".
-func (m MAC) OUI() string { return m.String()[:8] }
+// OUI returns the registry prefix of a globally administered unicast MAC.
+// An absent, group or locally administered address cannot identify a vendor.
+func (m MAC) OUI() string {
+	if m.IsZero() || m.Multicast() || m.LocallyAdministered() {
+		return ""
+	}
+	return fmt.Sprintf("%02x:%02x:%02x", m[0], m[1], m[2])
+}
+
+// LocallyAdministered reports an address with the U/L bit set.
+func (m MAC) LocallyAdministered() bool { return m[0]&2 != 0 }
 
 // Multicast reports a group address (I/G bit set).
 func (m MAC) Multicast() bool { return m[0]&1 == 1 }

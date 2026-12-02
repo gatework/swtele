@@ -86,9 +86,18 @@ func (d *Device) Name() string {
 	return d.Identity.Mgmt.String()
 }
 
+// SameInventoryDevice reports whether an address and stable ID refer to this
+// observation. Records written without an explicit ID use the management address.
+func (d *Device) SameInventoryDevice(id device.Device) bool {
+	if d == nil || d.Identity.Mgmt.Unmap() != id.Mgmt.Unmap() {
+		return false
+	}
+	return cmp.Or(d.Identity.ID, d.Identity.Mgmt.Unmap().String()) == cmp.Or(id.ID, id.Mgmt.Unmap().String())
+}
+
 // SelectionIdentity fills missing inventory attributes from this device's recorded observations.
 func (d *Device) SelectionIdentity(id device.Device) device.Device {
-	if d == nil {
+	if d == nil || id.Mgmt.IsValid() && !d.SameInventoryDevice(id) {
 		return id
 	}
 	old := d.Identity
@@ -112,7 +121,7 @@ func (d *Device) SelectionIdentity(id device.Device) device.Device {
 
 // Matches applies the same exclusion to the inventory name, observed hostname and backed-up hostname.
 func (d *Device) Matches(sel device.Selector, id device.Device, aliases ...string) bool {
-	if d == nil {
+	if d == nil || id.Mgmt.IsValid() && !d.SameInventoryDevice(id) {
 		return sel.MatchNames(id, aliases...)
 	}
 	var configured string
@@ -179,9 +188,10 @@ func (d *Device) CollectedAt(dim evidence.Dimension) time.Time {
 }
 
 // SampleInterval returns the elapsed time between distinct observations of
-// dim, or zero when either time is unknown or the newer batch reuses old data.
+// dim on the same inventory device, or zero when either time is unknown
+// or the newer batch reuses old data.
 func (d *Device) SampleInterval(previous *Device, dim evidence.Dimension) time.Duration {
-	if previous == nil {
+	if previous == nil || !d.SameInventoryDevice(previous.Identity) {
 		return 0
 	}
 	before, after := previous.CollectedAt(dim), d.CollectedAt(dim)
