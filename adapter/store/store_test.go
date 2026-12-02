@@ -1,15 +1,18 @@
 package store_test
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 
@@ -19,6 +22,105 @@ import (
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/metrics"
 )
+
+func TestLegacyReceiptSurvivesParentPruning(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(100, 0).UTC()
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+	d.Observe(swtele.DimInterfaces, evidence.StatusComplete)
+	d.Collect(swtele.DimInterfaces, at)
+	rc := cache.Receipt{Device: d.Identity, Source: cache.SourceCollected, Dimensions: []cache.DimensionReceipt{{
+		Dimension: swtele.DimInterfaces, Status: evidence.StatusPartial, Source: cache.SourceCollected, ObservedAt: at,
+		Commands: []cache.CommandReceipt{{Command: "show interface", Source: cache.SourceCollected, ObservedAt: at,
+			Digest: evidence.DigestString("synthetic response")}, {Command: "show interface brief", Source: cache.SourceUnavailable}},
+	}}}
+	inputs := map[string]evidence.Digest{d.Identity.Mgmt.String(): evidence.DigestString("synthetic capture")}
+	parent, err := s.Publish(ctx, "", ledger.Manifest{At: at, Inputs: inputs, Receipts: []cache.Receipt{rc}}, []*swtele.Device{d}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setLegacySchema := func(m ledger.Manifest) {
+		t.Helper()
+		m.Schema = 1
+		body, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(s.Root(), "ledger", m.Batch, "manifest.json"), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setLegacySchema(parent)
+	check := func() {
+		t.Helper()
+		l, _, err := s.Load(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := l.Device(d.Identity.Mgmt.String())
+		obs := stored.Acquisition[swtele.DimInterfaces]
+		if stored.Coverage.Status(swtele.DimInterfaces) != evidence.StatusPartial || !obs.ObservedAt.Equal(at) ||
+			!slices.Equal(obs.Commands, rc.Dimensions[0].Commands) {
+			t.Fatalf("legacy model: %+v", obs)
+		}
+	}
+	check()
+	// Version-one replays lost their receipts even when the exact source
+	// batch was still present. This raw fingerprint links the two.
+	replayed, err := s.Publish(ctx, parent.Batch, ledger.Manifest{At: at.Add(time.Minute), Inputs: inputs, ReplayedFrom: parent.Batch}, []*swtele.Device{d}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setLegacySchema(replayed)
+	check()
+	other := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.2")}, at.Add(time.Hour))
+	child, err := s.SaveDerived(ctx, replayed, other.Observed, []*swtele.Device{other}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.Prune(ctx, 1); err != nil || n != 2 {
+		t.Fatalf("pruned %d, error %v", n, err)
+	}
+	check()
+	// A v1 online replay with its only ancestor already pruned has no
+	// recoverable command plan, even when its successful reply decoded fully.
+	missing, err := s.Publish(ctx, child.Batch, ledger.Manifest{At: at.Add(2 * time.Hour), Inputs: inputs, ReplayedFrom: parent.Batch}, []*swtele.Device{d}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setLegacySchema(missing)
+	app := workflow.App{Ledgers: s, Now: func() time.Time { return at.Add(time.Minute) }}
+	loadFresh := func() (workflow.RefreshResult, *swtele.Device, error) {
+		t.Helper()
+		v, err := app.Open(ctx, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dev := v.Ledger.Device(d.Identity.Mgmt.String())
+		res, _, err := app.Refresh(ctx, v, workflow.RefreshRequest{Devices: []*swtele.Device{dev}, Dims: []evidence.Dimension{swtele.DimInterfaces}, MaxAge: time.Hour})
+		return res, dev, err
+	}
+	res, gap, err := loadFresh()
+	if !errors.Is(err, workflow.ErrNoRefresher) || len(res.Fresh) != 0 || !gap.UnverifiedPlan ||
+		gap.Coverage.Status(swtele.DimInterfaces) != evidence.StatusPartial || len(gap.Acquisition) != 0 {
+		t.Fatalf("lost online plan: reused %v, status %s, error %v", res.Fresh, gap.Coverage.Status(swtele.DimInterfaces), err)
+	}
+	// A pure offline import still describes the snapshot's decoded coverage.
+	offline, err := s.Publish(ctx, missing.Batch, ledger.Manifest{At: at.Add(3 * time.Hour), Inputs: inputs}, []*swtele.Device{d}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setLegacySchema(offline)
+	res, imported, err := loadFresh()
+	if err != nil || len(res.Fresh) != 1 || imported.UnverifiedPlan || len(imported.Acquisition) != 0 {
+		t.Fatalf("legacy offline input: reused %v, unverified %v, error %v", res.Fresh, imported.UnverifiedPlan, err)
+	}
+}
 
 func TestRoundTripAndPrune(t *testing.T) {
 	t.Parallel()

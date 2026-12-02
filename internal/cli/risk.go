@@ -2,6 +2,7 @@ package cli
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/lifecycle"
 	"github.com/gatework/netops/report"
 
@@ -19,21 +21,25 @@ import (
 	"github.com/gatework/swtele/internal/workflow"
 )
 
-// assessDevices runs the risk catalog over the selected devices.
-func (a *app) assessDevices(cmd *cobra.Command, s *session) ([]workflow.DeviceAssessment, error) {
+// assess applies the same risk and lifecycle policies to a batch selection.
+func (s *session) assess(ctx context.Context) ([]workflow.DeviceAssessment, error) {
 	in := map[*swtele.Device]bool{}
 	for _, d := range s.devs {
 		in[d] = true
 	}
-	res, err := s.v.Assess(cmd.Context(), s.r.Policy, func(d *swtele.Device) bool { return in[d] })
+	res, err := s.v.Assess(ctx, s.r.Policy, func(d *swtele.Device) bool { return in[d] })
 	if err != nil {
 		return nil, fmt.Errorf("风险评估失败：%w", err)
 	}
 	if s.r.Lifecycle != nil {
 		verdicts := s.v.Lifecycle(*s.r.Lifecycle, s.devs)
 		for n := range res {
-			if v, ok := verdicts[res[n].Device]; ok && !v.Compliant() {
-				res[n].Assessment.Findings = append(res[n].Assessment.Findings, lifecycleFinding(v))
+			v := verdicts[res[n].Device]
+			res[n].Lifecycle = v.Status
+			if !v.Compliant() {
+				f := lifecycleFinding(v)
+				res[n].Assessment.Findings = append(res[n].Assessment.Findings, f)
+				res[n].Assessment.Counts[f.Severity]++
 			}
 		}
 	}
@@ -50,6 +56,7 @@ var lifecycleText = map[lifecycle.Status]string{
 // lifecycleFinding renders a verdict as a finding about the device.
 func lifecycleFinding(v lifecycle.Verdict) assess.Finding {
 	f := v.Finding()
+	f.Fields = append(f.Fields, evidence.Field{Key: "mgmt", Value: v.Device.Mgmt.String()})
 	f.Subject = assess.NewSubject("device", v.Device.Name)
 	f.Title = lifecycleText[v.Status]
 	f.Detail = fmt.Sprintf("当前 %s", dash(v.Version))
@@ -77,8 +84,6 @@ func filter(res []workflow.DeviceAssessment, floor assess.Severity, rule string)
 	return out
 }
 
-func findingKey(f assess.Finding) string { return string(f.Rule) + "|" + f.Subject.String() }
-
 // riskFilters select findings.
 type riskFilters struct {
 	severity, category string
@@ -94,10 +99,11 @@ func (f *riskFilters) add(cmd *cobra.Command, fixedRules bool) {
 	if !fixedRules {
 		fl.StringSliceVar(&f.rules, "rule", nil, flagRule)
 	}
-	fl.StringSliceVar(&f.exclude, "exclude", nil, flagExclude)
+	fl.StringSliceVar(&f.exclude, "exclude-rule", nil, flagExclude)
 	fl.BoolVar(&f.detail, "detail", fixedRules, flagRiskDetail)
 	fl.BoolVar(&f.newOnly, "new", false, flagNew)
 	fl.BoolVar(&f.resolved, "resolved", false, flagResolved)
+	cmd.MarkFlagsMutuallyExclusive("new", "resolved")
 }
 
 // select applies the filters; with --new or --resolved it compares with
@@ -116,34 +122,41 @@ func (a *app) selectFindings(cmd *cobra.Command, s *session, f *riskFilters) ([]
 		}
 		return !slices.ContainsFunc(f.exclude, func(p string) bool { return strings.HasPrefix(string(x.Rule), p) })
 	}
-	res, err := a.assessDevices(cmd, s)
+	res, err := s.assess(cmd.Context())
 	if err != nil {
 		return nil, err
 	}
-	cur := slices.DeleteFunc(filter(res, assess.SeverityInfo, ""), func(x assess.Finding) bool { return !keep(x) })
 	if !f.newOnly && !f.resolved {
-		return cur, nil
+		return slices.DeleteFunc(filter(res, floor, ""), func(x assess.Finding) bool { return !keep(x) }), nil
 	}
 	if s.v.Prev == nil {
 		return nil, fmt.Errorf("批次 %s 之前没有批次，无法比较新增或消失的发现", s.v.Ledger.Batch)
 	}
-	prevRes, err := s.v.AssessPrevious(cmd.Context(), s.r.Policy, s.devs)
+	prev, err := s.r.App.PreviousView(cmd.Context(), s.v)
 	if err != nil {
 		return nil, err
 	}
-	prev := slices.DeleteFunc(filter(prevRes, assess.SeverityInfo, ""), func(x assess.Finding) bool { return !keep(x) })
-	was := map[string]bool{}
-	for _, x := range prev {
-		was[findingKey(x)] = true
+	selected := make(map[string]bool, len(s.devs))
+	for _, d := range s.devs {
+		selected[d.Identity.Mgmt.String()] = true
 	}
-	now := map[string]bool{}
-	for _, x := range cur {
-		now[findingKey(x)] = true
+	past := &session{r: s.r, v: prev}
+	for _, d := range prev.Ledger.Devices() {
+		if selected[d.Identity.Mgmt.String()] {
+			past.devs = append(past.devs, d)
+		}
+	}
+	if sp := a.refresh[cmd]; cmd.Flags().Changed("exclude") || sp != nil && (sp.on || sp.collect || s.runtime) {
+		past.v = prev.ForDevices(past.devs, nil)
+	}
+	was, err := past.assess(cmd.Context())
+	if err != nil {
+		return nil, err
 	}
 	if f.resolved {
-		return slices.DeleteFunc(prev, func(x assess.Finding) bool { return now[findingKey(x)] }), nil
+		res, was = was, res
 	}
-	return slices.DeleteFunc(cur, func(x assess.Finding) bool { return was[findingKey(x)] }), nil
+	return changedFindings(res, was, keep), nil
 }
 
 func (a *app) riskCmd() *cobra.Command {
@@ -168,10 +181,24 @@ func (a *app) findingsCmd(use, alias, short string, fixed []string, example stri
 			if err != nil {
 				return err
 			}
-			fs, err := a.selectFindings(cmd, s, &f)
+			floor, err := parseSeverity(f.severity)
 			if err != nil {
 				return err
 			}
+			threshold, err := parseSeverity(a.failOn)
+			if err != nil {
+				return err
+			}
+			all := f
+			if threshold != assess.SeverityUnset && threshold < floor {
+				all.severity = a.failOn
+			}
+			fs, err := a.selectFindings(cmd, s, &all)
+			if err != nil {
+				return err
+			}
+			a.thresholdHit = threshold != assess.SeverityUnset && slices.ContainsFunc(fs, func(x assess.Finding) bool { return x.Severity >= threshold })
+			fs = slices.DeleteFunc(fs, func(x assess.Finding) bool { return x.Severity < floor })
 			if f.detail {
 				t := &report.Table{Columns: []string{"级别", "设备", "对象", "问题", "说明", "规则"}}
 				for _, x := range fs {
@@ -184,6 +211,7 @@ func (a *app) findingsCmd(use, alias, short string, fixed []string, example stri
 				fmt.Sprintf("共 %d 条发现；--detail 查看明细，--rule 规则前缀 限定范围", len(fs)), s.dataNote())
 		},
 	}
+	cmd.Flags().StringVar(&a.failOn, "fail-on", "", "存在达到该严重级的发现时返回 3")
 	f.add(cmd, len(fixed) > 0)
 	o.add(cmd, 200)
 	return cmd
@@ -210,7 +238,7 @@ func ruleSummary(fs []assess.Finding) *report.Table {
 			by[k] = g
 		}
 		g.n++
-		g.devices[x.Subject.Parts()[0].Key] = true
+		g.devices[findingField(x, "mgmt")] = true
 	}
 	keys := slices.SortedFunc(maps.Keys(by), func(x, y key) int {
 		return cmp.Or(cmp.Compare(y.sev, x.sev), cmp.Compare(by[y].n, by[x].n), strings.Compare(string(x.rule), string(y.rule)))
@@ -226,7 +254,7 @@ func ruleSummary(fs []assess.Finding) *report.Table {
 // printRisks prints the health score and the findings of d in the
 // device view; hints (info) are left out.
 func (a *app) printRisks(cmd *cobra.Command, s *session, d *swtele.Device) error {
-	res, err := a.assessDevices(cmd, &session{v: s.v, r: s.r, devs: []*swtele.Device{d}})
+	res, err := (&session{v: s.v, r: s.r, devs: []*swtele.Device{d}}).assess(cmd.Context())
 	if err != nil || len(res) == 0 {
 		return err
 	}
@@ -245,7 +273,7 @@ func (a *app) printRisks(cmd *cobra.Command, s *session, d *swtele.Device) error
 
 // printPortRisks prints the findings about one port.
 func (a *app) printPortRisks(cmd *cobra.Command, s *session, d *swtele.Device, i *swtele.Interface) error {
-	res, err := a.assessDevices(cmd, &session{v: s.v, r: s.r, devs: []*swtele.Device{d}})
+	res, err := (&session{v: s.v, r: s.r, devs: []*swtele.Device{d}}).assess(cmd.Context())
 	if err != nil || len(res) == 0 {
 		return err
 	}

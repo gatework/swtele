@@ -116,7 +116,7 @@ var (
 // cover ports where LLDP is off.
 func decodeCDP(doc *clidoc.Doc, st *state) {
 	pre, blocks := doc.Blocks(cdpStart.MatchString)
-	count := 0
+	var cdp []swtele.Neighbor
 	for _, l := range pre {
 		if clidoc.Rule(l.Text) {
 			doc.Mark(l)
@@ -128,13 +128,11 @@ func decodeCDP(doc *clidoc.Doc, st *state) {
 			doc.Issue(clidoc.IssueValue, &block[0])
 			continue
 		}
-		count++
 		port(st, n.LocalPort)
-		if merged := mergeCDP(st.dev, n); !merged {
-			st.dev.Neighbors = append(st.dev.Neighbors, n)
-		}
+		cdp = append(cdp, n)
 	}
-	doc.CheckCount("Total cdp entries displayed", count)
+	doc.CheckCount("Total cdp entries displayed", len(cdp))
+	clidoc.MergeCDP(st.dev, cdp)
 }
 
 func cdpNeighbor(doc *clidoc.Doc, block []parse.Line) swtele.Neighbor {
@@ -190,22 +188,4 @@ func cdpNeighbor(doc *clidoc.Doc, block []parse.Line) swtele.Neighbor {
 		doc.Mark(l)
 	}
 	return n
-}
-
-// mergeCDP fills the platform of the LLDP neighbor on the same port and
-// remote port; it reports whether one was found.
-func mergeCDP(dev *swtele.Device, cdp swtele.Neighbor) bool {
-	for i := range dev.Neighbors {
-		n := &dev.Neighbors[i]
-		if n.Protocol != "lldp" || swtele.InterfaceKey(n.LocalPort) != swtele.InterfaceKey(cdp.LocalPort) ||
-			swtele.InterfaceKey(n.Port) != swtele.InterfaceKey(cdp.Port) {
-			continue
-		}
-		n.Platform = cdp.Platform
-		if !n.MgmtAddr.IsValid() {
-			n.MgmtAddr = cdp.MgmtAddr
-		}
-		return true
-	}
-	return false
 }

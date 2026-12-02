@@ -50,7 +50,7 @@ func (c Context) prev(d *swtele.Device) *swtele.Device {
 	if c.Prev == nil {
 		return nil
 	}
-	return c.Prev.Device(d.Identity.Mgmt.String())
+	return c.Prev.ByMgmt(d.Identity.Mgmt)
 }
 
 // sortDevices orders rows by device address.

@@ -81,6 +81,38 @@ func TestHostAdapter(t *testing.T) {
 	}
 }
 
+func TestPeerIndexUsesCurrentLinkAndAggregateMembers(t *testing.T) {
+	t.Parallel()
+	d := swtele.New(device.Device{Name: "switch", Mgmt: netip.MustParseAddr("192.0.2.1")}, time.Time{})
+	r := swtele.New(device.Device{Name: "router", Mgmt: netip.MustParseAddr("192.0.2.2")}, time.Time{})
+	d.Neighbors = []swtele.Neighbor{
+		{LocalPort: "Ethernet1/1", Protocol: "lldp", System: "outside", Port: "eth0"},
+		{LocalPort: "Ethernet1/2", Protocol: "lldp", System: "router", Port: "Ethernet1/3"},
+	}
+	d.Aggregates = []swtele.Aggregate{
+		{Name: "port-channel9", Members: []swtele.AggMember{{Port: "Eth1/1"}, {Port: "Eth1/2"}}},
+		{Name: "port-channel10", Members: []swtele.AggMember{{Port: "Eth1/1"}}},
+	}
+	g := topology.Build(ledger.New("x", time.Time{}, []*swtele.Device{d, r}))
+	g.MarkUnobserved(func(n swtele.Neighbor) bool { return n.System == "outside" })
+	for _, tc := range []struct {
+		d, want *swtele.Device
+		port    string
+		outside bool
+	}{
+		{d, r, "Po9", false}, {d, r, "Eth1/2", false}, {r, d, "Eth1/3", false},
+		{d, nil, "Eth1/1", true}, {d, nil, "Po10", true},
+	} {
+		got, ok := g.Peer(tc.d, tc.port)
+		if !ok || got.Device != tc.want || got.Unobserved != tc.outside {
+			t.Errorf("%s: peer %+v, found=%v", tc.port, got, ok)
+		}
+	}
+	if _, ok := g.Peer(d, "Ethernet1/4"); ok {
+		t.Error("port without a link has a peer")
+	}
+}
+
 func TestDiscover(t *testing.T) {
 	t.Parallel()
 	d := swtele.New(device.Device{Name: "core", Mgmt: netip.MustParseAddr("192.0.2.1")}, time.Unix(0, 0))

@@ -34,14 +34,12 @@ type onlineFixture struct {
 // Two selected hosts and one outside the site form the parent fleet.
 func newOnlineFixture(t *testing.T) onlineFixture {
 	t.Helper()
-	inv := inventoryIndex{}
 	var devices []device.Device
 	var hosts []netip.Addr
 	for i, site := range []string{"hq", "hq", "branch"} {
 		h := netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)})
 		d := device.Device{ID: h.String(), Mgmt: h, Site: site, Platform: "h3c"}
 		devices, hosts = append(devices, d), append(hosts, h)
-		inv[h] = d
 	}
 	dir := t.TempDir()
 	st, err := store.Open(dir)
@@ -53,14 +51,14 @@ func newOnlineFixture(t *testing.T) onlineFixture {
 		t.Fatal(err)
 	}
 	fd := &fakeDialer{offline: map[netip.Addr]bool{}}
-	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: devices,
+	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: fixtureInventory(t, devices...),
 		raw: raw, snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 1, timeout: time.Minute}
-	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Collector: c, Refresher: c, Inventory: inv, OpenSource: Source}
+	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Collector: c, Refresher: c, Inventory: c.inv.Inventory, OpenSource: Source}
 	source, err := Source(seedDir(t, time.Now().Add(-48*time.Hour), hosts...))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.Import(t.Context(), source, nil); err != nil {
+	if _, err := app.Import(t.Context(), source, nil, device.Selector{}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := app.Open(t.Context(), "", false)
@@ -84,7 +82,11 @@ func TestCollectUpdatesOnlySuccessfulTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.dial.offline[ds[1].Identity.Mgmt] = true
-	cr, ir, err := f.app.Collect(t.Context(), []string{"site=hq"}, nil)
+	sel, err := device.ParseSelector("site=hq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr, ir, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +108,7 @@ func TestCollectUpdatesOnlySuccessfulTargets(t *testing.T) {
 		}
 	}
 	f.dial.offline[h] = true
-	_, _, err = f.app.Collect(t.Context(), []string{"site=hq"}, nil)
+	_, _, err = f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{})
 	latest, lerr := f.app.Ledgers.Latest(t.Context())
 	if !errors.Is(err, workflow.ErrNoCaptures) || lerr != nil || latest != v.Manifest.Batch {
 		t.Fatalf("failed round published: %s %v %v", latest, err, lerr)
@@ -183,7 +185,7 @@ func TestCPURefreshKeepsAttachmentObservationTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.app.Import(ctx, f.source, nil); err != nil {
+	if _, err := f.app.Import(ctx, f.source, nil, device.Selector{}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := f.app.Open(ctx, "", false)
@@ -258,7 +260,7 @@ func TestRefreshNamedParentAndConcurrentLatest(t *testing.T) {
 	t.Parallel()
 	f := newOnlineFixture(t)
 	ctx := t.Context()
-	if _, err := f.app.Import(ctx, f.source, nil); err != nil {
+	if _, err := f.app.Import(ctx, f.source, nil, device.Selector{}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := f.app.Open(ctx, f.parent.Manifest.Batch, true)
@@ -281,7 +283,11 @@ func TestRefreshVerifiesRecordedPrompts(t *testing.T) {
 	ctx := t.Context()
 	h := f.parent.Ledger.Devices()[0].Identity.Mgmt
 	f.dial.recorded = &capture.Prompts{Before: "\x00<before>", After: " <after> "}
-	if _, _, err := f.app.Collect(ctx, []string{h.String()}, nil); err != nil {
+	sel, err := device.ParseSelector(h.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.app.Collect(ctx, sel, nil, workflow.CollectionEvents{}); err != nil {
 		t.Fatal(err)
 	}
 	f.app.OpenSource = nil
@@ -310,5 +316,34 @@ func TestRefreshVerifiesRecordedPrompts(t *testing.T) {
 	req.Devices = v.Ledger.Devices()[:1]
 	if _, _, err := f.app.Refresh(ctx, v, req); !errors.Is(err, workflow.ErrNoSource) {
 		t.Fatalf("changed recorded prompt: %v", err)
+	}
+}
+
+func TestAcquisitionExcludesInventoryAndObservedIdentitiesBeforeOpeningSessions(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	inventory := f.c.inv.All()
+	for i := range inventory {
+		inventory[i].Vendor, inventory[i].Model = "H3C", "S5130"
+	}
+	inventory[1].Name = "lab-sw"
+	f.c.inv = fixtureInventory(t, inventory...)
+	f.app.Inventory = f.c.inv.Inventory
+	sel, err := device.ParseSelection([]string{"site=hq,vendor=h3c,model=S51*"}, []string{"hostname=LAB-*"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr, _, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{})
+	if err != nil || cr.Devices != 1 || len(cr.Receipts) != 1 || cr.Receipts[0].Device.Mgmt != inventory[0].Mgmt {
+		t.Fatalf("unexpected collection targets: %+v %v", cr.Receipts, err)
+	}
+	f.c.liveDialer = func() (ops.Dialer, error) { t.Fatal("empty selection initialized a dialer"); return nil, ErrCollect }
+	none, err := device.ParseSelection(nil, []string{"ip=192.0.2.1-3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr, _, err = f.app.Collect(t.Context(), none, nil, workflow.CollectionEvents{})
+	if cr.Devices != 0 || !errors.Is(err, workflow.ErrNoCaptures) {
+		t.Fatalf("empty scope: %d %v", cr.Devices, err)
 	}
 }

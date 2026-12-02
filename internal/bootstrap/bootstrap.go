@@ -17,6 +17,7 @@ import (
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/event"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/lifecycle"
 	"github.com/gatework/netops/notify"
@@ -69,7 +70,8 @@ type Config struct {
 	// commands. Credentials come from NC_DEVICE_USERNAME/PASSWORD (or the
 	// platform-specific NC_<PLATFORM>_* variables) in ~/.gatework/.env.
 	SSH           SSH    `yaml:"ssh"`
-	Workers       int    `yaml:"workers"`
+	Parallel      int    `yaml:"parallel,omitempty"`
+	Workers       int    `yaml:"workers,omitempty"`
 	DeviceTimeout string `yaml:"device_timeout"`
 	ExtraCommands bool   `yaml:"extra_commands"`
 	// Lifecycle is a netops lifecycle policy file: target and minimum
@@ -129,7 +131,8 @@ type Settings struct {
 	Path, EnvFile, Environment string
 	Disabled, Pinned, Offline  bool
 	// Query delays credentials until a device actually needs a connection.
-	Query bool
+	Query   bool
+	Workers int
 }
 
 // LoadSettings wires resources with optional settings discovery.
@@ -235,6 +238,10 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 			return Config{}, nil, fmt.Errorf("bootstrap: %s: %w", path, err)
 		}
 	}
+	cfg.Workers = cmp.Or(opts.Workers, cfg.Parallel, cfg.Workers)
+	if cfg.Workers < 0 {
+		return Config{}, nil, fmt.Errorf("%w: parallel must be positive", nboot.ErrConfig)
+	}
 	profile, err := env.ReadEnvironment(ctx, opts.Environment, cfg.Environment)
 	if err != nil {
 		return Config{}, nil, err
@@ -266,6 +273,9 @@ func newApp(ctx context.Context, cfg Config, data string) (*workflow.App, error)
 	}
 	app := &workflow.App{
 		Ledgers: st, History: hist, Keep: time.Duration(keep) * 24 * time.Hour, Retain: 30,
+		Dimensions: func(platform string) []evidence.Dimension {
+			return vendors.ProfileDimensions(platform, cfg.ExtraCommands)
+		},
 		Decoder:    decoder{loc: time.FixedZone(fmt.Sprintf("UTC%+d", hours), hours*3600)},
 		OpenSource: Source,
 	}
@@ -279,7 +289,7 @@ func newApp(ctx context.Context, cfg Config, data string) (*workflow.App, error)
 func wireInventory(ctx context.Context, r *Resources, inventoryPath string, credentials credentialSource, offline bool) error {
 	inv, err := inventory.ReadFile(ctx, inventoryPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 	}
 	r.Inventory, r.App.Inventory = inv, inv
 	var snapshots ops.Snapshots
@@ -289,12 +299,12 @@ func wireInventory(ctx context.Context, r *Resources, inventoryPath string, cred
 	if offline && snapshots == nil {
 		return nil
 	}
-	c, err := newCollector(r.Config, credentials, inv.All(), r.Data, snapshots)
+	c, err := newCollector(r.Config, credentials, inv, r.Data, snapshots)
 	if err != nil {
 		return err
 	}
 	r.runtime = c
-	if !offline && len(c.inv) > 0 {
+	if !offline && inv.Len() > 0 {
 		r.App.Collector, r.App.Refresher = c, c
 	}
 	return nil

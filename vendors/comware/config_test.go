@@ -89,3 +89,23 @@ func TestOverlay(t *testing.T) {
 		t.Errorf("Vlan10 %+v", p)
 	}
 }
+
+func TestConfiguredAddressAndRouteMasks(t *testing.T) {
+	t.Parallel()
+	for _, mask := range []string{"24", "255.255.255.0", "255.0.255.0", "33"} {
+		d := swtele.New(device.Device{}, time.Time{})
+		cfg := "interface Vlan-interface10\n ip address 192.0.2.9 " + mask +
+			"\n#\n ip route-static 192.0.2.9 " + mask + " 198.51.100.1\n#\nreturn"
+		if err := comware.Overlay(t.Context(), d, cfg, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		ips, routes := d.Config.Port("Vlan10").Addresses, d.Config.Static
+		if mask == "24" || mask == "255.255.255.0" {
+			if len(ips) != 1 || ips[0].String() != "192.0.2.9/24" || len(routes) != 1 || routes[0].Prefix.String() != "192.0.2.0/24" {
+				t.Errorf("mask %s: interfaces=%v routes=%v", mask, ips, routes)
+			}
+		} else if len(ips) != 0 || len(routes) != 0 {
+			t.Errorf("invalid mask %s supplied facts: %v %v", mask, ips, routes)
+		}
+	}
+}

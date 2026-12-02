@@ -29,7 +29,22 @@ func (s *Store) inputDir() string {
 	return filepath.Join(s.Root(), "raw", pendingInputs)
 }
 
-func (s *Store) installInputs(ctx context.Context, batch string, inputs []capture.Capture) error {
+// beginPublication makes even a batch with no new raw inputs recoverable.
+func (s *Store) beginPublication(ctx context.Context, batch string) error {
+	tx := s.inputDir()
+	for _, area := range []string{"new", "old", "absent"} {
+		if err := disk.PrepareDir(filepath.Join(tx, area)); err != nil {
+			return err
+		}
+	}
+	if err := errors.Join(disk.SyncDir(s.Root()), disk.SyncDir(filepath.Dir(tx))); err != nil {
+		return err
+	}
+	_, err := disk.WriteFile(ctx, filepath.Join(tx, "batch"), []byte(batch))
+	return err
+}
+
+func (s *Store) installInputs(ctx context.Context, inputs []capture.Capture) error {
 	if len(inputs) == 0 {
 		return nil
 	}
@@ -37,11 +52,6 @@ func (s *Store) installInputs(ctx context.Context, batch string, inputs []captur
 	cache, err := snapshot.Open(filepath.Dir(tx))
 	if err != nil {
 		return err
-	}
-	for _, area := range []string{"new", "old", "absent"} {
-		if err := disk.PrepareDir(filepath.Join(tx, area)); err != nil {
-			return err
-		}
 	}
 	hosts := make(map[netip.Addr]bool, len(inputs))
 	for _, c := range inputs {
@@ -53,13 +63,6 @@ func (s *Store) installInputs(ctx context.Context, batch string, inputs []captur
 		if err := snapshot.WriteDir(ctx, filepath.Join(tx, "new", h.String()), c); err != nil {
 			return err
 		}
-	}
-	if err := errors.Join(disk.SyncDir(s.Root()), disk.SyncDir(cache.Root())); err != nil {
-		return err
-	}
-	// The durable marker comes after staging and before touching any live host.
-	if _, err := disk.WriteFile(ctx, filepath.Join(tx, "batch"), []byte(batch)); err != nil {
-		return err
 	}
 	for _, c := range inputs {
 		h := c.Host.Unmap()

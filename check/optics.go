@@ -93,7 +93,7 @@ func moduleHealth(in assess.Input[*Target]) []assess.Finding {
 		check := func(what string, r swtele.Reading, unit string) {
 			if lvl := r.Level(); lvl == swtele.LevelWarn || lvl == swtele.LevelAlarm {
 				out = append(out, finding(t, portSubject(t.Device, i.Name), what+"越限",
-					fmt.Sprintf("%s %.2f %s（%s）", what, r.Value.V, unit, levelName(lvl)), field("level", lvl)))
+					fmt.Sprintf("%s %.2f %s（%s）", what, r.Value.V, unit, levelName(lvl)), field("level", lvl), field("component", what)))
 			}
 		}
 		check("模块温度", x.Temp, "°C")
@@ -127,7 +127,7 @@ func rxMargin(in assess.Input[*Target]) []assess.Finding {
 			}
 			if m := l.RxPower.Value.V - lo.V; m < limit {
 				out = append(out, finding(t, portSubject(t.Device, i.Name), "收光接近下限",
-					fmt.Sprintf("通道 %d 收光 %.2f dBm，距下限 %.2f dB", l.Index, l.RxPower.Value.V, m), field("margin_db", round(m))))
+					fmt.Sprintf("通道 %d 收光 %.2f dBm，距下限 %.2f dB", l.Index, l.RxPower.Value.V, m), field("margin_db", round(m)), field("lane", l.Index)))
 			}
 		}
 	}
@@ -163,7 +163,7 @@ func linkLoss(in assess.Input[*Target]) []assess.Finding {
 	mm, sm := in.Params.Number("multimode_db"), in.Params.Number("singlemode_db")
 	var out []assess.Finding
 	for _, link := range t.Graph.LinksOf(t.Device) {
-		if !link.ConfirmedWith(swtele.DimOptics, swtele.DimInterfaces) {
+		if !t.confirmed(link, swtele.DimOptics, swtele.DimInterfaces) {
 			continue
 		}
 		local, remote := t.Device.Interfaces.Get(link.A.Port), link.B.Device.Interfaces.Get(link.B.Port)
@@ -181,7 +181,7 @@ func linkLoss(in assess.Input[*Target]) []assess.Finding {
 		if loss := tx.V - rx.V; loss > budget {
 			f := finding(t, portSubject(t.Device, local.Name), "光链路衰耗过大",
 				fmt.Sprintf("对端 %s %s 发光 %.2f dBm，本端收光 %.2f dBm，衰耗 %.2f dB", link.B.Device.Name(), remote.Name, tx.V, rx.V, loss),
-				field("loss_db", round(loss)), field("peer", link.B.Device.Name()), field("peer_port", remote.Name))
+				field("loss_db", round(loss)), field("peer", link.B.Device.Name()), field("peer_mgmt", link.B.Device.Identity.Mgmt), field("peer_port", remote.Name))
 			f.Remediation = &assess.Remediation{Summary: "检查光纤、跳线、配线架与熔接点；确认两端模块类型与波长一致", Manual: true}
 			out = append(out, f)
 		}

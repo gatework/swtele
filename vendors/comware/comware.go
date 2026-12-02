@@ -63,7 +63,8 @@ type state struct {
 	loc *time.Location
 	// lldpListed counts neighbors in the list output, for the cross-check
 	// against the verbose output.
-	lldpListed swtele.Opt[int]
+	lldpListed    swtele.Opt[int]
+	hasLLDPDetail bool
 }
 
 // steps run in order: display interface first, as the master list.
@@ -119,7 +120,10 @@ func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options)
 		loc = time.UTC
 	}
 	dev := swtele.New(id, c.RecordedAt())
-	newState := func(d *swtele.Device) *state { return &state{dev: d, loc: loc} }
+	_, hasDetail := c.Output(cmdLLDPVerbose)
+	newState := func(d *swtele.Device) *state {
+		return &state{dev: d, loc: loc, hasLLDPDetail: hasDetail}
+	}
 	if err := clidoc.Run(ctx, dev, c, steps, newState, o.OnOutput); err != nil {
 		return nil, fmt.Errorf("comware: %w", err)
 	}

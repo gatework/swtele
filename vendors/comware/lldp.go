@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/neighbor"
 
 	"github.com/gatework/swtele"
@@ -50,6 +51,12 @@ func decodeLLDPList(doc *clidoc.Doc, st *state) {
 				mismatch(doc, "lldp list rows", len(ns), rows)
 			}
 		}
+	}
+	// The list proves an empty table, but only detail supplies neighbor
+	// records. Keep its syntax report independent of model completeness.
+	if !st.hasLLDPDetail && (local < 0 || rows > 0) {
+		st.dev.Observe(swtele.DimNeighbors, evidence.StatusPartial,
+			evidence.Issue{Code: "missing_neighbor_detail", Source: &doc.Source})
 	}
 }
 

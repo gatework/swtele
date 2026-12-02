@@ -143,11 +143,7 @@ func acceptRuntime(f *cache.Freshness, dev *swtele.Device, mode cache.Mode, now 
 	for i := range f.Receipt.Dimensions {
 		dr := &f.Receipt.Dimensions[i]
 		if dev != nil {
-			decoded := dev.Coverage.Status(dr.Dimension)
-			dr.Status = evidence.Worse(dr.Status, decoded)
-			if decoded != evidence.StatusNotRequested && decoded != dr.Status {
-				dev.Coverage = dev.Coverage.With(dr.Dimension, dr.Status)
-			}
+			dr.Status = dev.ObserveAcquisition(*dr)
 		}
 		usable = usable || dr.Status.Usable()
 		if dr.Status.Usable() && !dr.ObservedAt.IsZero() && !dr.ObservedAt.After(now) && (mode != cache.ModeLive || dr.Source == cache.SourceCollected) {

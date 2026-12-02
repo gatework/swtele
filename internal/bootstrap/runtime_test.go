@@ -20,11 +20,11 @@ import (
 func TestRuntimeReadAcquiresOnlyStaleDimensions(t *testing.T) {
 	t.Parallel()
 	f := newOnlineFixture(t)
-	inv, _ := device.New(f.c.inv)
+	inv := f.c.inv.Inventory
 	fleet := nsnap.NewFleet(t.TempDir(), inv)
 	f.c.snapshots = fleet
 	r := Resources{App: f.app, Environment: &nboot.Environment{RuntimeTTL: time.Hour}, runtime: f.c}
-	targets := f.c.inv[:2]
+	targets := f.c.inv.supported[:2]
 	at := time.Now().UTC().Add(-time.Minute)
 	c := capture.Capture{Host: targets[0].Mgmt, Outputs: []capture.Output{
 		{Command: "display cpu-usage", Raw: "unparsed", RecordedAt: at},
@@ -90,11 +90,11 @@ func TestRuntimeReadAcquiresOnlyStaleDimensions(t *testing.T) {
 func TestRuntimeCacheOnlyOptional(t *testing.T) {
 	t.Parallel()
 	f := newOnlineFixture(t)
-	inv, _ := device.New(f.c.inv)
+	inv := f.c.inv.Inventory
 	shared := nsnap.NewFleet(t.TempDir(), inv)
 	f.c.snapshots = shared
 	r := Resources{App: f.app, Environment: &nboot.Environment{RuntimeTTL: time.Hour}, runtime: f.c}
-	member, cold := f.c.inv[0], f.c.inv[1]
+	member, cold := f.c.inv.supported[0], f.c.inv.supported[1]
 	const version = "display version"
 	at := time.Now().UTC().Add(-time.Minute)
 	o := capture.Output{Command: version, Raw: "H3C Comware Software, Version 7.1.070, Release 1234\nH3C S5130 uptime is 5 days", RecordedAt: at}

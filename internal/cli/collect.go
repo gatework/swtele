@@ -12,11 +12,11 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/event"
 	"github.com/gatework/netops/job"
 	"github.com/gatework/netops/store/runs"
 
-	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
 )
@@ -36,12 +36,12 @@ func (a *app) configs(ctx context.Context, r *bootstrap.Resources, flag string) 
 }
 
 // collectOnce collects, imports and summarizes one run.
-func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, selectors []string, configs string) (workflow.CollectResult, workflow.ImportResult, error) {
+func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, selectors device.Selector, configs string) (workflow.CollectResult, workflow.ImportResult, error) {
 	cfg, _, err := a.configs(ctx, r, configs)
 	if err != nil {
 		return workflow.CollectResult{}, workflow.ImportResult{}, err
 	}
-	cr, ir, err := r.App.Collect(ctx, selectors, cfg)
+	cr, ir, err := r.App.Collect(ctx, selectors, cfg, workflow.CollectionEvents{})
 	if errors.Is(err, bootstrap.ErrNoCredentials) {
 		return cr, ir, invalid("缺少设备凭据：请在 ~/.gatework/.env 中设置 NC_DEVICE_USERNAME 与 NC_DEVICE_PASSWORD（或按平台的 NC_<平台>_USERNAME/PASSWORD），未连接任何设备")
 	}
@@ -87,6 +87,9 @@ func (a *app) collectCmd() *cobra.Command {
 }
 
 func partialCollection(cr workflow.CollectResult) error {
+	if len(cr.Partial) > 0 {
+		return fmt.Errorf("采集证据不完整：%d/%d 台设备", len(cr.Partial), cr.Devices)
+	}
 	if len(cr.Failed) != 0 {
 		return fmt.Errorf("采集失败：%d/%d 台设备", len(cr.Failed), cr.Devices)
 	}
@@ -185,19 +188,18 @@ func (a *app) bus(r *bootstrap.Resources) (*event.Bus, error) {
 
 // watchRun is one scheduled run: collect, import, assess, and publish the
 // high findings and endpoint moves.
-func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.Bus, selectors []string) (string, error) {
+func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.Bus, selectors device.Selector) (string, error) {
 	cr, ir, err := a.collectOnce(ctx, r, selectors, "")
 	if err != nil {
 		return "", err
 	}
-	v, err := r.App.Open(ctx, ir.Manifest.Batch, true)
-	if err != nil {
-		return "", err
+	s := &session{v: cr.View, r: r}
+	for _, d := range cr.View.Ledger.Devices() {
+		if _, renewed := slices.BinarySearch(ir.Manifest.Refreshed.Hosts, d.Identity.Mgmt.String()); renewed {
+			s.devs = append(s.devs, d)
+		}
 	}
-	res, err := v.Assess(ctx, r.Policy, func(d *swtele.Device) bool {
-		_, renewed := slices.BinarySearch(ir.Manifest.Refreshed.Hosts, d.Identity.Mgmt.String())
-		return renewed
-	})
+	res, err := s.assess(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -207,7 +209,7 @@ func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.B
 	for _, f := range filter(res, assess.SeverityHigh, "") {
 		high++
 		e, err := event.New(event.Event{Kind: event.KindComplianceViolation, Severity: f.Severity, At: now, Source: "swtele",
-			Subject: f.Subject.String(), Summary: string(f.Rule) + "：" + f.Title, Fields: f.Fields})
+			Device: findingField(f, "mgmt"), Subject: f.Subject.String(), Summary: string(f.Rule) + "：" + f.Title, Fields: f.Fields})
 		if err == nil {
 			events = append(events, e)
 		}

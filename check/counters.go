@@ -66,6 +66,7 @@ func errorGrowth(in assess.Input[*Target]) []assess.Finding {
 		inPkts := swtele.CounterDelta(p.Counters.In.Packets, i.Counters.In.Packets, elapsed).Delta
 		outPkts := swtele.CounterDelta(p.Counters.Out.Packets, i.Counters.Out.Packets, elapsed).Delta
 		var grew []string
+		var counters []evidence.Field
 		for _, c := range errorCounters {
 			d := swtele.CounterDelta(c.get(p), c.get(i), elapsed).Delta
 			if !d.OK || d.V < minDelta {
@@ -79,12 +80,13 @@ func errorGrowth(in assess.Input[*Target]) []assess.Finding {
 				continue
 			}
 			grew = append(grew, fmt.Sprintf("%s +%d", c.name, d.V))
+			counters = append(counters, field("counter", c.name))
 		}
 		if len(grew) == 0 {
 			continue
 		}
 		f := finding(t, portSubject(t.Device, i.Name), "错包增长",
-			fmt.Sprintf("%s 内：%s", elapsed.Round(time.Minute), strings.Join(grew, "，")), field("elapsed", elapsed.Round(time.Second)))
+			fmt.Sprintf("%s 内：%s", elapsed.Round(time.Minute), strings.Join(grew, "，")), append(counters, field("elapsed", elapsed.Round(time.Second)))...)
 		f.Remediation = &assess.Remediation{Summary: "CRC 增长多为线缆、光模块或光纤问题：对照 optics 结果与对端端口逐段排查；giants 多为 MTU 不一致", Manual: true}
 		out = append(out, f)
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/gatework/netops/credential"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/secret"
 	nsnap "github.com/gatework/netops/store/snapshot"
@@ -37,6 +38,8 @@ type fakeDialer struct {
 	own      map[string]string
 	offline  map[netip.Addr]bool
 	recorded *capture.Prompts
+	stopAt   string
+	at       time.Time
 }
 
 type fakeSession struct{ d *fakeDialer }
@@ -64,7 +67,17 @@ func (s fakeSession) Collect(_ context.Context, cmds []string) (capture.Capture,
 		if !ok {
 			body = answers[cmd]
 		}
-		c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: cmd + "\n" + body + "<sw1>", Prompt: "<sw1>", RecordedPrompts: s.d.recorded, RecordedAt: time.Now()})
+		at := s.d.at
+		if at.IsZero() {
+			at = time.Now()
+		}
+		o := capture.Output{Command: cmd, Raw: cmd + "\n" + body + "<sw1>", Prompt: "<sw1>", RecordedPrompts: s.d.recorded, RecordedAt: at}
+		if cmd == s.d.stopAt {
+			o.Raw, o.Failure = "", failure.CodeTimeout
+			c.Outputs = append(c.Outputs, o)
+			return c, failure.New(failure.CodeTimeout, "collect")
+		}
+		c.Outputs = append(c.Outputs, o)
 	}
 	return c, nil
 }
@@ -85,14 +98,24 @@ func TestCollect(t *testing.T) {
 	fd := &fakeDialer{}
 	sw := device.Device{ID: "sw1", Name: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}
 	fw := device.Device{ID: "fw1", Name: "fw1", Mgmt: netip.MustParseAddr("192.0.2.2"), Platform: "fortinet"}
-	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw, fw}, raw: raw, snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
+	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: fixtureInventory(t, sw, fw), raw: raw, snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
 
 	st, err := store.Open(data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Inventory: inventoryIndex{sw.Mgmt: sw}, Collector: c}
-	cr, ir, err := app.Collect(t.Context(), nil, nil)
+	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Inventory: c.inv.Inventory, Collector: c}
+	var selected int
+	var started, finished netip.Addr
+	var ok bool
+	events := workflow.CollectionEvents{
+		Targets: func(n int) { selected = n }, Started: func(addr netip.Addr) { started = addr },
+		Finished: func(addr netip.Addr, success bool) { finished, ok = addr, success },
+	}
+	cr, ir, err := app.Collect(t.Context(), device.Selector{}, nil, events)
+	if selected != 1 || started != sw.Mgmt || finished != sw.Mgmt || !ok {
+		t.Fatalf("progress targets=%d, started=%s, finished=%s success=%t", selected, started, finished, ok)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,8 +139,8 @@ func TestCollectWithoutCredentials(t *testing.T) {
 	t.Parallel()
 	fd := &fakeDialer{}
 	sw := device.Device{ID: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}
-	c := &collector{creds: credential.Env{Environ: map[string]string{}}, inv: []device.Device{sw}, liveDialer: func() (ops.Dialer, error) { return fd, nil }}
-	if _, err := c.Collect(t.Context(), nil); !errors.Is(err, ErrNoCredentials) || len(fd.asked) != 0 {
+	c := &collector{creds: credential.Env{Environ: map[string]string{}}, inv: fixtureInventory(t, sw), liveDialer: func() (ops.Dialer, error) { return fd, nil }}
+	if _, err := c.Collect(t.Context(), device.Selector{}, nil, workflow.CollectionEvents{}); !errors.Is(err, ErrNoCredentials) || len(fd.asked) != 0 {
 		t.Fatalf("err %v, asked %d commands", err, len(fd.asked))
 	}
 }
@@ -175,18 +198,18 @@ func TestRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	fd := &fakeDialer{own: map[string]string{"display cpu-usage": "Slot 1 CPU 0 CPU usage:\n     55% in last 5 seconds\n     50% in last 1 minute\n     45% in last 5 minutes\n"}}
-	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: []device.Device{sw1, sw2}, raw: raw, snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
+	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: fixtureInventory(t, sw1, sw2), raw: raw, snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
 	st, err := store.Open(data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Inventory: inventoryIndex{sw1.Mgmt: sw1, sw2.Mgmt: sw2},
+	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Inventory: c.inv.Inventory,
 		Collector: c, Refresher: c, OpenSource: Source}
 	seed, err := Source(src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.Import(t.Context(), seed, nil); err != nil {
+	if _, err := app.Import(t.Context(), seed, nil, device.Selector{}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := app.Open(t.Context(), "", false)
@@ -237,7 +260,7 @@ func TestRefresh(t *testing.T) {
 	if len(live.Ledger.Devices()) != 1 || live.Ledger.Device("sw1").Interfaces.Get("GE1/0/1") != nil {
 		t.Fatal("live query inherited devices or interfaces from the parent batch")
 	}
-	c.inv = []device.Device{sw1}
+	c.inv = fixtureInventory(t, sw1)
 	partial, err := app.Live(t.Context(), v.Ledger.Devices(), dims)
 	if err == nil || !strings.Contains(err.Error(), sw2.Mgmt.String()) || partial == nil || len(partial.Ledger.Devices()) != 1 || partial.Ledger.Device("sw1") == nil {
 		t.Fatalf("mixed live collection: view %v, error %v", partial, err)
@@ -246,7 +269,6 @@ func TestRefresh(t *testing.T) {
 	if _, err := app.Live(t.Context(), one, dims); err == nil {
 		t.Fatal("live query accepted a missing CPU observation")
 	}
-
 }
 
 func TestCollectorParsesRecordingSettingsOnlyForLiveWork(t *testing.T) {
@@ -260,11 +282,13 @@ func TestCollectorParsesRecordingSettingsOnlyForLiveWork(t *testing.T) {
 	}
 }
 
-type inventoryIndex map[netip.Addr]device.Device
-
-func (i inventoryIndex) ByAddr(host netip.Addr) (device.Device, bool) {
-	d, ok := i[host]
-	return d, ok
+func fixtureInventory(t *testing.T, devices ...device.Device) collectionInventory {
+	t.Helper()
+	inv, report := device.New(devices)
+	if len(report.Rejected) > 0 {
+		t.Fatalf("invalid test inventory: %+v", report.Rejected)
+	}
+	return collectible(inv)
 }
 
 func testSnapshots(t *testing.T) *nsnap.Store {
@@ -278,15 +302,15 @@ func testSnapshots(t *testing.T) *nsnap.Store {
 
 func TestSharedRuntimeKeepsRoundEvidenceSeparate(t *testing.T) {
 	f := newOnlineFixture(t)
-	inv, _ := device.New(f.c.inv)
+	inv := f.c.inv.Inventory
 	fleet := nsnap.NewFleet(t.TempDir(), inv)
 	f.c.snapshots = fleet
-	d := f.c.inv[0]
+	d := f.c.inv.supported[0]
 	old := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "display version", Raw: "old", RecordedAt: time.Now().Add(-time.Hour)}}}
 	if _, err := fleet.Merge(t.Context(), old); err != nil {
 		t.Fatal(err)
 	}
-	res, err := f.c.Refresh(t.Context(), []netip.Addr{d.Mgmt}, []evidence.Dimension{swtele.DimCPU})
+	res, err := f.c.Refresh(t.Context(), []netip.Addr{d.Mgmt}, []evidence.Dimension{swtele.DimCPU}, workflow.CollectionEvents{})
 	if err != nil || len(res.Captures) != 1 || len(res.Captures[0].Outputs) != 1 || res.Captures[0].Outputs[0].Command != "display cpu-usage" {
 		t.Fatalf("round evidence: %d captures, error %v", len(res.Captures), err)
 	}

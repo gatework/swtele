@@ -130,7 +130,7 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 
 - `swtele collect [选择器]` 经 net-connector 和 netops `ops.Collect` 执行所选设备的采集清单。首次以成功设备建批，以后从最新台账派生。成功设备的本轮回显写入 `raw/`，未选设备和失败设备保留父批事实和采集时间。清单的 `refreshed.hosts` 和 `refreshed.failed` 记录本轮结果。
 - 局部刷新从原快照目录或原始缓存读取父批回显，核对设备输入摘要后替换本次执行的命令。旧批次通过重新解码核对运行态。无法核验的设备沿用父批记录。使用 `--max-age` 时，所需维度都完整且有时限内的观测时间才会跳过采集。
-- 所有写入先核对采集开始时的最新批次，写完设备、指标与清单后切换 `LATEST`。两个任务同时从同一父批出发时，后发布的任务会收到冲突，可基于最新批次重试。
+- 所有写入先核对采集开始时的最新批次，写完设备、指标与清单后切换 `LATEST`。离线导入、重建和在线采集共用发布日志。重启时按 LATEST 判断批次及原始输入的提交状态。两个任务同时从同一父批出发时，后发布的任务会收到冲突，可基于最新批次重试。
 - 对在线批次运行 `rebuild` 时，按清单逐台核验并重放回显。任一设备输入无法复原时会报告失败并保留当前批次。
 - 凭据来自 `~/.gatework/.env` 中的 `NC_DEVICE_USERNAME` / `NC_DEVICE_PASSWORD`。
 - 采集清单只含语料采集时已被全网设备接受的命令。已能解码、但未经实机验证的 `display version` / `show version` 需要 `extra_commands: true` 才会采集。
@@ -155,3 +155,5 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 - **netops 缺口**：
   - `iface` 缺 Vlan-interface、LoopBack、M-GE、SGE、REG、NULL 等族，当前在 `swtele.InterfaceKey` 中补齐。
   - `neighbor` 的 Comware LLDP list 模板支持两种列顺序。遇到长单元格换行时，解码器按列宽识别续行，再与 verbose 的邻居数核对。
+
+设备台账 schema 2 按维度保存在线命令计划、缺失项、摘要和观测时间。读取 schema 1 时通过输入摘要核实祖先回执。缺少原始计划的旧在线观测按部分覆盖处理，原离线导入仍按解析覆盖读取。

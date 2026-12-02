@@ -1,16 +1,19 @@
 package swtele
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"time"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 )
 
 // Schema is the version of the Device JSON encoding.
-const Schema = 1
+const Schema = 2
 
 // Dimensions a device is observed in. Coverage records each one's status
 // so that analyses skip what was not observed instead of reporting a
@@ -58,6 +61,12 @@ type Device struct {
 	// Collected is when each dimension's outputs were recorded: the
 	// oldest output feeding it. A refresh renews some dimensions only.
 	Collected map[evidence.Dimension]time.Time `json:"collected,omitempty"`
+	// Acquisition records the command plan and its outcomes for dimensions
+	// observed online. Offline captures without a plan retain decoder coverage.
+	Acquisition map[evidence.Dimension]cache.DimensionReceipt `json:"acquisition,omitempty"`
+	// UnverifiedPlan marks legacy online inputs whose full command plan is
+	// unknown. A dimension with its own recorded plan can still be complete.
+	UnverifiedPlan bool `json:"unverified_plan,omitempty"`
 	// Config is the configured intent, when a configuration was read.
 	Config *DeviceConfig    `json:"config,omitempty"`
 	Issues []evidence.Issue `json:"issues,omitempty"`
@@ -78,6 +87,43 @@ func (d *Device) Name() string {
 		return d.System.Hostname
 	}
 	return d.Identity.Mgmt.String()
+}
+
+// SelectionIdentity fills missing inventory attributes from this device's recorded observations.
+func (d *Device) SelectionIdentity(id device.Device) device.Device {
+	if d == nil {
+		return id
+	}
+	old := d.Identity
+	id.ID = cmp.Or(id.ID, old.ID, old.Mgmt.String())
+	if !id.Mgmt.IsValid() {
+		id.Mgmt = old.Mgmt
+	}
+	id.Name = cmp.Or(id.Name, old.Name, d.System.Hostname)
+	id.Platform = cmp.Or(id.Platform, old.Platform)
+	id.Vendor = cmp.Or(id.Vendor, old.Vendor)
+	id.Model = cmp.Or(id.Model, old.Model, d.System.Model)
+	id.Site = cmp.Or(id.Site, old.Site)
+	id.Role = cmp.Or(id.Role, old.Role)
+	if len(old.Labels) > 0 {
+		labels := maps.Clone(old.Labels)
+		maps.Copy(labels, id.Labels)
+		id.Labels = labels
+	}
+	return id
+}
+
+// Matches applies the same exclusion to the inventory name, observed hostname and backed-up hostname.
+func (d *Device) Matches(sel device.Selector, id device.Device, aliases ...string) bool {
+	if d == nil {
+		return sel.MatchNames(id, aliases...)
+	}
+	var configured string
+	if d.Config != nil {
+		configured = d.Config.Hostname
+	}
+	names := append([]string{d.Identity.Name, d.System.Hostname, configured}, aliases...)
+	return sel.MatchNames(d.SelectionIdentity(id), names...)
 }
 
 // Observe records the status of a dimension, keeping the worse one when
@@ -104,6 +150,40 @@ func (d *Device) Collect(dim evidence.Dimension, at time.Time) {
 	}
 }
 
+// ObserveAcquisition constrains decoded facts by the command evidence that
+// supplied them. A missing or untimed response cannot acquire a decoder time.
+func (d *Device) ObserveAcquisition(observation cache.DimensionReceipt) evidence.Status {
+	dim := observation.Dimension
+	if observation.Status == evidence.StatusUnsupported {
+		return observation.Status
+	}
+	if d.Acquisition == nil {
+		d.Acquisition = make(map[evidence.Dimension]cache.DimensionReceipt)
+	}
+	d.Acquisition[dim] = observation
+	status := evidence.Worse(d.Coverage.Status(dim), observation.Status)
+	if status != d.Coverage.Status(dim) {
+		d.Coverage = d.Coverage.With(dim, status)
+	}
+	if observation.ObservedAt.IsZero() {
+		delete(d.Collected, dim)
+	} else {
+		d.Collect(dim, observation.ObservedAt)
+	}
+	return status
+}
+
+// MarkUnverifiedPlan preserves usable legacy facts while excluding unproven
+// online coverage from completeness checks and freshness-based reuse.
+func (d *Device) MarkUnverifiedPlan() {
+	d.UnverifiedPlan = true
+	for _, dim := range d.Coverage.Dimensions() {
+		if dim != DimConfig && d.Coverage.Status(dim).Complete() && len(d.Acquisition[dim].Commands) == 0 {
+			d.Coverage = d.Coverage.With(dim, evidence.StatusPartial)
+		}
+	}
+}
+
 // CollectedAt returns when dim was collected, falling back to the
 // device's observation time for batches decoded before per-dimension
 // times were kept. A missing dimension in a timestamped batch has zero time.
@@ -111,7 +191,7 @@ func (d *Device) CollectedAt(dim evidence.Dimension) time.Time {
 	if d == nil {
 		return time.Time{}
 	}
-	if len(d.Collected) > 0 {
+	if len(d.Collected) > 0 || len(d.Acquisition) > 0 {
 		return d.Collected[dim]
 	}
 	return d.Observed

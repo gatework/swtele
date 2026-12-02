@@ -42,18 +42,21 @@ type Env struct {
 }
 
 type app struct {
-	readErr     error
-	freshness   *queryFreshness
-	invocation  *ncli.Invocation
-	noSettings  bool
-	offline     bool
-	envFile     string
-	env         Env
-	config      string
-	environment string
-	batch       string
-	json        bool
-	res         *bootstrap.Resources
+	parallel     int
+	failOn       string
+	thresholdHit bool
+	readErr      error
+	freshness    *queryFreshness
+	invocation   *ncli.Invocation
+	noSettings   bool
+	offline      bool
+	envFile      string
+	env          Env
+	config       string
+	environment  string
+	batch        string
+	json         bool
+	res          *bootstrap.Resources
 	// refresh holds the --refresh settings of the analysis commands.
 	refresh map[*cobra.Command]*refreshSpec
 }
@@ -80,8 +83,11 @@ func Run(ctx context.Context, args []string, env Env) int {
 	}
 	switch {
 	case err == nil:
-		return ExitOK
+		return ncli.Outcome(false, a.thresholdHit)
 	case errors.Is(err, context.Canceled):
+		if _, committed := errors.AsType[*workflow.BatchCommittedError](err); committed {
+			fmt.Fprintln(env.Stderr, errText(err))
+		}
 		return 130
 	case errors.Is(err, errFindings):
 		return ExitFindings
@@ -99,13 +105,25 @@ func (a *app) root() *cobra.Command {
 		Use: "swtele", Short: shortRoot, Long: longRoot, Version: ncli.Version(),
 		SilenceErrors: true, SilenceUsage: true,
 	}
+	root.PersistentFlags().IntVar(&a.parallel, "parallel", 0, "在线采集并发设备数")
 	root.PersistentFlags().BoolVar(&a.offline, "offline", false, "只读取本地证据")
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		if cmd.Flags().Changed("parallel") && a.parallel <= 0 {
+			return invalid("--parallel 必须大于 0")
+		}
+		if cmd.Flags().Changed("fail-on") {
+			if a.failOn == "" {
+				return invalid("--fail-on 需要严重级")
+			}
+			if _, err := parseSeverity(a.failOn); err != nil {
+				return err
+			}
+		}
 		if !a.offline && a.batch == "" {
 			return nil
 		}
 		sp := a.refresh[cmd]
-		if cmd.Name() == "collect" || cmd.Name() == "watch" || sp != nil && (sp.live || sp.on || sp.maxAge != "") {
+		if cmd.Name() == "collect" || cmd.Name() == "watch" || sp != nil && (sp.live || sp.on || sp.collect || sp.maxAge != "") {
 			return invalid("在线采集与 --offline 或 --batch 冲突")
 		}
 		return nil
@@ -168,7 +186,7 @@ func (a *app) loadResources(ctx context.Context, query bool) (*bootstrap.Resourc
 	if a.res != nil {
 		return a.res, nil
 	}
-	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, bootstrap.Settings{Path: a.config, EnvFile: a.envFile, Environment: a.environment, Disabled: a.noSettings, Offline: a.offline, Pinned: a.batch != "", Query: query})
+	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, bootstrap.Settings{Workers: a.parallel, Path: a.config, EnvFile: a.envFile, Environment: a.environment, Disabled: a.noSettings, Offline: a.offline, Pinned: a.batch != "", Query: query})
 	if errors.Is(err, bootstrap.ErrNoDataDir) {
 		return nil, invalid("无法确定数据目录，请设置 HOME 或 data_dir")
 	}

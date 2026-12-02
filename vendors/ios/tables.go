@@ -499,7 +499,7 @@ var (
 // LLDP ones.
 func decodeCDP(doc *clidoc.Doc, st *state) {
 	pre, blocks := doc.Blocks(cdpStart.MatchString)
-	count := 0
+	var cdp []swtele.Neighbor
 	for _, l := range pre {
 		if clidoc.Rule(l.Text) {
 			doc.Mark(l)
@@ -511,20 +511,11 @@ func decodeCDP(doc *clidoc.Doc, st *state) {
 			doc.Issue(clidoc.IssueValue, &block[0])
 			continue
 		}
-		count++
-		merged := false
-		for i := range st.dev.Neighbors {
-			x := &st.dev.Neighbors[i]
-			if swtele.InterfaceKey(x.LocalPort) == swtele.InterfaceKey(n.LocalPort) && swtele.InterfaceKey(x.Port) == swtele.InterfaceKey(n.Port) && x.Protocol == "lldp" {
-				x.Platform, merged = n.Platform, true
-			}
-		}
-		if !merged {
-			port(st, n.LocalPort)
-			st.dev.Neighbors = append(st.dev.Neighbors, n)
-		}
+		port(st, n.LocalPort)
+		cdp = append(cdp, n)
 	}
-	doc.CheckCount("Total cdp entries displayed", count)
+	doc.CheckCount("Total cdp entries displayed", len(cdp))
+	clidoc.MergeCDP(st.dev, cdp)
 }
 
 func cdpNeighbor(doc *clidoc.Doc, block []parse.Line) swtele.Neighbor {

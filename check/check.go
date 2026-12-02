@@ -24,6 +24,10 @@ type Target struct {
 	Graph  *topology.Graph
 	Device *swtele.Device
 	Prev   *swtele.Device
+	// Selected limits the reporting endpoints of symmetric link rules. Nil selects all.
+	Selected func(*swtele.Device) bool
+	// Observed checks the model and its batch receipt, including an unavailable peer.
+	Observed func(*swtele.Device, ...evidence.Dimension) bool
 }
 
 // Elapsed returns the interval between distinct counter observations.
@@ -32,6 +36,17 @@ func (t *Target) Elapsed() time.Duration {
 		return 0
 	}
 	return t.Device.SampleInterval(t.Prev, swtele.DimCounters)
+}
+
+func (t *Target) complete(d *swtele.Device, dims ...evidence.Dimension) bool {
+	if t.Observed != nil {
+		return t.Observed(d, dims...)
+	}
+	return d.Coverage.Complete(dims...)
+}
+
+func (t *Target) confirmed(l topology.Link, dims ...evidence.Dimension) bool {
+	return l.ConfirmedWith(dims...) && t.complete(l.B.Device, swtele.DimNeighbors) && t.complete(l.B.Device, dims...)
 }
 
 // Rule kinds.

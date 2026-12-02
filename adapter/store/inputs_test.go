@@ -196,3 +196,53 @@ func TestInterruptedInputPublication(t *testing.T) {
 		})
 	}
 }
+
+func TestOfflinePublicationRecoversAtLatest(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		ctx, root := t.Context(), t.TempDir()
+		s, err := OpenContext(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := time.Unix(3000, 0)
+		dev := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+		ds := []*swtele.Device{dev}
+		parent, err := s.Save(ctx, at, "source", ds, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := nstore.NewBatch(filepath.Join(root, "ledger"), at.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := ledger.Manifest{At: at.Add(time.Minute), Batch: filepath.Base(b.Root()), Schema: swtele.Schema}
+		if err := s.writeBatch(ctx, b, &m, ledger.Manifest{}, ds, nil); err != nil {
+			t.Fatal(err)
+		}
+		want := parent.Batch
+		if committed {
+			want = m.Batch
+			if _, err := s.root.Write(ctx, "ledger/LATEST", []byte(want)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 2 {
+			reopened, err := OpenContext(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			latest, err := reopened.Latest(ctx)
+			if err != nil || latest != want {
+				t.Fatalf("latest %s: %v", latest, err)
+			}
+			batches, err := reopened.Batches()
+			if err != nil || slices.Contains(batches, m.Batch) != committed {
+				t.Fatalf("batches %v: %v", batches, err)
+			}
+			_, _, err = reopened.Load(ctx, m.Batch)
+			if committed && err != nil || !committed && !errors.Is(err, ErrNoBatch) {
+				t.Fatalf("named batch: %v", err)
+			}
+		}
+	}
+}

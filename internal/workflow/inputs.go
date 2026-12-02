@@ -112,7 +112,7 @@ func (a *App) parentInput(ctx context.Context, old *swtele.Device, digest eviden
 // applied after runtime decoding.
 func (a *App) matchesLegacy(ctx context.Context, old *swtele.Device, c capture.Capture) bool {
 	// Identity and a timestamp alone cannot establish the source of a device.
-	if !observed(old, nil) || old.Observed.IsZero() || !old.Observed.Equal(c.RecordedAt()) {
+	if !observed(old, nil) || old.Observed.IsZero() || !old.Observed.Equal(c.RecordedAt()) || !matchesCommandEvidence(old, c) {
 		return false
 	}
 	want := *old
@@ -125,6 +125,12 @@ func (a *App) matchesLegacy(ctx context.Context, old *swtele.Device, c capture.C
 		return false
 	}
 	matches := func(d *swtele.Device) bool {
+		for _, observation := range old.Acquisition {
+			d.ObserveAcquisition(observation)
+		}
+		if old.UnverifiedPlan {
+			d.MarkUnverifiedPlan()
+		}
 		if old.Config != nil {
 			inheritConfig(d, old)
 		}
@@ -173,4 +179,19 @@ func (a *App) matchesLegacy(ctx context.Context, old *swtele.Device, c capture.C
 	// commands. Its dimension times came only from the retained replies.
 	d.Observed = c.RecordedAt()
 	return matches(d)
+}
+
+func matchesCommandEvidence(old *swtele.Device, c capture.Capture) bool {
+	for _, observation := range old.Acquisition {
+		for _, cmd := range observation.Commands {
+			if cmd.Digest == "" {
+				continue
+			}
+			out, ok := c.Output(cmd.Command)
+			if !ok || out.Digest() != cmd.Digest || !out.RecordedAt.Equal(cmd.ObservedAt) {
+				return false
+			}
+		}
+	}
+	return true
 }

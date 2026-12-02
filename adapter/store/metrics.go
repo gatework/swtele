@@ -26,17 +26,12 @@ const metricsLimit = 64 << 20
 // Metrics reads batch's metrics, rebuilding a missing or legacy snapshot
 // from its own ledger. Cached snapshots are immutable apart from this migration.
 func (s *Store) Metrics(ctx context.Context, batch string) (metrics.Snapshot, error) {
-	m, err := s.readMetrics(ctx, batch)
-	if !errors.Is(err, ErrNoMetrics) {
-		return m, err
-	}
-	lock, err := s.root.Lock(ctx, "ledger", 30*time.Second)
+	lock, err := s.lockPublished(ctx)
 	if err != nil {
-		return metrics.Snapshot{}, fmt.Errorf("store: %w", err)
+		return metrics.Snapshot{}, err
 	}
 	defer lock.Close()
-	// Another reader may have filled the cache, or pruning removed its owner.
-	m, err = s.readMetrics(ctx, batch)
+	m, err := s.readMetrics(ctx, batch)
 	if !errors.Is(err, ErrNoMetrics) {
 		return m, err
 	}
@@ -98,11 +93,11 @@ func validateMetrics(m metrics.Snapshot) error {
 }
 
 func (s *Store) rebuildMetrics(ctx context.Context, batch string) (metrics.Snapshot, error) {
-	l, m, err := s.Load(ctx, batch)
+	l, m, err := s.loadBatch(ctx, batch)
 	if err != nil {
 		return metrics.Snapshot{}, err
 	}
-	if m.Batch != batch || m.At.IsZero() || m.Schema != swtele.Schema {
+	if m.Batch != batch || m.At.IsZero() || m.Schema < 1 || m.Schema > swtele.Schema {
 		return metrics.Snapshot{}, fmt.Errorf("store: invalid manifest for metrics batch %q", batch)
 	}
 	devs := l.Devices()
@@ -132,12 +127,12 @@ func (s *Store) SaveMetrics(ctx context.Context, m metrics.Snapshot) error {
 	if err := validateMetrics(m); err != nil {
 		return err
 	}
-	lock, err := s.root.Lock(ctx, "ledger", 30*time.Second)
+	lock, err := s.lockPublished(ctx)
 	if err != nil {
 		return fmt.Errorf("store: %w", err)
 	}
 	defer lock.Close()
-	mf, err := s.Manifest(ctx, m.Batch)
+	mf, err := s.readManifest(ctx, m.Batch)
 	if err != nil {
 		return err
 	}

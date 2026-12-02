@@ -151,7 +151,7 @@ func TestLLDPAndCDPExposeDrift(t *testing.T) {
 					t.Fatal(err)
 				}
 				want := evidence.StatusComplete
-				if drift {
+				if drift || tc.command == "display lldp neighbor-information list" {
 					want = evidence.StatusPartial
 				}
 				if got := d.Coverage.Status(swtele.DimNeighbors); got != want {
@@ -182,6 +182,71 @@ func TestNeighborTotals(t *testing.T) {
 	d, err := vendors.Decode(t.Context(), device.Device{Platform: vendors.Comware}, c, vendors.Options{})
 	if err != nil || len(d.Issues) != 1 || d.Issues[0].Code != "count_mismatch" {
 		t.Errorf("Comware zero count check")
+	}
+}
+
+func TestComwareListEvidence(t *testing.T) {
+	t.Parallel()
+	list := capture.Output{Command: "display lldp neighbor-information list", Raw: "Local Interface  Chassis ID       Port ID  System Name"}
+	detail := capture.Output{Command: "display lldp neighbor-information verbose", Raw: "LLDP neighbor-information of port 1[GigabitEthernet1/0/1]:\nLLDP agent nearest-bridge:\n Chassis ID: peer"}
+	rows := list
+	rows.Raw += "\nGE1/0/1          chassis          eth0     switch"
+	refusal := capture.Output{Command: detail.Command, Failure: failure.CodeRejected}
+	for _, tc := range []struct {
+		outs []capture.Output
+		want evidence.Status
+		n    int
+	}{
+		{[]capture.Output{list}, evidence.StatusComplete, 0},
+		{[]capture.Output{rows}, evidence.StatusPartial, 0},
+		{[]capture.Output{rows, detail}, evidence.StatusComplete, 1},
+		{[]capture.Output{rows, refusal}, evidence.StatusFailed, 0},
+		{[]capture.Output{detail}, evidence.StatusComplete, 1},
+		{[]capture.Output{list, detail}, evidence.StatusPartial, 1},
+	} {
+		var reports []vendors.OutputReport
+		d, err := vendors.Decode(t.Context(), device.Device{Platform: "h3c"}, capture.Capture{Outputs: tc.outs},
+			vendors.Options{OnOutput: func(r vendors.OutputReport) { reports = append(reports, r) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := d.Coverage.Status(swtele.DimNeighbors); got != tc.want || len(d.Neighbors) != tc.n {
+			t.Errorf("coverage=%s neighbors=%d, want %s and %d", got, len(d.Neighbors), tc.want, tc.n)
+		}
+		if len(reports) != len(tc.outs) || reports[0].Status != evidence.StatusComplete {
+			t.Errorf("raw reports %+v", reports)
+		}
+	}
+}
+
+func TestCDPRequiresUniqueRemote(t *testing.T) {
+	t.Parallel()
+	for _, platform := range []string{vendors.IOS, vendors.NXOS} {
+		lldp := "Chassis id: abc\nLocal Port id: Eth1/1\nPort id: Eth1/2\nSystem name: "
+		local, remote := "Eth1/1", "Eth1/2"
+		if platform == vendors.IOS {
+			lldp = "----------\nLocal Intf: Gi1/1\nChassis id: abc\nPort id: Gi1/2\nSystem name: "
+			local, remote = "Gi1/1", "Gi1/2"
+		}
+		cdp := func(name string) string {
+			return "Device ID: " + name + "\nInterface: " + local + ", Port ID (outgoing port): " + remote + "\nPlatform: Cisco test, Capabilities: Switch"
+		}
+		for _, tc := range []struct {
+			lldp, cdp string
+			want      int
+		}{
+			{lldp + "edge", cdp("EDGE.example."), 1},
+			{lldp + "edge.east", cdp("edge.west"), 2},
+			{lldp + "first", cdp("second"), 2},
+			{lldp + "edge.east\n" + lldp + "edge.west", cdp("edge"), 3},
+			{lldp + "edge", cdp("edge.east") + "\n" + cdp("edge.west"), 3},
+		} {
+			d := decode(t, platform, "core#", out("core#", "show lldp neighbors detail", tc.lldp+"\n"),
+				out("core#", "show cdp neighbors detail", tc.cdp+"\n"))
+			if got := len(d.Neighbors); got != tc.want || (d.Neighbors[0].Platform != "") != (tc.want == 1) {
+				t.Errorf("%s neighbors=%+v, want %d", platform, d.Neighbors, tc.want)
+			}
+		}
 	}
 }
 

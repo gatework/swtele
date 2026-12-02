@@ -75,28 +75,12 @@ func (s *Store) Save(ctx context.Context, at time.Time, source string, devs []*s
 
 // Batches lists the batch names, oldest first.
 func (s *Store) Batches() ([]string, error) {
-	all, err := s.batches()
+	lock, err := s.lockPublished(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	// A completed manifest can exist briefly before the writer switches
-	// LATEST. A crashed writer's prepared batch remains private as well.
-	pending, err := os.ReadFile(filepath.Join(s.inputDir(), "batch"))
-	if errors.Is(err, os.ErrNotExist) {
-		return all, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("store: read publishing batch: %w", err)
-	}
-	latest, err := os.ReadFile(filepath.Join(s.Root(), "ledger", "LATEST"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("store: read latest batch: %w", err)
-	}
-	batch := strings.TrimSpace(string(pending))
-	if batch != strings.TrimSpace(string(latest)) {
-		all = slices.DeleteFunc(all, func(name string) bool { return name == batch })
-	}
-	return all, nil
+	defer lock.Close()
+	return s.batches()
 }
 
 // Latest returns the latest batch name.
@@ -122,31 +106,13 @@ func (s *Store) Previous(batch string) (string, error) {
 
 // Load reads a batch ("" for the latest) into a ledger.
 func (s *Store) Load(ctx context.Context, batch string) (*ledger.Ledger, ledger.Manifest, error) {
-	if err := s.recoverInputs(ctx, false); err != nil {
-		return nil, ledger.Manifest{}, fmt.Errorf("store: recover cached inputs: %w", err)
+	lock, err := s.lockPublished(ctx)
+	if err != nil {
+		return nil, ledger.Manifest{}, err
 	}
-	if batch == "" {
-		var err error
-		if batch, err = s.readLatest(ctx); err != nil {
-			return nil, ledger.Manifest{}, err
-		}
-	}
-	var m ledger.Manifest
-	if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/manifest.json", manifestLimit, &m); err != nil {
-		if errors.Is(err, nstore.ErrNotFound) {
-			return nil, ledger.Manifest{}, fmt.Errorf("%w: %s", ErrNoBatch, batch)
-		}
-		return nil, ledger.Manifest{}, fmt.Errorf("store: %w", err)
-	}
-	devs := make([]*swtele.Device, 0, len(m.Devices))
-	for _, f := range m.Devices {
-		d := &swtele.Device{}
-		if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/devices/"+f+".json", deviceLimit, d); err != nil {
-			return nil, ledger.Manifest{}, fmt.Errorf("store: %w", err)
-		}
-		devs = append(devs, d)
-	}
-	return ledger.New(m.Batch, m.At, devs), m, nil
+	// Hold through the device reads: retention can unlink the entire batch.
+	defer lock.Close()
+	return s.loadBatch(ctx, batch)
 }
 
 // Prune removes the oldest batches beyond keep (keep <= 0 keeps all) and
@@ -155,14 +121,11 @@ func (s *Store) Prune(ctx context.Context, keep int) (int, error) {
 	if keep <= 0 {
 		return 0, nil
 	}
-	lock, err := s.root.Lock(ctx, "ledger", 30*time.Second)
+	lock, err := s.lockPublished(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("store: %w", err)
+		return 0, err
 	}
-	defer func() { _ = lock.Close() }()
-	if err := s.recoverInputsLocked(ctx); err != nil {
-		return 0, fmt.Errorf("store: recover cached inputs: %w", err)
-	}
+	defer lock.Close()
 	all, err := s.batches()
 	if err != nil {
 		return 0, err
@@ -189,17 +152,12 @@ func (s *Store) Prune(ctx context.Context, keep int) (int, error) {
 
 // Manifest reads the manifest of batch.
 func (s *Store) Manifest(ctx context.Context, batch string) (ledger.Manifest, error) {
-	var m ledger.Manifest
-	if err := s.recoverInputs(ctx, false); err != nil {
-		return m, fmt.Errorf("store: recover cached inputs: %w", err)
+	lock, err := s.lockPublished(ctx)
+	if err != nil {
+		return ledger.Manifest{}, err
 	}
-	if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/manifest.json", manifestLimit, &m); err != nil {
-		if errors.Is(err, nstore.ErrNotFound) {
-			return m, fmt.Errorf("%w: %s", ErrNoBatch, batch)
-		}
-		return m, fmt.Errorf("store: %w", err)
-	}
-	return m, nil
+	defer lock.Close()
+	return s.readManifest(ctx, batch)
 }
 
 // SaveDerived writes a batch that is parent with fresh devices replaced
@@ -210,6 +168,63 @@ func (s *Store) Manifest(ctx context.Context, batch string) (ledger.Manifest, er
 func (s *Store) SaveDerived(ctx context.Context, parent ledger.Manifest, at time.Time, fresh []*swtele.Device, dims []evidence.Dimension) (ledger.Manifest, error) {
 	m := ledger.Manifest{At: at.UTC(), Parent: parent.Batch, Source: parent.Source, Refreshed: &ledger.Refreshed{Dims: dims}}
 	return s.Publish(ctx, parent.Batch, m, fresh, nil)
+}
+
+// lockPublished serializes a named read or cache migration with the commit
+// point. Callers already holding the writer lock use the read helpers directly.
+func (s *Store) lockPublished(ctx context.Context) (io.Closer, error) {
+	lock, err := s.root.Lock(ctx, "ledger", 30*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("store: %w", err)
+	}
+	if err := s.recoverInputsLocked(ctx); err != nil {
+		_ = lock.Close()
+		return nil, fmt.Errorf("store: recover publication: %w", err)
+	}
+	return lock, nil
+}
+
+func (s *Store) loadBatch(ctx context.Context, batch string) (*ledger.Ledger, ledger.Manifest, error) {
+	if batch == "" {
+		var err error
+		if batch, err = s.readLatest(ctx); err != nil {
+			return nil, ledger.Manifest{}, err
+		}
+	}
+	m, err := s.readManifest(ctx, batch)
+	if err != nil {
+		return nil, ledger.Manifest{}, err
+	}
+	if err := s.readReceipts(ctx, batch, &m); err != nil {
+		return nil, ledger.Manifest{}, err
+	}
+	legacy, err := s.legacyAcquisition(ctx, m)
+	if err != nil {
+		return nil, ledger.Manifest{}, err
+	}
+	devs := make([]*swtele.Device, 0, len(m.Devices))
+	for _, f := range m.Devices {
+		d := &swtele.Device{}
+		if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/devices/"+f+".json", deviceLimit, d); err != nil {
+			return nil, ledger.Manifest{}, fmt.Errorf("store: %w", err)
+		}
+		if obs, ok := legacy[f]; ok {
+			obs.apply(d)
+		}
+		devs = append(devs, d)
+	}
+	return ledger.New(m.Batch, m.At, devs), m, nil
+}
+
+func (s *Store) readManifest(ctx context.Context, batch string) (ledger.Manifest, error) {
+	var m ledger.Manifest
+	if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/manifest.json", manifestLimit, &m); err != nil {
+		if errors.Is(err, nstore.ErrNotFound) {
+			return m, fmt.Errorf("%w: %s", ErrNoBatch, batch)
+		}
+		return m, fmt.Errorf("store: %w", err)
+	}
+	return m, nil
 }
 
 func (s *Store) readLatest(ctx context.Context) (string, error) {
@@ -266,8 +281,8 @@ func linkOrCopy(from, to string) error {
 		_ = out.Close()
 		return fmt.Errorf("copy parent device: %w", err)
 	}
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("close derived device: %w", err)
+	if err := errors.Join(out.Sync(), out.Close()); err != nil {
+		return fmt.Errorf("persist derived device: %w", err)
 	}
 	return nil
 }

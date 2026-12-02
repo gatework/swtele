@@ -167,22 +167,49 @@ func hasAddr(i *swtele.Interface, ip netip.Addr) bool {
 
 func appendGateway(gs []Gateway, r ledger.ARPRef) []Gateway {
 	g := Gateway{Device: r.Device.Name(), Mgmt: r.Device.Identity.Mgmt.String(), Interface: r.Entry.Interface, VLAN: r.Entry.VLAN, VRF: r.Entry.VRF}
-	// Comware ARP tables name the port the entry was learned on; the
-	// gateway is the layer-3 interface whose subnet holds the address.
-	for _, i := range r.Device.Interfaces.All() {
-		for _, a := range i.Addresses {
-			if a.Prefix.Bits() < a.Prefix.Addr().BitLen() && a.Prefix.Masked().Contains(r.Entry.IP) {
-				g.Interface = i.Name
-			}
-		}
+	reported := r.Device.Interfaces.Get(r.Entry.Interface)
+	if reported != nil && g.VRF == "" {
+		g.VRF = reported.VRF
 	}
-	if i := r.Device.Interfaces.Get(r.Entry.Interface); i != nil && g.VRF == "" {
-		g.VRF = i.VRF
+	// Comware may report an L2 learning port. Keep an explicitly identified
+	// L3 interface, otherwise infer only a unique best subnet in this VRF.
+	key := swtele.InterfaceKey(r.Entry.Interface)
+	reportedL3 := strings.HasPrefix(key, "vlan") || strings.HasPrefix(key, "loopback") ||
+		reported != nil && (reported.Kind == swtele.KindSVI || len(reported.Addresses) > 0 ||
+			reported.Switching != nil && reported.Switching.Mode == swtele.ModeRouted)
+	if !reportedL3 {
+		if i := gatewaySubnet(r.Device, r.Entry.IP, g.VRF); i != nil {
+			g.Interface = i.Name
+		}
 	}
 	if slices.Contains(gs, g) {
 		return gs
 	}
 	return append(gs, g)
+}
+
+// gatewaySubnet returns nil when equal-length prefixes belong to different interfaces.
+func gatewaySubnet(d *swtele.Device, ip netip.Addr, vrf string) *swtele.Interface {
+	var best *swtele.Interface
+	longest := -1
+	for _, i := range d.Interfaces.All() {
+		if cmp.Or(i.VRF, "default") != cmp.Or(vrf, "default") {
+			continue
+		}
+		for _, a := range i.Addresses {
+			p := a.Prefix
+			bits := p.Bits()
+			if bits < longest || bits == p.Addr().BitLen() || !p.Contains(ip) {
+				continue
+			}
+			if bits > longest {
+				best, longest = i, bits
+			} else if best != i {
+				best = nil
+			}
+		}
+	}
+	return best
 }
 
 // virtualMAC matches first-hop redundancy MACs (VRRP, HSRP v1/v2), which
@@ -283,6 +310,9 @@ func (x *Locator) place(loc *Location) {
 		seen[key] = true
 		p, peer, hasPeer := x.port(r)
 		switch {
+		case peer.Unobserved:
+			p.Reason = "受管对端缺少本次观测，接入位置待核实"
+			loc.Candidates = append(loc.Candidates, p)
 		case peer.Device != nil, p.Role == string(topology.RoleStack), p.Role == string(topology.RoleUnused):
 			loc.Path = append(loc.Path, p)
 		case p.Role == string(topology.RoleEdge), p.Role == string(topology.RoleInfra) && hasPeer:
@@ -294,6 +324,11 @@ func (x *Locator) place(loc *Location) {
 			loc.Candidates = append(loc.Candidates, p)
 		}
 	}
+	classify(loc)
+}
+
+// classify resolves the observations into an endpoint location.
+func classify(loc *Location) {
 	slices.SortStableFunc(loc.Path, func(a, b Port) int { return cmp.Compare(b.MACs, a.MACs) })
 	switch {
 	case len(loc.Access) > 1:

@@ -146,11 +146,15 @@ func TestLinkConsistency(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := ledger.New("t", at, []*swtele.Device{a, b})
+	var selected func(*swtele.Device) bool
 	findings := func() map[assess.RuleID][]assess.Finding {
 		g := topology.Build(l)
 		got := map[assess.RuleID][]assess.Finding{}
 		for _, d := range l.Devices() {
-			res, err := eng.Run(t.Context(), &check.Target{Ledger: l, Graph: g, Device: d}, d.Coverage)
+			if selected != nil && !selected(d) {
+				continue
+			}
+			res, err := eng.Run(t.Context(), &check.Target{Ledger: l, Graph: g, Device: d, Selected: selected}, d.Coverage)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -169,6 +173,17 @@ func TestLinkConsistency(t *testing.T) {
 	if fs := got["link.mtu_mismatch"]; len(fs) != 1 {
 		t.Errorf("mtu %+v", fs)
 	}
+
+	for _, d := range []*swtele.Device{a, b} {
+		selected = func(end *swtele.Device) bool { return end == d }
+		single := findings()
+		for _, id := range []assess.RuleID{"link.allowed_vlans", "link.mtu_mismatch"} {
+			if fs := single[id]; len(fs) != 1 || fs[0].Subject.Parts()[0].Key != d.Name() {
+				t.Fatalf("select %s: %s = %+v", d.Name(), id, fs)
+			}
+		}
+	}
+	selected = nil
 
 	// Only b receives the discrepant PVID and weak light.
 	ap, bp := a.Interfaces.Get("XGE1/0/1"), b.Interfaces.Get("XGE1/0/1")

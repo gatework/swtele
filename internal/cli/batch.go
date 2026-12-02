@@ -2,9 +2,12 @@ package cli
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strconv"
+
+	ncli "github.com/gatework/netops/cli"
 
 	"github.com/spf13/cobra"
 
@@ -16,6 +19,14 @@ import (
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/topology"
 )
+
+// publishedError preserves the machine-readable result after the commit point.
+func (a *app) publishedError(err error, result, freshness any) error {
+	if a.json {
+		return errors.Join(err, a.invocation.WriteResult(result, freshness))
+	}
+	return err
+}
 
 func (a *app) importCmd() *cobra.Command {
 	var configs string
@@ -35,8 +46,15 @@ func (a *app) importCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := r.App.Import(cmd.Context(), src, cfg)
+			sel, err := ncli.DeviceSelector(cmd)
 			if err != nil {
+				return err
+			}
+			res, err := r.App.Import(cmd.Context(), src, cfg, sel)
+			if err != nil {
+				if res.Manifest.Batch != "" {
+					return a.publishedError(err, res, nil)
+				}
 				return err
 			}
 			if a.json {
@@ -59,7 +77,7 @@ func (a *app) importCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
-	return cmd
+	return selectable(cmd)
 }
 
 func (a *app) rebuildCmd() *cobra.Command {
@@ -82,8 +100,15 @@ func (a *app) rebuildCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := r.App.Rebuild(cmd.Context(), v, cache, cfg)
+			sel, err := ncli.DeviceSelector(cmd)
 			if err != nil {
+				return err
+			}
+			res, err := r.App.Rebuild(cmd.Context(), v, cache, cfg, sel)
+			if err != nil {
+				if res.Manifest.Batch != "" {
+					return a.publishedError(err, res, nil)
+				}
 				return err
 			}
 			if a.json {
@@ -94,7 +119,7 @@ func (a *app) rebuildCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
-	return cmd
+	return selectable(cmd)
 }
 
 func (a *app) reportCmd() *cobra.Command {
@@ -106,14 +131,19 @@ func (a *app) reportCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			s, err := a.session(cmd, args, false)
+			s, err := a.session(cmd, args, true)
 			if err != nil {
 				return err
 			}
-			res, err := a.assessDevices(cmd, s)
+			res, err := s.assess(cmd.Context())
 			if err != nil {
 				return err
 			}
+			threshold, err := parseSeverity(a.failOn)
+			if err != nil {
+				return err
+			}
+			a.thresholdHit = threshold != assess.SeverityUnset && len(filter(res, threshold, "")) > 0
 			doc := summary(s, res, floor)
 			switch a.outputFormat(format) {
 			case "markdown", "md":
@@ -127,6 +157,7 @@ func (a *app) reportCmd() *cobra.Command {
 			}
 		},
 	}
+	cmd.Flags().StringVar(&a.failOn, "fail-on", "", "存在达到该严重级的发现时返回 3")
 	cmd.Flags().StringVar(&format, "format", "text", "报告格式：text、json、markdown")
 	cmd.Flags().StringVar(&sev, "severity", "", flagSev)
 	return cmd
@@ -167,7 +198,7 @@ func summary(s *session, res []workflow.DeviceAssessment, floor assess.Severity)
 			{Key: "设备", Value: strconv.Itoa(len(s.devs))},
 			{Key: "物理端口", Value: fmt.Sprintf("%d（up %d，利用率 %.0f%%）", phys, up, float64(up)*100/float64(max(phys, 1)))},
 			{Key: "光模块", Value: strconv.Itoa(optics)},
-			{Key: "互联链路", Value: fmt.Sprintf("双向 %d，单向 %d，共享网段 %d，非受管邻居 %d", stats[topology.Confirmed], stats[topology.OneWay], stats[topology.Shared], stats[topology.Unmanaged])},
+			{Key: "互联链路", Value: fmt.Sprintf("双向 %d，单向 %d，共享网段 %d，非受管邻居 %d，对端未观测 %d", stats[topology.Confirmed], stats[topology.OneWay], stats[topology.Shared], stats[topology.Unmanaged], stats[topology.Unobserved])},
 			{Key: "ARP / MAC", Value: fmt.Sprintf("%d / %d", arp, macs)},
 			{Key: "风险发现（" + severityText[floor] + "级及以上）", Value: strconv.Itoa(len(fs))},
 			{Key: "数据", Value: s.dataNote()},

@@ -70,6 +70,11 @@ var extras = map[string][]string{
 	IOS:       {"show version"},
 }
 
+// HasProfile reports whether the platform has online collection commands.
+func HasProfile(platform string) bool {
+	return len(profiles[aliases[platform]]) > 0
+}
+
 // Profile returns the commands to collect from a platform, with the
 // unverified extras when extra is set. It is empty for an unsupported
 // platform.

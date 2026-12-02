@@ -28,6 +28,36 @@ func sw(name, mgmt, chassis string) *swtele.Device {
 	return d
 }
 
+func TestGatewayUsesARPScope(t *testing.T) {
+	t.Parallel()
+	d := sw("router", "192.0.2.1", "0200-0000-0001")
+	for _, spec := range []struct{ name, vrf, prefix string }{
+		{"Vlan10", "blue", "198.51.100.1/24"},
+		{"Vlan20", "blue", "198.51.100.65/26"},
+		{"Vlan30", "red", "198.51.100.65/26"},
+		{"Vlan40", "blue", "198.51.100.129/25"},
+		{"Vlan50", "blue", "198.51.100.130/25"},
+	} {
+		i := d.Interfaces.Ensure(spec.name)
+		i.Kind, i.VRF = swtele.KindSVI, spec.vrf
+		i.Addresses = []swtele.IfAddr{{Prefix: netip.MustParsePrefix(spec.prefix)}}
+	}
+	for _, tc := range []struct{ ip, vrf, reported, want string }{
+		{"198.51.100.79", "blue", "Vlan10", "Vlan10"},
+		{"198.51.100.80", "blue", "GE1/0/1", "Vlan20"},
+		{"198.51.100.81", "red", "GE1/0/1", "Vlan30"},
+		{"198.51.100.149", "blue", "GE1/0/1", "GE1/0/1"},
+		{"198.51.100.82", "", "GE1/0/1", "GE1/0/1"},
+	} {
+		d.L3.ARP = []swtele.ARPEntry{{IP: netip.MustParseAddr(tc.ip), VRF: tc.vrf, Interface: tc.reported, MAC: mac("0200-0000-0099")}}
+		l := ledger.New("x", time.Time{}, []*swtele.Device{d})
+		got := locate.New(l, topology.Build(l), locate.Options{}).Locate(tc.ip)
+		if len(got.Gateways) != 1 || got.Gateways[0].Interface != tc.want || got.Gateways[0].VRF != tc.vrf {
+			t.Errorf("%s (%s): %+v, want %s", tc.ip, tc.vrf, got.Gateways, tc.want)
+		}
+	}
+}
+
 func port(d *swtele.Device, name string, up bool) *swtele.Interface {
 	i := d.Interfaces.Ensure(name)
 	i.Kind = swtele.KindPhysical

@@ -160,8 +160,9 @@ func peerKey(p swtele.Peer) string {
 	return fmt.Sprintf("%s|%s|%s|%s|%s", p.Proto, p.VRF, p.Family, p.Address, p.RouterID)
 }
 
-func peerSubject(t *Target, p swtele.Peer) assess.Subject {
-	return deviceSubject(t.Device).Child(string(p.Proto), p.Address.String())
+func peerFinding(t *Target, p swtele.Peer, title, detail string) assess.Finding {
+	subject := deviceSubject(t.Device).Child(string(p.Proto), p.Address.String())
+	return finding(t, subject, title, detail, field("vrf", p.VRF), field("family", p.Family), field("router_id", p.RouterID))
 }
 
 func peerDown(in assess.Input[*Target]) []assess.Finding {
@@ -169,7 +170,7 @@ func peerDown(in assess.Input[*Target]) []assess.Finding {
 	var out []assess.Finding
 	for _, p := range t.Device.L3.Peers {
 		if !p.Established {
-			out = append(out, finding(t, peerSubject(t, p), "路由邻居未建立", fmt.Sprintf("%s %s 状态 %s", p.Proto, p.Address, p.State)))
+			out = append(out, peerFinding(t, p, "路由邻居未建立", fmt.Sprintf("%s %s 状态 %s", p.Proto, p.Address, p.State)))
 		}
 	}
 	return out
@@ -181,7 +182,7 @@ func peerRecent(in assess.Input[*Target]) []assess.Finding {
 	var out []assess.Finding
 	for _, p := range t.Device.L3.Peers {
 		if up, ok := p.Up.Get(); ok && p.Established && up < window {
-			out = append(out, finding(t, peerSubject(t, p), "路由邻居近期重建", fmt.Sprintf("%s %s 已建立 %s", p.Proto, p.Address, up.Round(time.Minute))))
+			out = append(out, peerFinding(t, p, "路由邻居近期重建", fmt.Sprintf("%s %s 已建立 %s", p.Proto, p.Address, up.Round(time.Minute))))
 		}
 	}
 	return out
@@ -203,7 +204,7 @@ func peerLost(in assess.Input[*Target]) []assess.Finding {
 			continue
 		}
 		if !now[peerKey(p)] {
-			out = append(out, finding(t, peerSubject(t, p), "路由邻居消失", fmt.Sprintf("上次存在的 %s 邻居 %s 本次未出现", p.Proto, p.Address)))
+			out = append(out, peerFinding(t, p, "路由邻居消失", fmt.Sprintf("上次存在的 %s 邻居 %s 本次未出现", p.Proto, p.Address)))
 		}
 	}
 	return out
@@ -248,7 +249,7 @@ func speedMismatch(in assess.Input[*Target]) []assess.Finding {
 		if a.Speed.V != b.Speed.V || a.Duplex != b.Duplex && a.Duplex != "" && b.Duplex != "" {
 			out = append(out, finding(t, portSubject(t.Device, a.Name), "互联两端协商不一致",
 				fmt.Sprintf("本端 %d Mb/s %s，对端 %s %s %d Mb/s %s", a.Speed.V/1e6, a.Duplex, remote.Name(), b.Name, b.Speed.V/1e6, b.Duplex),
-				field("peer", remote.Name()), field("peer_port", b.Name)))
+				field("peer", remote.Name()), field("peer_mgmt", remote.Identity.Mgmt), field("peer_port", b.Name)))
 		}
 	})
 	return out
@@ -269,7 +270,7 @@ func pvidMismatch(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	var out []assess.Finding
 	for _, link := range t.Graph.LinksOf(t.Device) {
-		if !link.ConfirmedWith(swtele.DimInterfaces) {
+		if !t.confirmed(link, swtele.DimInterfaces) {
 			continue
 		}
 		n := link.Neighbor
@@ -279,7 +280,7 @@ func pvidMismatch(in assess.Input[*Target]) []assess.Finding {
 		}
 		if n.PVID.V != i.Switching.PVID.V {
 			out = append(out, finding(t, portSubject(t.Device, i.Name), "PVID 不一致",
-				fmt.Sprintf("本端 PVID %d，对端 %s %s 通告 %d", i.Switching.PVID.V, n.System, n.Port, n.PVID.V)))
+				fmt.Sprintf("本端 PVID %d，对端 %s %s 通告 %d", i.Switching.PVID.V, n.System, n.Port, n.PVID.V), field("peer_mgmt", link.B.Device.Identity.Mgmt), field("peer_port", link.B.Port)))
 		}
 	}
 	return out
@@ -289,22 +290,22 @@ func oneWay(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	var out []assess.Finding
 	for _, l := range t.Graph.LinksOf(t.Device) {
-		if l.State == topology.OneWay && l.Neighbor.LocalPort != "" && l.B.Device.Coverage.Status(swtele.DimNeighbors).Complete() {
+		if l.State == topology.OneWay && l.Neighbor.LocalPort != "" && t.complete(l.B.Device, swtele.DimNeighbors) {
 			out = append(out, finding(t, portSubject(t.Device, l.A.Port), "邻居单向可见",
-				fmt.Sprintf("本端看到 %s %s，对端未看到本端（对端 LLDP 关闭或链路异常）", l.B.Device.Name(), l.B.Port)))
+				fmt.Sprintf("本端看到 %s %s，对端未看到本端（对端 LLDP 关闭或链路异常）", l.B.Device.Name(), l.B.Port), field("peer_mgmt", l.B.Device.Identity.Mgmt), field("peer_port", l.B.Port)))
 		}
 	}
 	return out
 }
 
 // peers yields the confirmed links of t's device with both ports up,
-// once per link (from the lower-addressed end).
+// once per link, from a selected endpoint.
 func peers(t *Target, yield func(a, b *swtele.Interface, remote *swtele.Device)) {
 	for _, l := range t.Graph.LinksOf(t.Device) {
-		if !l.ConfirmedWith(swtele.DimInterfaces) {
+		if !t.confirmed(l, swtele.DimInterfaces) {
 			continue
 		}
-		if t.Device.Identity.Mgmt.Compare(l.B.Device.Identity.Mgmt) > 0 {
+		if t.Device.Identity.Mgmt.Compare(l.B.Device.Identity.Mgmt) > 0 && (t.Selected == nil || t.Selected(l.B.Device)) {
 			continue
 		}
 		a, b := t.Device.Interfaces.Get(l.A.Port), l.B.Device.Interfaces.Get(l.B.Port)
@@ -332,7 +333,7 @@ func allowedMismatch(in assess.Input[*Target]) []assess.Finding {
 	seen := map[[2]string]bool{}
 	peers(t, func(a, b *swtele.Interface, remote *swtele.Device) {
 		la, lb := logical(t.Device, a), logical(remote, b)
-		k := [2]string{la.Key(), remote.Name() + "|" + lb.Key()}
+		k := [2]string{la.Key(), remote.Identity.Mgmt.String() + "|" + lb.Key()}
 		if seen[k] {
 			return // the other members of the same aggregate
 		}
@@ -353,7 +354,7 @@ func allowedMismatch(in assess.Input[*Target]) []assess.Finding {
 			detail += "；仅对端允许 " + c
 		}
 		f := finding(t, portSubject(t.Device, la.Name), "互联两端允许 VLAN 不一致", detail,
-			field("peer", remote.Name()), field("peer_port", lb.Name), field("only_local", onlyA.Compact()), field("only_remote", onlyB.Compact()))
+			field("peer", remote.Name()), field("peer_mgmt", remote.Identity.Mgmt), field("peer_port", lb.Name), field("only_local", onlyA.Compact()), field("only_remote", onlyB.Compact()))
 		f.Expected, f.Actual = sb.Allowed.Compact(), sa.Allowed.Compact()
 		f.Remediation = &assess.Remediation{Summary: "核对两端 trunk 允许列表，只在一端放行的 VLAN 在该链路上不通", Manual: true}
 		if onlyVLAN1(onlyA) && onlyVLAN1(onlyB) {
@@ -385,7 +386,7 @@ func mtuMismatch(in assess.Input[*Target]) []assess.Finding {
 		}
 		out = append(out, finding(t, portSubject(t.Device, a.Name), "互联两端 MTU 不一致",
 			fmt.Sprintf("本端 %d，对端 %s %s 为 %d；大包会在较小一端被丢弃", a.MTU.V, remote.Name(), b.Name, b.MTU.V),
-			field("peer", remote.Name()), field("peer_port", b.Name)))
+			field("peer", remote.Name()), field("peer_mgmt", remote.Identity.Mgmt), field("peer_port", b.Name)))
 	})
 	return out
 }

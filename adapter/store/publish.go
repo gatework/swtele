@@ -2,16 +2,18 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
-	"time"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/evidence"
 	nstore "github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/disk"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -33,14 +35,11 @@ func (s *Store) latestOrEmpty(ctx context.Context) (string, error) {
 // the parent is read under the same lock used by writers and retention.
 // The manifest and LATEST are the final two atomic writes.
 func (s *Store) Publish(ctx context.Context, expectedLatest string, m ledger.Manifest, devs []*swtele.Device, inputs []capture.Capture) (ledger.Manifest, error) {
-	lock, err := s.root.Lock(ctx, "ledger", 30*time.Second)
+	lock, err := s.lockPublished(ctx)
 	if err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
+		return ledger.Manifest{}, err
 	}
-	defer func() { _ = lock.Close() }()
-	if err := s.recoverInputsLocked(ctx); err != nil {
-		return ledger.Manifest{}, fmt.Errorf("store: recover cached inputs: %w", err)
-	}
+	defer lock.Close()
 	latest, err := s.latestOrEmpty(ctx)
 	if err != nil {
 		return ledger.Manifest{}, err
@@ -50,7 +49,7 @@ func (s *Store) Publish(ctx context.Context, expectedLatest string, m ledger.Man
 	}
 	var parent ledger.Manifest
 	if m.Parent != "" {
-		if parent, err = s.Manifest(ctx, m.Parent); err != nil {
+		if parent, err = s.readManifest(ctx, m.Parent); err != nil {
 			return ledger.Manifest{}, err
 		}
 	}
@@ -80,15 +79,16 @@ func (s *Store) Publish(ctx context.Context, expectedLatest string, m ledger.Man
 		}
 		return ledger.Manifest{}, fmt.Errorf("store: %w", errors.Join(err, cleanup))
 	}
-	if len(inputs) > 0 {
-		if err := s.clearInputs(); err != nil {
-			return m, fmt.Errorf("store: finish published cache: %w", err)
-		}
+	if err := s.clearInputs(); err != nil {
+		return m, fmt.Errorf("store: finish published batch: %w", err)
 	}
 	return m, nil
 }
 
 func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manifest, parent ledger.Manifest, devs []*swtele.Device, inputs []capture.Capture) error {
+	if err := s.beginPublication(ctx, m.Batch); err != nil {
+		return err
+	}
 	changed := make(map[string]bool, len(devs))
 	for _, d := range devs {
 		host := d.Identity.Mgmt.String()
@@ -98,10 +98,16 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 		changed[host] = true
 	}
 	m.Devices = slices.Sorted(maps.Keys(changed))
+	m.Receipts = slices.Clone(m.Receipts)
+	for i, rc := range m.Receipts {
+		if rc.Source == cache.SourceCollected && m.ReplayedFrom == "" {
+			m.Receipts[i].Stored = changed[rc.Device.Mgmt.String()]
+		}
+	}
 	if m.Refreshed != nil {
 		m.Refreshed = &ledger.Refreshed{Hosts: slices.Clone(m.Devices), Dims: sortedUnique(m.Refreshed.Dims), Failed: sortedUnique(m.Failed)}
 	}
-	if err := s.inherit(b, m, parent, changed); err != nil {
+	if err := s.inherit(ctx, b, m, parent, changed); err != nil {
 		return err
 	}
 	var snap metrics.Snapshot
@@ -116,15 +122,39 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 	if _, err := b.WriteJSON(ctx, "metrics.json", snap); err != nil {
 		return err
 	}
-	if err := s.installInputs(ctx, m.Batch, inputs); err != nil {
+	if err := s.installInputs(ctx, inputs); err != nil {
 		return err
+	}
+	if len(m.Receipts) > 0 {
+		body, err := json.Marshal(m.Receipts)
+		if err != nil {
+			return fmt.Errorf("store: encode receipts: %w", err)
+		}
+		if len(body) > deviceLimit {
+			return errors.New("store: collection receipts exceed the batch limit")
+		}
+		if _, err := b.Write(ctx, "receipts.json", body); err != nil {
+			return err
+		}
+		m.ReceiptDigest = evidence.DigestOf(body)
 	}
 	_, err := b.WriteJSON(ctx, "manifest.json", m)
 	return err
 }
 
-func (s *Store) inherit(b *nstore.Store, m *ledger.Manifest, parent ledger.Manifest, changed map[string]bool) error {
-	m.Failed = sortedUnique(slices.DeleteFunc(slices.Concat(parent.Failed, m.Failed), func(h string) bool { return changed[h] }))
+func (s *Store) inherit(ctx context.Context, b *nstore.Store, m *ledger.Manifest, parent ledger.Manifest, changed map[string]bool) error {
+	pending := slices.DeleteFunc(slices.Clone(parent.Failed), func(h string) bool { return changed[h] })
+	m.Failed = sortedUnique(slices.Concat(pending, m.Failed))
+	var legacy map[string]legacyObservation
+	if parent.Batch != "" && parent.Schema < swtele.Schema {
+		if err := s.readReceipts(ctx, parent.Batch, &parent); err != nil {
+			return err
+		}
+		var err error
+		if legacy, err = s.legacyAcquisition(ctx, parent); err != nil {
+			return err
+		}
+	}
 	m.Inputs = maps.Clone(m.Inputs)
 	if m.Inputs == nil {
 		m.Inputs = map[string]evidence.Digest{}
@@ -133,16 +163,22 @@ func (s *Store) inherit(b *nstore.Store, m *ledger.Manifest, parent ledger.Manif
 		if changed[host] {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("inherit device: %w", err)
+		}
 		rel := "devices/" + host + ".json"
-		from, err := s.root.Path("ledger/" + parent.Batch + "/" + rel)
-		if err != nil {
-			return err
-		}
-		to, err := b.Path(rel)
-		if err != nil {
-			return err
-		}
-		if err := linkOrCopy(from, to); err != nil {
+		if obs, ok := legacy[host]; ok {
+			// Older device files kept the acquisition only in receipts.json.
+			// Materialize it once so this child survives pruning of its parent.
+			var d swtele.Device
+			if err := s.root.ReadJSON(ctx, "ledger/"+parent.Batch+"/"+rel, deviceLimit, &d); err != nil {
+				return err
+			}
+			obs.apply(&d)
+			if _, err := b.WriteJSON(ctx, rel, &d); err != nil {
+				return err
+			}
+		} else if err := s.inheritFile(b, parent.Batch, rel); err != nil {
 			return err
 		}
 		m.Devices = append(m.Devices, host)
@@ -151,7 +187,22 @@ func (s *Store) inherit(b *nstore.Store, m *ledger.Manifest, parent ledger.Manif
 		}
 	}
 	slices.Sort(m.Devices)
+	if len(m.Devices) > len(changed) {
+		return disk.SyncDir(filepath.Join(b.Root(), "devices"))
+	}
 	return nil
+}
+
+func (s *Store) inheritFile(b *nstore.Store, parent, rel string) error {
+	from, err := s.root.Path("ledger/" + parent + "/" + rel)
+	if err != nil {
+		return err
+	}
+	to, err := b.Path(rel)
+	if err != nil {
+		return err
+	}
+	return linkOrCopy(from, to)
 }
 
 func sortedUnique[T ~string](values []T) []T {

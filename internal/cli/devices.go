@@ -98,7 +98,9 @@ func (a *app) devicesCmd() *cobra.Command {
 			}
 			all := s.q.DeviceRows(s.devs)
 			for n := range all {
-				all[n].Score, all[n].Findings = scores[all[n].Device], counts[all[n].Device]
+				if score, ok := scores[all[n].Device]; ok {
+					all[n].Score, all[n].Findings = score, counts[all[n].Device]
+				}
 			}
 			rows := query.Filter(all, pred)
 			t := &report.Table{Columns: []string{"设备", "地址", "平台", "型号", "版本", "CPU%", "内存%", "最高温度℃", "端口 up/物理", "健康分", "风险"}}
@@ -113,9 +115,13 @@ func (a *app) devicesCmd() *cobra.Command {
 						}
 					}
 				}
+				score, findings := "-", "-"
+				if r.Score >= 0 {
+					score, findings = strconv.Itoa(r.Score), strconv.Itoa(r.Findings)
+				}
 				t.Add(d.Name(), d.Identity.Mgmt.String(), platformText(d.Identity.Platform), modelText(d), dash(d.System.Version),
 					optPct(query.CPU(d)), optPct(query.Memory(d)), optNum(query.Temperature(d)),
-					fmt.Sprintf("%d/%d", up, phys), strconv.Itoa(r.Score), strconv.Itoa(r.Findings))
+					fmt.Sprintf("%d/%d", up, phys), score, findings)
 			}
 			return a.emit(&o, "设备列表", t, rows, matched(len(rows), len(all), "台设备"), s.dataNote())
 		},
@@ -152,7 +158,7 @@ func modelText(d *swtele.Device) string {
 // scores assesses the selected devices: health score and the number of
 // findings at low severity or above.
 func (a *app) scores(cmd *cobra.Command, s *session) (map[*swtele.Device]int, map[*swtele.Device]int, error) {
-	res, err := a.assessDevices(cmd, s)
+	res, err := s.assess(cmd.Context())
 	if err != nil {
 		return nil, nil, err
 	}

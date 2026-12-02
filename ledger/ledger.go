@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 
@@ -36,13 +37,17 @@ type Manifest struct {
 	Source string    `json:"source,omitempty"`
 	// Parent is the batch a refresh derived this one from, and Refreshed
 	// what the refresh collected again.
-	Parent    string     `json:"parent,omitempty"`
-	Refreshed *Refreshed `json:"refreshed,omitempty"`
-	Devices   []string   `json:"devices"`
+	SourceHosts []string   `json:"source_hosts,omitempty"` // exact input addresses of a scoped offline import
+	Parent      string     `json:"parent,omitempty"`
+	Refreshed   *Refreshed `json:"refreshed,omitempty"`
+	Devices     []string   `json:"devices"`
 	// ReplayedFrom is the online fleet whose exact inputs were decoded again.
 	ReplayedFrom string `json:"replayed_from,omitempty"`
 	// Inputs identifies each device's decoder input without retaining device text.
 	Inputs map[string]evidence.Digest `json:"inputs,omitempty"`
+	// Receipts record this batch's device observations, including partial collection.
+	Receipts      []cache.Receipt `json:"-"`
+	ReceiptDigest evidence.Digest `json:"receipt_sha256,omitempty"`
 	// Failed lists unresolved collection or decode failures.
 	Failed []string `json:"failed,omitempty"`
 }
@@ -54,14 +59,14 @@ type Ledger struct {
 	At      time.Time
 	devices []*swtele.Device
 
-	byMgmt map[netip.Addr]*swtele.Device
-	byName map[string]*swtele.Device
-	byMAC  map[swtele.MAC]*swtele.Device // device-owned MACs: bridge, chassis, interface
-	arp    map[netip.Addr][]ARPRef
-	arpMAC map[swtele.MAC][]ARPRef
-	macs   map[swtele.MAC][]MACRef
-	ports  map[portKey]int // distinct local forwarding MACs per port
-	router map[*swtele.Device]bool
+	byMgmt     map[netip.Addr]*swtele.Device
+	identities neighborIdentities
+	scope      *neighborIdentities // complete fleet identity evidence for a restricted view
+	arp        map[netip.Addr][]ARPRef
+	arpMAC     map[swtele.MAC][]ARPRef
+	macs       map[swtele.MAC][]MACRef
+	ports      map[portKey]int // distinct local forwarding MACs per port
+	router     map[*swtele.Device]bool
 	// gateway are the devices other devices use as their default gateway.
 	gateway map[*swtele.Device]bool
 }
@@ -85,9 +90,13 @@ type MACRef struct {
 
 // New indexes devices observed in batch at at.
 func New(batch string, at time.Time, devices []*swtele.Device) *Ledger {
+	return newLedger(batch, at, devices, nil)
+}
+
+func newLedger(batch string, at time.Time, devices []*swtele.Device, scope *neighborIdentities) *Ledger {
 	l := &Ledger{
-		Batch: batch, At: at, devices: slices.Clone(devices),
-		byMgmt: map[netip.Addr]*swtele.Device{}, byName: map[string]*swtele.Device{}, byMAC: map[swtele.MAC]*swtele.Device{},
+		Batch: batch, At: at, devices: slices.Clone(devices), scope: scope,
+		byMgmt: map[netip.Addr]*swtele.Device{}, identities: newNeighborIdentities(),
 		arp: map[netip.Addr][]ARPRef{}, arpMAC: map[swtele.MAC][]ARPRef{}, macs: map[swtele.MAC][]MACRef{}, ports: map[portKey]int{},
 		router: map[*swtele.Device]bool{}, gateway: map[*swtele.Device]bool{},
 	}
@@ -127,14 +136,8 @@ func modelOf(n swtele.Neighbor) string {
 // NameKey normalizes a host name for matching: lowercase, without a
 // domain suffix or an appended serial ("SPN01.example.com", "spn01").
 func NameKey(name string) string {
-	name = strings.ToLower(strings.TrimSpace(name))
-	if i := strings.IndexByte(name, '.'); i > 0 {
-		name = name[:i]
-	}
-	if i := strings.IndexByte(name, '('); i > 0 {
-		name = name[:i]
-	}
-	return name
+	short, _, _ := strings.Cut(swtele.HostnameKey(name), ".")
+	return short
 }
 
 // Devices returns the devices in management-address order.
@@ -149,33 +152,41 @@ func (l *Ledger) Device(query string) *swtele.Device {
 	if a, err := netip.ParseAddr(strings.TrimSpace(query)); err == nil {
 		return l.AddressOwner(a)
 	}
-	return l.byName[NameKey(query)]
+	return l.identities.named(query).unique()
 }
 
-// AddressOwner returns the device with ip as a management or interface address.
-func (l *Ledger) AddressOwner(ip netip.Addr) *swtele.Device { return l.byMgmt[ip] }
+// ByMgmt returns the device managed at addr. An interface address alone does
+// not identify the target of a collection or a previous observation.
+func (l *Ledger) ByMgmt(addr netip.Addr) *swtele.Device {
+	return l.byMgmt[addr.Unmap()]
+}
 
-// Remote resolves the device a neighbor advertisement names: by chassis
-// MAC, then system name, then management address. Link-local management
-// addresses (Comware advertises 169.254/16) are not trusted.
-func (l *Ledger) Remote(n swtele.Neighbor) *swtele.Device {
-	if !n.ChassisMAC.IsZero() {
-		if d := l.byMAC[n.ChassisMAC]; d != nil {
-			return d
-		}
-	}
-	if d := l.byName[NameKey(n.System)]; d != nil && n.System != "" {
+// AddressOwner returns the management device or the unique owner of an interface address.
+func (l *Ledger) AddressOwner(ip netip.Addr) *swtele.Device {
+	if d := l.ByMgmt(ip); d != nil {
 		return d
 	}
-	if n.MgmtAddr.IsValid() && !n.MgmtAddr.IsLinkLocalUnicast() {
-		return l.byMgmt[n.MgmtAddr]
+	return l.identities.addresses[ip.Unmap()].unique()
+}
+
+// Remote resolves a neighbor from consistent chassis, system-name and
+// routable address evidence. Shared claims alone cannot identify a device.
+func (l *Ledger) Remote(n swtele.Neighbor) *swtele.Device {
+	if l.scope == nil {
+		return l.identities.remote(n)
+	}
+	d := l.scope.remote(n)
+	if d == nil {
+		return nil
+	}
+	if observed := l.AddressOwner(d.Identity.Mgmt); observed != nil && observed.Identity.Mgmt.Unmap() == d.Identity.Mgmt.Unmap() {
+		return observed
 	}
 	return nil
 }
 
-// Owner returns the device that owns mac as a bridge, chassis or
-// interface address, or nil for an endpoint.
-func (l *Ledger) Owner(mac swtele.MAC) *swtele.Device { return l.byMAC[mac] }
+// Owner returns the unique device owning mac, or nil for an endpoint or shared MAC.
+func (l *Ledger) Owner(mac swtele.MAC) *swtele.Device { return l.identities.macs[mac].unique() }
 
 // ARP returns every ARP entry for ip across the fleet.
 func (l *Ledger) ARP(ip netip.Addr) []ARPRef { return slices.Clone(l.arp[ip]) }
@@ -235,17 +246,8 @@ func (l *Ledger) Select(sel device.Selector) []*swtele.Device {
 	}
 	var out []*swtele.Device
 	for _, d := range l.devices {
-		id := d.Identity
-		if id.ID == "" {
-			id.ID = id.Mgmt.String()
-		}
-		names := []string{id.Name, d.System.Hostname}
-		for _, n := range names {
-			id.Name = n
-			if sel.Match(id) {
-				out = append(out, d)
-				break
-			}
+		if d.Matches(sel, d.Identity) {
+			out = append(out, d)
 		}
 	}
 	return out
@@ -271,7 +273,7 @@ func (l *Ledger) findRouters() {
 			}
 			for _, hop := range r.NextHops {
 				if a, err := netip.ParseAddr(hop); err == nil {
-					if gw := l.byMgmt[a]; gw != nil {
+					if gw := l.AddressOwner(a); gw != nil {
 						l.router[gw], l.gateway[gw] = true, true
 					}
 				}
@@ -299,24 +301,24 @@ func (l *Ledger) enrichModels() {
 
 func (l *Ledger) index(d *swtele.Device) {
 	if d.Identity.Mgmt.IsValid() {
-		l.byMgmt[d.Identity.Mgmt] = d
+		l.byMgmt[d.Identity.Mgmt.Unmap()] = d
+		l.identities.addresses.add(d.Identity.Mgmt.Unmap(), d)
 	}
-	for _, n := range []string{d.Identity.Name, d.System.Hostname} {
-		if k := NameKey(n); k != "" {
-			l.byName[k] = d
-		}
-	}
+	l.identities.addName(d.Identity.Name, d)
+	l.identities.addName(d.System.Hostname, d)
 	if d.Stack != nil && !d.Stack.MAC.IsZero() {
-		l.byMAC[d.Stack.MAC] = d
+		l.identities.macs.add(d.Stack.MAC, d)
 	}
 	for _, i := range d.Interfaces.All() {
 		if !i.MAC.IsZero() {
-			l.byMAC[i.MAC] = d
+			l.identities.macs.add(i.MAC, d)
 		}
 		for _, a := range i.Addresses {
-			if _, taken := l.byMgmt[a.Prefix.Addr()]; !taken {
-				l.byMgmt[a.Prefix.Addr()] = d
+			ip := a.Prefix.Addr().Unmap()
+			if !ip.IsValid() {
+				continue
 			}
+			l.identities.addresses.add(ip, d)
 		}
 	}
 	for _, e := range d.L3.ARP {

@@ -56,7 +56,7 @@ func (g *Graph) Discover(l *ledger.Ledger) []Candidate {
 		if n.MgmtAddr.IsValid() && l.Device(n.MgmtAddr.String()) != nil {
 			continue // known by address under another name
 		}
-		key := ledger.NameKey(n.System)
+		key := swtele.HostnameKey(n.System)
 		if key == "" {
 			key = n.ChassisID
 		}

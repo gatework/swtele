@@ -152,7 +152,7 @@ func (a *app) pathRisks(cmd *cobra.Command, s *session, r path.Result) ([][]stri
 	for _, h := range r.Hops {
 		devs = append(devs, h.Device)
 	}
-	res, err := a.assessDevices(cmd, &session{v: s.v, r: s.r, devs: devs})
+	res, err := (&session{v: s.v, r: s.r, devs: devs}).assess(cmd.Context())
 	if err != nil {
 		return nil, err
 	}

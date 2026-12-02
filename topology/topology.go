@@ -26,6 +26,8 @@ const (
 	OneWay State = "one_way"
 	// Unmanaged links end at a device outside the ledger.
 	Unmanaged State = "unmanaged"
+	// Unobserved is a known managed neighbor without evidence in this query.
+	Unobserved State = "unobserved"
 	// Shared links are seen on a port with several neighbors: a hub or an
 	// unmanaged switch forwards LLDP between them, so no end is adjacent.
 	Shared State = "shared"
@@ -33,7 +35,8 @@ const (
 
 // End is one side of a link.
 type End struct {
-	Device *swtele.Device
+	Unobserved bool `json:"unobserved,omitempty"`
+	Device     *swtele.Device
 	// Name is the remote system name when Device is nil.
 	Name string
 	Port string
@@ -79,6 +82,7 @@ type Graph struct {
 	Links []Link
 	roles map[portKey]Role
 	byDev map[*swtele.Device][]int // indexes into Links, either end
+	peers map[portKey]int          // preferred link index for either end or an aggregate
 }
 
 type portKey struct {
@@ -97,11 +101,13 @@ func Build(l *ledger.Ledger) *Graph {
 	g := &Graph{roles: map[portKey]Role{}}
 	observations := map[[2]portKey]int{}
 	devices := l.Devices()
+	var reports int
 	for _, d := range devices {
-		shared := sharedSegments(l, d)
-		for _, n := range d.Neighbors {
-			g.add(l, d, n, shared(n), observations)
-		}
+		reports += len(d.Neighbors)
+	}
+	g.Links = slices.Grow(g.Links, reports)
+	for _, d := range devices {
+		g.addNeighbors(l, d, observations)
 	}
 	for _, d := range devices {
 		markStack(g, d)
@@ -110,43 +116,26 @@ func Build(l *ledger.Ledger) *Graph {
 	slices.SortFunc(g.Links, func(a, b Link) int {
 		return cmp.Or(a.A.Device.Identity.Mgmt.Compare(b.A.Device.Identity.Mgmt), cmp.Compare(a.A.Port, b.A.Port))
 	})
-	g.byDev = map[*swtele.Device][]int{}
-	for i, k := range g.Links {
-		g.byDev[k.A.Device] = append(g.byDev[k.A.Device], i)
-		if k.B.Device != nil && k.B.Device != k.A.Device {
-			g.byDev[k.B.Device] = append(g.byDev[k.B.Device], i)
-		}
-	}
+	g.indexLinks(devices)
 	return g
 }
 
-// sharedSegments returns a predicate telling which advertisements of d
-// cross a shared segment. Bridges never forward LLDP nearest-bridge
-// frames, so an LLDP neighbor is adjacent unless its port sees several
-// systems; CDP crosses non-Cisco switches, so a CDP neighbor is adjacent
-// only when its port has no other system.
-func sharedSegments(l *ledger.Ledger, d *swtele.Device) func(swtele.Neighbor) bool {
-	lldp, cdp := map[string]map[string]bool{}, map[string]map[string]bool{}
-	for _, n := range d.Neighbors {
-		k := swtele.InterfaceKey(n.LocalPort)
-		m := cdp
-		if strings.EqualFold(n.Protocol, "lldp") {
-			m = lldp
+// Multiple LLDP systems on a port indicate a shared medium. A CDP
+// advertisement can also cross a switch and reach a different LLDP system.
+type segment struct {
+	lldp, cdp         string
+	manyLLDP, manyCDP bool
+}
+
+// MarkUnobserved marks links toward a known managed device outside the evidence
+// set. Its identity establishes scope, never a reciprocal advertisement or port state.
+func (g *Graph) MarkUnobserved(known func(swtele.Neighbor) bool) {
+	for i := range g.Links {
+		link := &g.Links[i]
+		if link.State == Unmanaged && known(link.Neighbor) {
+			link.State, link.B.Unobserved = Unobserved, true
+			g.mark(link.A.Device, link.A.Port, RoleInfra)
 		}
-		if m[k] == nil {
-			m[k] = map[string]bool{}
-		}
-		m[k][remoteID(l, n)] = true
-	}
-	return func(n swtele.Neighbor) bool {
-		k := swtele.InterfaceKey(n.LocalPort)
-		if len(lldp[k]) > 1 {
-			return true
-		}
-		if strings.EqualFold(n.Protocol, "lldp") {
-			return false
-		}
-		return len(cdp[k]) > 1 || len(lldp[k]) > 0 && !lldp[k][remoteID(l, n)]
 	}
 }
 
@@ -175,11 +164,11 @@ func remotePort(remote *swtele.Device, port string) string {
 func (e End) key() portKey { return portKey{e.Device, swtele.InterfaceKey(e.Port)} }
 
 // remoteID identifies the system behind an advertisement.
-func remoteID(l *ledger.Ledger, n swtele.Neighbor) string {
-	if d := l.Remote(n); d != nil {
+func remoteID(d *swtele.Device, n swtele.Neighbor) string {
+	if d != nil {
 		return "dev:" + d.Identity.Mgmt.String()
 	}
-	if k := ledger.NameKey(n.System); k != "" {
+	if k := swtele.HostnameKey(n.System); k != "" {
 		return "name:" + k
 	}
 	return "chassis:" + strings.ToLower(n.ChassisID)
@@ -305,38 +294,115 @@ func (g *Graph) LinksOf(d *swtele.Device) []Link {
 	return out
 }
 
-// Peer returns the far end of the link on port of d. For an aggregate it
-// is the far end of its first member with a link, preferring a managed
-// device.
+// Peer returns the far end on port, including links on aggregate members.
 func (g *Graph) Peer(d *swtele.Device, port string) (End, bool) {
-	ports := map[string]bool{swtele.InterfaceKey(port): true}
-	if a := d.Aggregate(port); a != nil {
-		for _, m := range a.Members {
-			ports[swtele.InterfaceKey(m.Port)] = true
-		}
+	i, ok := g.peers[portKey{d, swtele.InterfaceKey(port)}]
+	if !ok {
+		return End{}, false
 	}
-	var found End
-	ok := false
-	for _, index := range g.byDev[d] {
-		link := &g.Links[index]
-		local, far := link.A, link.B
-		if local.Device != d {
-			local, far = far, local
-		}
-		if !ports[swtele.InterfaceKey(local.Port)] {
+	link := &g.Links[i]
+	if link.A.Device == d {
+		return link.B, true
+	}
+	return link.A, true
+}
+
+// Only ports with multiple advertisements need their remote systems
+// compared; most ports on an access switch have a single neighbor.
+func (g *Graph) addNeighbors(l *ledger.Ledger, d *swtele.Device, observations map[[2]portKey]int) {
+	first := make(map[string]int, len(d.Neighbors))
+	var segments map[string]*segment
+	for i, n := range d.Neighbors {
+		k := swtele.InterfaceKey(n.LocalPort)
+		j, seen := first[k]
+		if !seen {
+			first[k] = i
 			continue
 		}
-		if far.Device != nil {
-			return far, true
+		if segments == nil {
+			segments = map[string]*segment{}
 		}
-		found, ok = far, true
+		s := segments[k]
+		if s == nil {
+			s = &segment{}
+			segments[k] = s
+			earlier := d.Neighbors[j]
+			s.observe(earlier.Protocol, remoteID(l.Remote(earlier), earlier))
+		}
+		s.observe(n.Protocol, remoteID(l.Remote(n), n))
 	}
-	return found, ok
+	for _, n := range d.Neighbors {
+		r := l.Remote(n)
+		shared := false
+		if segments != nil {
+			if s := segments[swtele.InterfaceKey(n.LocalPort)]; s != nil {
+				id := remoteID(r, n)
+				shared = s.manyLLDP || !strings.EqualFold(n.Protocol, "lldp") && (s.manyCDP || s.lldp != "" && s.lldp != id)
+			}
+		}
+		g.add(d, n, r, shared, observations)
+	}
+}
+
+func (s *segment) observe(protocol, id string) {
+	if strings.EqualFold(protocol, "lldp") {
+		s.manyLLDP = s.manyLLDP || s.lldp != "" && s.lldp != id
+		s.lldp = id
+	} else {
+		s.manyCDP = s.manyCDP || s.cdp != "" && s.cdp != id
+		s.cdp = id
+	}
+}
+
+// indexLinks keeps indexes into Links so that MarkUnobserved's later
+// updates are visible to both direct and aggregate peer lookups.
+func (g *Graph) indexLinks(devices []*swtele.Device) {
+	g.byDev = make(map[*swtele.Device][]int, len(devices))
+	g.peers = make(map[portKey]int, len(g.Links))
+	parents := map[portKey][]portKey{}
+	for _, d := range devices {
+		for _, a := range d.Aggregates {
+			aggregate := portKey{d, swtele.InterfaceKey(a.Name)}
+			for _, m := range a.Members {
+				k := portKey{d, swtele.InterfaceKey(m.Port)}
+				parents[k] = append(parents[k], aggregate)
+			}
+		}
+	}
+	for i := range g.Links {
+		link := &g.Links[i]
+		g.indexEnd(link.A, i, parents)
+		if link.B.Device != nil && link.B.Device != link.A.Device {
+			g.indexEnd(link.B, i, parents)
+		}
+	}
+}
+
+func (g *Graph) indexEnd(e End, i int, parents map[portKey][]portKey) {
+	g.byDev[e.Device] = append(g.byDev[e.Device], i)
+	k := e.key()
+	g.indexPeer(k, i)
+	for _, aggregate := range parents[k] {
+		g.indexPeer(aggregate, i)
+	}
+}
+
+// In graph order, the first managed peer wins. Until one is found, keep
+// the last unmanaged advertisement.
+func (g *Graph) indexPeer(k portKey, i int) {
+	if previous, ok := g.peers[k]; ok && g.Links[previous].B.Device != nil {
+		return
+	}
+	g.peers[k] = i
 }
 
 // pair joins advertisements only when both devices name the same pair
 // of ports. One end seeing a shared segment rules out direct adjacency.
 func (g *Graph) pair(observations map[[2]portKey]int) {
+	if len(g.Links) == 0 {
+		g.Links = nil
+		return
+	}
 	paired := make([]bool, len(g.Links))
 	links := g.Links[:0]
 	for i, link := range g.Links {
@@ -368,9 +434,8 @@ func (g *Graph) mark(d *swtele.Device, port string, r Role) {
 }
 
 // add records the link one advertisement of d describes.
-func (g *Graph) add(l *ledger.Ledger, d *swtele.Device, n swtele.Neighbor, shared bool, observations map[[2]portKey]int) {
+func (g *Graph) add(d *swtele.Device, n swtele.Neighbor, remote *swtele.Device, shared bool, observations map[[2]portKey]int) {
 	local := End{Device: d, Port: n.LocalPort}
-	remote := l.Remote(n)
 	switch remote {
 	case nil:
 		g.Links = append(g.Links, Link{A: local, B: End{Name: n.System, Port: n.Port}, State: Unmanaged, Neighbor: n})

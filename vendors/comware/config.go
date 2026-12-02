@@ -3,6 +3,7 @@ package comware
 import (
 	"context"
 	"fmt"
+	"math/bits"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -95,7 +96,7 @@ func staticRoute(f []string) (swtele.Route, bool) {
 	if !ok {
 		return r, false
 	}
-	r.Prefix = p
+	r.Prefix = p.Masked()
 	for _, hop := range f[2:] {
 		if strings.EqualFold(hop, "preference") || strings.EqualFold(hop, "tag") || strings.EqualFold(hop, "description") {
 			break
@@ -112,21 +113,18 @@ func prefix(addr, mask string) (netip.Prefix, bool) {
 		return netip.Prefix{}, false
 	}
 	if n, err := strconv.Atoi(mask); err == nil {
-		p, err := a.Prefix(n)
-		return p, err == nil
+		p := netip.PrefixFrom(a, n)
+		return p, p.IsValid()
 	}
 	m, err := netip.ParseAddr(mask)
-	if err != nil || !m.Is4() {
+	if err != nil || !a.Is4() || !m.Is4() {
 		return netip.Prefix{}, false
 	}
-	bits := 0
+	ones := 0
 	for _, b := range m.As4() {
-		for b&0x80 != 0 {
-			bits++
-			b <<= 1
-		}
+		ones += bits.OnesCount8(b)
 	}
-	return netip.PrefixFrom(a, bits), true
+	return netip.PrefixFrom(a, ones), netip.PrefixFrom(m, ones).Masked().Addr() == m
 }
 
 func portConfig(c *swtele.DeviceConfig, name string, n *parse.Node) *swtele.PortConfig {

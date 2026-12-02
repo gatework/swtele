@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gatework/netops/device"
+
 	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/swtele"
@@ -36,7 +38,7 @@ func TestRefreshVerifiesNumberedParentInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.app.Import(ctx, src, nil); err != nil {
+	if _, err := f.app.Import(ctx, src, nil, device.Selector{}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := f.app.Open(ctx, "", false)

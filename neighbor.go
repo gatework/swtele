@@ -2,8 +2,16 @@ package swtele
 
 import (
 	"net/netip"
+	"strings"
 	"time"
 )
+
+// HostnameKey returns the case-insensitive system name, keeping its DNS
+// domain and removing a trailing DNS root and a CDP serial suffix.
+func HostnameKey(name string) string {
+	name, _, _ = strings.Cut(strings.TrimSpace(name), "(")
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+}
 
 // Neighbor is a device seen on a local port through LLDP or CDP.
 type Neighbor struct {
