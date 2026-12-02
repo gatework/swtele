@@ -18,6 +18,7 @@ import (
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/catalog"
 	"github.com/gatework/swtele/internal/bootstrap"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/overlay"
 	"github.com/gatework/swtele/path"
@@ -137,12 +138,12 @@ func (a *app) accessSession(cmd *cobra.Command, r *bootstrap.Resources, at time.
 	return s, nil
 }
 
-func findExternal(ctx context.Context, r *bootstrap.Resources, batch, target string, scope overlay.Scope, skew time.Duration) (overlay.Result, error) {
+func findExternal(ctx context.Context, r *bootstrap.Resources, m ledger.Manifest, target string, scope overlay.Scope, skew time.Duration) (overlay.Result, error) {
 	if ip, err := netip.ParseAddr(target); err == nil {
-		return r.FindObservation(ctx, batch, ip, scope, skew)
+		return r.FindObservation(ctx, m, ip, scope, skew)
 	}
 	if mac, err := swtele.ParseMAC(target); err == nil && !mac.IsZero() && !mac.Multicast() {
-		return r.FindMACObservation(ctx, batch, mac, scope, skew)
+		return r.FindMACObservation(ctx, m, mac, scope, skew)
 	}
 	return overlay.Result{}, nil
 }
@@ -164,7 +165,7 @@ func (v *accessView) resolve(ctx context.Context, q string) (located, error) {
 	}
 	if readExternal && v.batch != "" && (f.site == "" || f.fabric != "") {
 		scope := overlay.Scope{Origin: f.fabric, VRF: f.vrf, VLAN: f.vlan, VNI: f.vni}
-		match, err := findExternal(ctx, v.r, v.batch, q, scope, skew)
+		match, err := findExternal(ctx, v.r, v.v.Manifest, q, scope, skew)
 		if err != nil {
 			return answer, err
 		}
