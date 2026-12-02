@@ -33,7 +33,7 @@ func (a *app) topologyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			s, err := a.session(cmd, args, false)
+			s, err := a.portTopologySession(cmd, args, false, max(1, hops))
 			if err != nil {
 				return err
 			}

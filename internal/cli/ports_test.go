@@ -133,6 +133,14 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 	if err != nil || len(counterRows) != 2 || counterRows[1][1] != "GE1/0/2" || counterRows[0][5] != "出向丢弃" || counterRows[1][5] != "17" || counterRows[1][6] != "7" {
 		t.Fatalf("discard growth: %v, %v", counterRows, err)
 	}
+	var growing []struct {
+		Port   string
+		Growth swtele.Opt[uint64] `json:"error_growth"`
+	}
+	if err := readResult(&growing, "errors", "--growing", "--json"); err != nil || len(growing) != 1 ||
+		growing[0].Port != "GE1/0/1" || growing[0].Growth != swtele.Some[uint64](17) {
+		t.Fatalf("default inbound error growth: %+v, %v", growing, err)
+	}
 	var directional []struct {
 		Port     string
 		Counters []query.CounterReading

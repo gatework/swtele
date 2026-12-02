@@ -38,9 +38,9 @@ type refreshSpec struct {
 var (
 	dimsAll      []evidence.Dimension // every dimension of the profile
 	dimsPorts    = []evidence.Dimension{swtele.DimInterfaces, swtele.DimCounters, swtele.DimRates, swtele.DimOptics, swtele.DimNeighbors, swtele.DimMAC, swtele.DimAggregates, swtele.DimARP, swtele.DimOpticsInv, swtele.DimFlap}
-	dimsErrors   = []evidence.Dimension{swtele.DimInterfaces, swtele.DimCounters, swtele.DimRates}
+	dimsErrors   = []evidence.Dimension{swtele.DimInterfaces, swtele.DimCounters, swtele.DimRates, swtele.DimNeighbors, swtele.DimAggregates, swtele.DimMAC, swtele.DimFlap, swtele.DimAddresses}
 	dimsOptics   = []evidence.Dimension{swtele.DimInterfaces, swtele.DimOptics, swtele.DimOpticsInv}
-	dimsTopology = []evidence.Dimension{swtele.DimInterfaces, swtele.DimNeighbors, swtele.DimAggregates, swtele.DimStack}
+	dimsTopology = []evidence.Dimension{swtele.DimInterfaces, swtele.DimNeighbors, swtele.DimAggregates, swtele.DimStack, swtele.DimAddresses}
 	dimsLocate   = []evidence.Dimension{swtele.DimInterfaces, swtele.DimNeighbors, swtele.DimAggregates, swtele.DimARP, swtele.DimMAC, swtele.DimAddresses}
 	dimsPath     = slices.Concat(dimsLocate, []evidence.Dimension{swtele.DimCounters, swtele.DimOptics})
 	dimsSystem   = []evidence.Dimension{swtele.DimSystem}

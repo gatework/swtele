@@ -159,7 +159,7 @@ func (a *app) portCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			s, err := a.session(cmd, args, f.growing || f.port != "")
+			s, err := a.portTopologySession(cmd, args, f.growing || f.port != "", 1)
 			if err != nil {
 				return err
 			}
@@ -317,7 +317,7 @@ func (a *app) errorsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			s, err := a.session(cmd, args, true)
+			s, err := a.portTopologySession(cmd, args, true, 1)
 			if err != nil {
 				return err
 			}
