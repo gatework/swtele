@@ -115,6 +115,9 @@ func TestObservationPublicationAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	lookupObservation(t, r, m, true)
+	legacy := m
+	legacy.ExternalSources = nil
+	lookupObservation(t, r, legacy, true)
 	replay, err := r.App.Build(ctx, src, nil, device.Selector{}, ledger.Manifest{ReplayedFrom: m.Batch})
 	if err != nil || replay.Manifest.Batch == m.Batch || replay.Manifest.ExternalDigest != m.ExternalDigest || replay.Manifest.ObservationSkew != m.ObservationSkew {
 		t.Fatalf("replay lost its source batch: %+v %v", replay, err)

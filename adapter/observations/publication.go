@@ -32,23 +32,18 @@ func SourceDigests(sources []overlay.Snapshot) (map[string]evidence.Digest, erro
 // Projected reports whether the indexed publications match the manifest's
 // complete source set. A legacy manifest can be verified by its aggregate digest.
 func Projected(ctx context.Context, db *sql.DB, m ledger.Manifest) (bool, error) {
+	if m.Batch == "" || !m.ExternalDigest.Valid() {
+		return false, nil
+	}
 	var ready bool
 	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('observation_publications') WHERE name='batch')").Scan(&ready); err != nil {
 		return false, fmt.Errorf("observations: inspect publication schema: %w", err)
 	}
-	if !ready || m.ExternalDigest == "" {
+	if !ready {
 		return false, nil
 	}
 	if len(m.ExternalSources) == 0 {
-		ss, err := Batch(ctx, db, m.Batch)
-		if err != nil || len(ss) == 0 {
-			return false, err
-		}
-		body, err := json.Marshal(ss)
-		if err != nil {
-			return false, fmt.Errorf("observations: verify legacy batch: %w", err)
-		}
-		return evidence.DigestOf(body) == m.ExternalDigest, nil
+		return legacyProjection(ctx, db, m)
 	}
 	rows, err := db.QueryContext(ctx, `SELECT p.origin, s.digest, p.published_ns FROM observation_publications p
 		JOIN observation_snapshots s ON s.id=p.snapshot_id WHERE p.batch=?`, m.Batch)
@@ -73,4 +68,43 @@ func Projected(ctx context.Context, db *sql.DB, m ledger.Manifest) (bool, error)
 		return false, fmt.Errorf("observations: read source versions: %w", err)
 	}
 	return n == len(m.ExternalSources), nil
+}
+
+// Legacy writers inserted sources in sidecar order. Use that order to verify
+// the original aggregate digest after the file ledger has rotated.
+func legacyProjection(ctx context.Context, db *sql.DB, m ledger.Manifest) (bool, error) {
+	sources, err := Batch(ctx, db, m.Batch)
+	if err != nil || len(sources) == 0 {
+		return false, err
+	}
+	byName := make(map[string]*overlay.Snapshot, len(sources))
+	for i := range sources {
+		byName[sources[i].Origin] = &sources[i]
+	}
+	rows, err := db.QueryContext(ctx, "SELECT origin, published_ns FROM observation_publications WHERE batch=? ORDER BY rowid", m.Batch)
+	if err != nil {
+		return false, fmt.Errorf("observations: read legacy source order: %w", err)
+	}
+	defer rows.Close()
+	ordered := make([]*overlay.Snapshot, 0, len(sources))
+	for rows.Next() {
+		var origin string
+		var ns int64
+		if err := rows.Scan(&origin, &ns); err != nil {
+			return false, fmt.Errorf("observations: read legacy publication: %w", err)
+		}
+		if byName[origin] == nil || ns != m.At.UnixNano() {
+			return false, nil
+		}
+		ordered = append(ordered, byName[origin])
+		delete(byName, origin)
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("observations: read legacy publications: %w", err)
+	}
+	body, err := json.Marshal(ordered)
+	if err != nil {
+		return false, fmt.Errorf("observations: verify legacy batch: %w", err)
+	}
+	return len(byName) == 0 && evidence.DigestOf(body) == m.ExternalDigest, nil
 }
