@@ -2,15 +2,20 @@ package cli
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/report"
 
 	"github.com/gatework/swtele"
@@ -24,10 +29,30 @@ func (a *app) assetsCmd() *cobra.Command {
 			"  swtele assets software site=hq        # 软件版本分布（配置 lifecycle 后含合规）\n" +
 			"  swtele assets hardware --format csv   # 型号分布",
 	}
-	cmd.AddCommand(a.assetHistoryCmd(), a.refreshable(a.assetOpticsCmd(), dimsOptics, nil),
-		a.refreshable(a.assetSoftwareCmd(), dimsSystem, nil),
-		a.refreshable(a.assetHardwareCmd(), []evidence.Dimension{swtele.DimSystem, swtele.DimNeighbors}, nil))
+	software := a.refreshable(a.assetSoftwareCmd(), dimsSystem, nil)
+	hardware := a.refreshable(a.assetHardwareCmd(), []evidence.Dimension{swtele.DimSystem, swtele.DimNeighbors}, nil)
+	a.refresh[software].inventoryAssets = true
+	a.refresh[hardware].inventoryAssets = true
+	cmd.AddCommand(a.assetHistoryCmd(), a.refreshable(a.assetOpticsCmd(), dimsOptics, nil), software, hardware)
 	return cmd
+}
+
+// inventoryAssets includes the inventory identity when the platform has no probe for the asset dimension.
+// Only the local asset report sees these rows. The receipts retain their original failures.
+func inventoryAssets(observed []*swtele.Device, receipts []cache.Freshness) []*swtele.Device {
+	if len(observed) == len(receipts) {
+		return observed
+	}
+	seen := make(map[netip.Addr]bool, len(observed))
+	for _, d := range observed {
+		seen[d.Identity.Mgmt] = true
+	}
+	for _, r := range receipts {
+		if !seen[r.Device.Mgmt] && r.Failure == failure.CodeUnsupported {
+			observed = append(observed, swtele.New(r.Device, time.Time{}))
+		}
+	}
+	return observed
 }
 
 // tally counts rows by a composite key, most frequent first.
@@ -164,8 +189,15 @@ func (a *app) assetHardwareCmd() *cobra.Command {
 				return err
 			}
 			tl := newTally[*swtele.Device]()
+			incomplete := 0
 			for _, d := range s.devs {
+				if !d.Coverage.Complete(swtele.DimSystem) && (d.System.Model == "" || d.System.Version == "") {
+					incomplete++
+				}
 				tl.add(d, platformText(d.Identity.Platform), modelText(d))
+			}
+			if incomplete > 0 {
+				a.readErr = errors.Join(a.readErr, fmt.Errorf("%d 台设备缺少型号或版本观测", incomplete))
 			}
 			var groups []hardwareAsset
 			t := &report.Table{Columns: []string{"平台", "型号", "设备数", "版本数", "示例设备"}}
@@ -173,7 +205,9 @@ func (a *app) assetHardwareCmd() *cobra.Command {
 				key, ds := tl.keys[k], tl.rows[k]
 				vers := map[string]bool{}
 				for _, d := range ds {
-					vers[d.System.Version] = true
+					if d.System.Version != "" {
+						vers[d.System.Version] = true
+					}
 				}
 				group := hardwareAsset{key[0], key[1], len(ds), len(vers), examples(ds)}
 				groups = append(groups, group)

@@ -26,11 +26,12 @@ const maxRefresh = 50
 // the dimensions it reads, and the devices beyond the selection its
 // answer depends on.
 type refreshSpec struct {
-	dims    []evidence.Dimension
-	related func(s *session, args []string) []*swtele.Device
-	collect bool
-	live    bool
-	maxAge  string
+	inventoryAssets bool
+	dims            []evidence.Dimension
+	related         func(s *session, args []string) []*swtele.Device
+	collect         bool
+	live            bool
+	maxAge          string
 }
 
 // Dimension sets of the analyses.

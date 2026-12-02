@@ -247,6 +247,9 @@ func (a *app) runtimeSession(cmd *cobra.Command, s *session, sel selection, sp *
 	ctx := cmd.Context()
 	devs, receipts, err := s.r.ReadRuntime(ctx, targets, sp.dims, mode, a.env.Now)
 	a.freshness = &queryFreshness{Mode: string(mode), Environment: s.r.Environment.Name, Devices: receipts}
+	if sp.inventoryAssets && ctx.Err() == nil {
+		devs = inventoryAssets(devs, receipts)
+	}
 	if err != nil {
 		if len(devs) == 0 {
 			if a.json {

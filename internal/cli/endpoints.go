@@ -145,7 +145,11 @@ func (a *app) endpointsCmd() *cobra.Command {
 func (s *session) endpointRows(ctx context.Context) ([]query.EndpointRow, error) {
 	var hist []locate.Record
 	var err error
-	if !s.runtime {
+	if s.runtime {
+		if s.r.App.History != nil {
+			hist, err = s.r.App.History.All(ctx)
+		}
+	} else {
 		hist, err = s.r.Archive().EndpointRecords(ctx, s.v.Manifest)
 	}
 	if err != nil {
