@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/report"
 
 	"github.com/gatework/swtele"
@@ -177,22 +179,21 @@ func (a *app) archivedFactsCmd(kind string) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		t, rows, err := addressRows(cmd.Context(), r, batches, kind, device, vrf, vlan, addr, hw)
+		t, rows, tables, err := addressRows(cmd.Context(), r, batches, kind, device, vrf, vlan, addr, hw)
 		if err != nil {
 			return err
 		}
-		var expired int
-		for _, b := range batches {
-			if !b.Detail {
-				expired++
-			}
-		}
-		notes := []string{"按发布时间选择批次，表项采样时间按 " + r.Location.String() + " 显示"}
-		if expired > 0 {
-			notes = append(notes, fmt.Sprintf("所选范围有 %d 个批次的基础表明细已裁剪", expired))
-		}
+		receipts, coverage := a.addressCoverage(batches, tables)
+		notes := append([]string{"按发布时间选择批次，表项采样时间按 " + r.Location.String() + " 显示"}, coverage...)
 		if kind == "fdb" && addr.IsValid() {
 			notes = append(notes, "按同批 ARP 解析出的 MAC 查询 FDB")
+		}
+		if a.outputFormat(o.format) == "json" {
+			shown, err := selectedRows(&o, t, rows)
+			if err != nil {
+				return err
+			}
+			return a.invocation.WriteResult(shown, receipts)
 		}
 		return emitRows(a, &o, strings.ToUpper(kind)+" 表项", t, rows, notes...)
 	}}
@@ -207,6 +208,44 @@ func (a *app) archivedFactsCmd(kind string) *cobra.Command {
 	}
 	return cmd
 }
+
+type tableReceipt struct {
+	*workflow.TableEvidence
+	ExpiredBatch string `json:"expired_batch,omitempty"`
+}
+
+// addressCoverage keeps a missing observation distinguishable from a measured empty table.
+func (a *app) addressCoverage(batches []workflow.HistoricalBatch, tables []workflow.TableEvidence) ([]tableReceipt, []string) {
+	var records []tableReceipt
+	counts := map[string]int{}
+	for i := range tables {
+		meta := &tables[i]
+		records = append(records, tableReceipt{TableEvidence: meta})
+		counts[coverageText[meta.Coverage]]++
+		if meta.Coverage != evidence.StatusComplete {
+			a.readErr = errors.New("所选范围的地址表证据不完整")
+		}
+	}
+	var notes []string
+	if len(counts) > 0 {
+		var status []string
+		for _, key := range slices.Sorted(maps.Keys(counts)) {
+			status = append(status, fmt.Sprintf("%s %d 批", key, counts[key]))
+		}
+		notes = append(notes, "所选设备的表覆盖情况："+strings.Join(status, "、"))
+	}
+	for _, b := range batches {
+		if !b.Detail {
+			records = append(records, tableReceipt{ExpiredBatch: b.Batch})
+		}
+	}
+	if expired := len(records) - len(tables); expired > 0 {
+		a.readErr = errors.New("所选范围的地址表证据不完整")
+		notes = append(notes, fmt.Sprintf("所选范围有 %d 个批次的基础表明细已裁剪", expired))
+	}
+	return records, notes
+}
+
 func (a *app) historicalAnalysisCmd(risks bool) *cobra.Command {
 	var w dateRange
 	var kinds []string
@@ -496,41 +535,43 @@ func factBatches(ctx context.Context, archive bootstrap.ArchiveReader, batch str
 	return []workflow.HistoricalBatch{b}, nil
 }
 
-func addressRows(ctx context.Context, r *bootstrap.Resources, batches []workflow.HistoricalBatch, kind, device, vrf string, vlan int, addr netip.Addr, hw swtele.MAC) (*report.Table, []workflow.AddressEvidence, error) {
+func addressRows(ctx context.Context, r *bootstrap.Resources, batches []workflow.HistoricalBatch, kind, device, vrf string, vlan int, addr netip.Addr, hw swtele.MAC) (*report.Table, []workflow.AddressEvidence, []workflow.TableEvidence, error) {
 	t := &report.Table{Columns: []string{"批次", "设备", "采样时间", "覆盖", "IP", "MAC", "端口", "VLAN", "VRF", "类型"}}
 	rows := []workflow.AddressEvidence{}
+	var tables []workflow.TableEvidence
 	for _, b := range batches {
 		if !b.Detail {
 			continue
 		}
 		var found []workflow.AddressEvidence
 		var err error
-		if addr.IsValid() || !hw.IsZero() {
+		if device == "" {
 			found, err = r.Archive().Lookup(ctx, b.Batch, addr, hw)
 		} else {
 			dim := swtele.DimARP
 			if kind == "fdb" {
 				dim = swtele.DimMAC
 			}
-			found, err = r.Archive().DeviceEntries(ctx, b.Batch, device, dim)
+			var meta workflow.TableEvidence
+			meta, found, err = r.Archive().DeviceTable(ctx, b.Batch, device, dim, addr, hw)
+			if err == nil {
+				tables = append(tables, meta)
+			}
 			if len(batches) > 1 && errors.Is(err, workflow.ErrNoDevice) {
 				continue
 			}
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		for _, row := range found {
-			if device != "" && device != row.Mgmt && device != row.DeviceID && !strings.EqualFold(device, row.Name) {
-				continue
-			}
 			if !appendAddress(t, clock{r.Location}, kind, vrf, vlan, addr, hw, row) {
 				continue
 			}
 			rows = append(rows, row)
 		}
 	}
-	return t, rows, nil
+	return t, rows, tables, nil
 }
 
 func (a *app) registerArchive(root *cobra.Command) {

@@ -43,44 +43,77 @@ func checkDetailed(ctx context.Context, tx *sql.Tx, batch string) error {
 }
 
 // DeviceEntries returns one reporting device's complete table in its original order.
-// A retained device with an empty table yields an empty slice.
 func (h *History) DeviceEntries(ctx context.Context, batch, device string, dim evidence.Dimension) ([]workflow.AddressEvidence, error) {
-	table := ""
+	_, rows, err := h.DeviceTable(ctx, batch, device, dim, netip.Addr{}, swtele.MAC{})
+	return rows, err
+}
+
+// DeviceTable resolves the reporter before filtering its rows. Coverage remains
+// available for an empty result, including when the device rejected the command.
+func (h *History) DeviceTable(ctx context.Context, batch, device string, dim evidence.Dimension, ip netip.Addr, mac swtele.MAC) (workflow.TableEvidence, []workflow.AddressEvidence, error) {
+	meta := workflow.TableEvidence{Batch: batch}
+	var table string
 	switch dim {
 	case swtele.DimARP:
 		table = "arp"
 	case swtele.DimMAC:
 		table = "fdb"
 	default:
-		return nil, fmt.Errorf("sqlite: unsupported address dimension %q", dim)
+		return meta, nil, fmt.Errorf("sqlite: unsupported address dimension %q", dim)
+	}
+	device = strings.TrimSpace(device)
+	if a, err := netip.ParseAddr(device); err == nil {
+		device = a.Unmap().String()
 	}
 	out := []workflow.AddressEvidence{}
 	err := h.transaction(ctx, true, func(tx *sql.Tx) error {
 		if err := checkDetailed(ctx, tx, batch); err != nil {
 			return err
 		}
-		// Exact addresses and stable IDs take precedence over display names.
-		q := `WITH matches AS (
-			SELECT m.host,m.name,m.%[1]s AS source,
-			CASE WHEN m.host=?2 THEN 1 WHEN t.device_id=?2 THEN 2 ELSE 3 END AS priority
-			FROM hist_member m JOIN hist_table t ON t.id=m.%[1]s
-			WHERE m.batch=?1 AND (m.host=?2 OR t.device_id=?2 OR m.name=?2 COLLATE NOCASE)
-			) SELECT count(*),coalesce(min(source),'') FROM matches WHERE priority=(SELECT min(priority) FROM matches)`
+		const resolve = `WITH matches AS (
+    SELECT m.host,m.name,t.id,t.device_id,t.sampled,t.coverage,
+    CASE WHEN m.host=?2 THEN 1 WHEN t.device_id=?2 THEN 2 ELSE 3 END AS priority
+    FROM hist_member m JOIN hist_table t ON t.id=m.%s
+    WHERE m.batch=?1 AND (m.host=?2 OR t.device_id=?2 OR m.name=?2 COLLATE NOCASE)
+   ) SELECT id,host,name,device_id,sampled,coverage,count(*) OVER ()
+     FROM matches WHERE priority=(SELECT min(priority) FROM matches) LIMIT 1`
 		var n int
 		var source string
-		if err := tx.QueryRowContext(ctx, fmt.Sprintf(q, table), batch, strings.TrimSpace(device)).Scan(&n, &source); err != nil {
+		var at sql.NullInt64
+		err := tx.QueryRowContext(ctx, fmt.Sprintf(resolve, table), batch, device).Scan(&source, &meta.Mgmt, &meta.Name, &meta.DeviceID, &at, &meta.Coverage, &n)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", workflow.ErrNoDevice, device)
+		}
+		if err != nil {
 			return storageError("find historical device", err)
 		}
-		switch n {
-		case 0:
-			return fmt.Errorf("%w: %s", workflow.ErrNoDevice, device)
-		case 1:
-		default:
-			return fmt.Errorf("sqlite: ambiguous historical device %q", device)
+		if n > 1 {
+			return fmt.Errorf("设备名称 %q 在批次 %s 中不唯一，请用管理地址", device, batch)
 		}
-		return readAddresses(ctx, tx, fmt.Sprintf(allAddresses, table)+" AND a.source=? ORDER BY a.ordinal", []any{batch, source}, batch, func(x workflow.AddressEvidence) { out = append(out, x) }, nil)
+		if at.Valid {
+			meta.ObservedAt = stamp(at.Int64)
+		}
+		query := fmt.Sprintf(allAddresses, table) + " AND a.source=?"
+		args := []any{batch, source}
+		if ip.IsValid() {
+			if dim == swtele.DimARP {
+				query += " AND a.ip=?"
+			} else {
+				// The IP may be resolved by a different device's ARP table.
+				query += ` AND a.mac IN (SELECT binding.mac FROM hist_member reporter
+      JOIN hist_address binding ON binding.source=reporter.arp
+      WHERE reporter.batch=? AND binding.ip=? AND binding.incomplete=0 AND binding.mac<>'')`
+				args = append(args, batch)
+			}
+			args = append(args, ip.Unmap().String())
+		}
+		if !mac.IsZero() {
+			query += " AND a.mac=?"
+			args = append(args, mac.String())
+		}
+		return readAddresses(ctx, tx, query+" ORDER BY a.ordinal", args, batch, func(x workflow.AddressEvidence) { out = append(out, x) }, nil)
 	})
-	return out, err
+	return meta, out, err
 }
 
 const addressFields = `SELECT m.host,t.device_id,m.name,t.sampled,t.coverage,t.dimension,a.ip,a.mac,a.port,a.vlan,a.vrf,a.kind,a.remote,a.incomplete,a.age,0 `

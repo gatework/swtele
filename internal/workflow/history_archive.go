@@ -39,16 +39,21 @@ type HistoricalBatch struct {
 	Detail bool      `json:"detail"`
 }
 
+// TableEvidence identifies the reporting device, acquisition time and coverage of a table.
+type TableEvidence struct {
+	Name       string          `json:"name"`
+	DeviceID   string          `json:"device_id"`
+	Batch      string          `json:"batch"`
+	Mgmt       string          `json:"mgmt"`
+	ObservedAt time.Time       `json:"observed_at,omitzero"`
+	Coverage   evidence.Status `json:"coverage"`
+}
+
 // AddressEvidence is one observed ARP or forwarding table entry.
 type AddressEvidence struct {
-	Name       string           `json:"name"`
-	DeviceID   string           `json:"device_id"`
-	Batch      string           `json:"batch"`
-	Mgmt       string           `json:"mgmt"`
-	ObservedAt time.Time        `json:"observed_at,omitzero"`
-	Coverage   evidence.Status  `json:"coverage"`
-	ARP        *swtele.ARPEntry `json:"arp,omitempty"`
-	FDB        *swtele.MACEntry `json:"fdb,omitempty"`
+	TableEvidence
+	ARP *swtele.ARPEntry `json:"arp,omitempty"`
+	FDB *swtele.MACEntry `json:"fdb,omitempty"`
 }
 
 // ArchivedChange preserves the stable device identity in the recorded comparison.

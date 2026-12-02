@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -136,5 +137,124 @@ func TestHistoryArchiveCommands(t *testing.T) {
 	l.run(t, 0, &prune, "ledger", "prune", "--dry-run")
 	if prune.Details != 0 || prune.Risks != 0 || prune.ExternalPublications != 0 {
 		t.Fatalf("repeated prune: %+v", prune)
+	}
+}
+
+func TestAddressTableCoverageAndReporter(t *testing.T) {
+	l := newRiskLedger(t)
+	at := time.Now().UTC().Truncate(time.Second)
+	oldAt := at.AddDate(0, 0, -45)
+	target := netip.MustParseAddr("198.51.100.20")
+	mac := swtele.MAC{2, 0, 0, 0, 0, 1}
+	other := swtele.MAC{2, 0, 0, 0, 0, 2}
+	storeBatch := func(when time.Time, activeMAC swtele.MAC) string {
+		newDevice := func(host, id, name string) *swtele.Device {
+			return swtele.New(device.Device{Mgmt: netip.MustParseAddr(host), ID: id, Name: name}, when)
+		}
+		gw := newDevice("192.0.2.1", "router", "shared")
+		leaf := newDevice("192.0.2.2", "switch", "shared")
+		spare := newDevice("192.0.2.3", "spare", "switch") // shadows the leaf's stable ID with its name
+		gw.L3.ARP = []swtele.ARPEntry{{IP: target, MAC: activeMAC}, {IP: target, MAC: other, Incomplete: true}}
+		gw.Observe(swtele.DimARP, evidence.StatusComplete)
+		gw.Collect(swtele.DimARP, when)
+		gw.L2.MACs = []swtele.MACEntry{{MAC: mac, Port: "uplink"}}
+		gw.Observe(swtele.DimMAC, evidence.StatusPartial)
+		gw.Collect(swtele.DimMAC, when)
+		leaf.L2.MACs = []swtele.MACEntry{{MAC: mac, Port: "GE1/0/1", VLAN: 80}, {MAC: other, Port: "GE1/0/2", VLAN: 81}}
+		leaf.Observe(swtele.DimMAC, evidence.StatusComplete)
+		leaf.Collect(swtele.DimMAC, when)
+		leaf.Observe(swtele.DimARP, evidence.StatusFailed)
+		spare.Observe(swtele.DimMAC, evidence.StatusComplete) // genuinely measured, empty
+		spare.Collect(swtele.DimMAC, when)
+		return l.save(t, gw, leaf, spare)
+	}
+	old := storeBatch(oldAt, other)
+	current := storeBatch(at, mac)
+	type document struct {
+		Result    []workflow.AddressEvidence
+		Freshness []struct {
+			workflow.TableEvidence
+			ExpiredBatch string `json:"expired_batch"`
+		}
+	}
+	query := func(t *testing.T, code int, args ...string) document {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		got := Run(t.Context(), append(args, "--offline", "--json"), Env{Home: l.home, Stdout: &stdout, Stderr: &stderr})
+		if got != code {
+			t.Fatalf("%v: exit %d, want %d: %s %s", args, got, code, &stdout, &stderr)
+		}
+		var doc document
+		if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+			t.Fatalf("%v: invalid JSON: %v; %s", args, err, &stderr)
+		}
+		return doc
+	}
+	check := func(t *testing.T) {
+		t.Helper()
+		for _, tc := range []struct {
+			name, kind, owner string
+			options           []string
+			coverage          evidence.Status
+			rows, code        int
+			id                string
+		}{
+			{"lookup from peer ARP", "fdb", "::ffff:192.0.2.2", []string{"--ip", target.String()}, evidence.StatusComplete, 1, 0, "switch"},
+			{"stable ID before display name", "fdb", "switch", []string{"--mac", mac.String()}, evidence.StatusComplete, 1, 0, "switch"},
+			{"IP and MAC intersect", "fdb", "switch", []string{"--ip", target.String(), "--mac", other.String()}, evidence.StatusComplete, 0, 0, "switch"},
+			{"measured empty FDB", "fdb", "spare", nil, evidence.StatusComplete, 0, 0, "spare"},
+			{"no ARP measurement", "arp", "spare", []string{"--ip", target.String()}, evidence.StatusNotRequested, 0, 1, "spare"},
+			{"failed ARP command", "arp", "switch", []string{"--ip", target.String()}, evidence.StatusFailed, 0, 1, "switch"},
+			{"partial FDB retains matched rows", "fdb", "router", []string{"--mac", mac.String()}, evidence.StatusPartial, 1, 1, "router"},
+			{"confined ARP lookup", "arp", "router", []string{"--ip", target.String(), "--mac", mac.String()}, evidence.StatusComplete, 1, 0, "router"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				args := append([]string{"ledger", tc.kind, "--batch", current, "--device", tc.owner}, tc.options...)
+				doc := query(t, tc.code, args...)
+				if doc.Result == nil || len(doc.Result) != tc.rows || len(doc.Freshness) != 1 {
+					t.Fatalf("%v: %+v", args, doc)
+				}
+				m := doc.Freshness[0]
+				if m.Batch != current || m.DeviceID != tc.id || m.Coverage != tc.coverage || m.Mgmt == "" || (tc.coverage == evidence.StatusComplete && !m.ObservedAt.Equal(at)) {
+					t.Fatalf("wrong table observation %+v", m)
+				}
+				for _, r := range doc.Result {
+					if r.DeviceID != tc.id || r.Batch != current || r.FDB != nil && r.FDB.MAC != mac || r.ARP != nil && r.ARP.MAC != mac {
+						t.Fatalf("wrong matching row %+v", r)
+					}
+				}
+			})
+		}
+		var out, diag bytes.Buffer
+		args := []string{"ledger", "fdb", "--offline", "--batch", current, "--device", "SHARED", "--ip", target.String(), "--json"}
+		if n := Run(t.Context(), args, Env{Home: l.home, Stdout: &out, Stderr: &diag}); n != 1 || !strings.Contains(diag.String(), "不唯一") {
+			t.Fatalf("ambiguous reporter returned %d: %s %s", n, &out, &diag)
+		}
+		out.Reset()
+		diag.Reset()
+		if n := Run(t.Context(), []string{"ledger", "arp", "--batch", current, "--offline", "--device", "missing", "--ip", target.String(), "--json"}, Env{Home: l.home, Stdout: &out, Stderr: &diag}); n != 1 || out.Len() != 0 {
+			t.Fatalf("missing reporter returned %d: %s %s", n, &out, &diag)
+		}
+		prior := query(t, 0, "ledger", "fdb", "--batch", old, "--device", "switch", "--ip", target.String())
+		if len(prior.Result) != 1 || prior.Result[0].FDB.MAC != other {
+			t.Fatal("IP binding crossed batches", prior)
+		}
+	}
+	t.Run("file", check)
+	if _, err := os.Stat(filepath.Join(l.store.Root(), "swtele.db")); !os.IsNotExist(err) {
+		t.Fatalf("offline file queries created database: %v", err)
+	}
+	var fill workflow.BackfillResult
+	l.run(t, 0, &fill, "ledger", "backfill")
+	t.Run("SQLite", check)
+	var prune workflow.PruneResult
+	l.run(t, 0, &prune, "ledger", "prune")
+	win := query(t, 1, "ledger", "fdb", "--device", "switch", "--ip", target.String(), "--from", oldAt.Add(-time.Hour).Format(time.RFC3339))
+	if len(win.Result) != 1 || win.Result[0].Batch != current || len(win.Freshness) != 2 || win.Freshness[0].Batch != current || win.Freshness[1].ExpiredBatch != old {
+		t.Fatalf("expired and empty evidence conflated: %+v", win)
+	}
+	var out, diag bytes.Buffer
+	if code := Run(t.Context(), []string{"ledger", "arp", "--offline", "--batch", old, "--device", "switch", "--json"}, Env{Home: l.home, Stdout: &out, Stderr: &diag}); code != 2 || !strings.Contains(diag.String(), "裁剪") {
+		t.Fatalf("expired fixed batch: %d %s %s", code, &out, &diag)
 	}
 }

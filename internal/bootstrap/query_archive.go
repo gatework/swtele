@@ -70,12 +70,23 @@ func (a ArchiveReader) SelectBatch(ctx context.Context, batch string, at time.Ti
 
 // Lookup reads ARP and FDB evidence for an address in one publication.
 func (a ArchiveReader) Lookup(ctx context.Context, id string, ip netip.Addr, mac swtele.MAC) ([]workflow.AddressEvidence, error) {
-	return a.address(ctx, id, "", "", ip, mac)
+	_, rows, err := a.address(ctx, id, "", "", ip, mac)
+	return rows, err
 }
 
 // DeviceEntries reads one reporting device’s archived address table.
 func (a ArchiveReader) DeviceEntries(ctx context.Context, id, device string, dim evidence.Dimension) ([]workflow.AddressEvidence, error) {
-	return a.address(ctx, id, device, dim, netip.Addr{}, swtele.MAC{})
+	_, rows, err := a.DeviceTable(ctx, id, device, dim, netip.Addr{}, swtele.MAC{})
+	return rows, err
+}
+
+// DeviceTable resolves the reporting member before applying address filters.
+// Its observation survives a filter that matches no rows.
+func (a ArchiveReader) DeviceTable(ctx context.Context, id, device string, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC) (workflow.TableEvidence, []workflow.AddressEvidence, error) {
+	if dim != swtele.DimARP && dim != swtele.DimMAC {
+		return workflow.TableEvidence{}, nil, fmt.Errorf("未知地址表 %q", dim)
+	}
+	return a.address(ctx, id, device, dim, ip, hw)
 }
 
 // Risks returns the recorded assessments without running current rules.
@@ -163,30 +174,36 @@ func (a ArchiveReader) view(ctx context.Context, p archivePoint) (*workflow.View
 	return &workflow.View{Ledger: l, Manifest: m, Graph: topology.Build(l)}, nil
 }
 
-func (a ArchiveReader) address(ctx context.Context, id, owner string, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC) ([]workflow.AddressEvidence, error) {
+func (a ArchiveReader) address(ctx context.Context, id, owner string, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC) (workflow.TableEvidence, []workflow.AddressEvidence, error) {
+	var meta workflow.TableEvidence
 	points, err := a.points(ctx)
 	if err != nil {
-		return nil, err
+		return meta, nil, err
 	}
 	for _, p := range points {
 		if p.ID != id {
 			continue
 		}
 		if p.indexed {
-			return archiveRead(ctx, a.r.Data, func(h *sqlite.History) ([]workflow.AddressEvidence, error) {
-				if owner != "" {
-					return h.DeviceEntries(ctx, id, owner, dim)
+			var rows []workflow.AddressEvidence
+			err := sqlite.ReadHistory(ctx, a.r.Data, func(h *sqlite.History) error {
+				var err error
+				if dim != "" {
+					meta, rows, err = h.DeviceTable(ctx, id, owner, dim, ip, hw)
+				} else {
+					rows, err = h.Lookup(ctx, id, ip, hw)
 				}
-				return h.Lookup(ctx, id, ip, hw)
+				return err
 			})
+			return meta, rows, err
 		}
 		v, err := a.view(ctx, p)
 		if err != nil {
-			return nil, err
+			return meta, nil, err
 		}
 		return modelAddresses(v.Ledger, owner, dim, ip, hw)
 	}
-	return nil, ledger.ErrNoBatch
+	return meta, nil, ledger.ErrNoBatch
 }
 
 // withPublications clears the destination before each read, including a retry without the table.
@@ -320,27 +337,62 @@ func resolvedMACs(l *ledger.Ledger, ip netip.Addr) map[swtele.MAC]bool {
 	}
 	return resolved
 }
-func modelAddresses(l *ledger.Ledger, owner string, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC) ([]workflow.AddressEvidence, error) {
-	// Resolve an IP to FDB evidence using complete ARP entries from this publication.
+
+// Match the SQLite reporter precedence even if a display name collides with a stable ID.
+func addressReporter(l *ledger.Ledger, query string) (*swtele.Device, error) {
+	query = strings.TrimSpace(query)
+	if ip, err := netip.ParseAddr(query); err == nil {
+		query = ip.Unmap().String()
+		if d := l.ByMgmt(ip); d != nil {
+			return d, nil
+		}
+	}
+	var ids, names []*swtele.Device
+	for _, d := range l.Devices() {
+		if d.Identity.Normalize().ID == query {
+			ids = append(ids, d)
+		}
+		if strings.EqualFold(d.Name(), query) {
+			names = append(names, d)
+		}
+	}
+	matches := ids
+	if len(matches) == 0 {
+		matches = names
+	}
+	switch len(matches) {
+	case 0:
+		return nil, fmt.Errorf("%w: %s", workflow.ErrNoDevice, query)
+	case 1:
+		return matches[0], nil
+	default:
+		return nil, fmt.Errorf("设备名称 %q 在批次 %s 中不唯一，请用管理地址", query, l.Batch)
+	}
+}
+
+func modelAddresses(l *ledger.Ledger, owner string, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC) (workflow.TableEvidence, []workflow.AddressEvidence, error) {
+	var meta workflow.TableEvidence
+	var devices []*swtele.Device
+	if dim == "" {
+		devices = l.Devices()
+	} else {
+		d, err := addressReporter(l, owner)
+		if err != nil {
+			return meta, nil, err
+		}
+		devices = []*swtele.Device{d}
+	}
 	resolved := resolvedMACs(l, ip)
 	rows := []workflow.AddressEvidence{}
-	matched := 0
-	for _, d := range l.Devices() {
-		h := d.Identity.Mgmt.String()
-		ident := d.Identity.Normalize().ID
-		if owner != "" && owner != h && owner != ident && !strings.EqualFold(owner, d.Name()) {
-			continue
+	for _, d := range devices {
+		meta = workflow.TableEvidence{Name: d.Name(), DeviceID: d.Identity.Normalize().ID, Mgmt: d.Identity.Mgmt.Unmap().String(), Batch: l.Batch}
+		if dim != "" {
+			meta.ObservedAt = d.CollectedAt(dim)
+			meta.Coverage = d.Coverage.Status(dim)
 		}
-		matched++
-		rows = appendModelAddresses(rows, d, workflow.AddressEvidence{Name: d.Name(), DeviceID: ident, Mgmt: h, Batch: l.Batch}, dim, ip, hw, resolved)
+		rows = appendModelAddresses(rows, d, workflow.AddressEvidence{TableEvidence: meta}, dim, ip, hw, resolved)
 	}
-	if owner != "" && matched > 1 {
-		return nil, fmt.Errorf("sqlite: ambiguous historical device %q", owner)
-	}
-	if owner != "" && matched == 0 {
-		return nil, fmt.Errorf("%w: %s", workflow.ErrNoDevice, owner)
-	}
-	return rows, nil
+	return meta, rows, nil
 }
 func appendModelAddresses(rows []workflow.AddressEvidence, d *swtele.Device, r workflow.AddressEvidence, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC, resolved map[swtele.MAC]bool) []workflow.AddressEvidence {
 	if dim == "" || dim == swtele.DimARP {
