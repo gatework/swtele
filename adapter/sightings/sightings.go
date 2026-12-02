@@ -63,6 +63,9 @@ func (s *Store) Record(ctx context.Context, batch string, at time.Time, seen []l
 	if err != nil {
 		return nil, err
 	}
+	if all == nil {
+		all = make(map[string]*locate.Record)
+	}
 	var moves []locate.Move
 	for _, x := range seen {
 		if x.Confidence != "" && x.Confidence != locate.Exact && x.Confidence != locate.Shared {
@@ -105,13 +108,14 @@ func (s *Store) Record(ctx context.Context, batch string, at time.Time, seen []l
 }
 
 // Find returns the records whose IP or MAC equals query (a MAC in any
-// spelling is matched by its canonical form).
+// spelling is matched by its canonical form). A nil slice means the journal has
+// not been published. An existing journal with no matches returns an empty slice.
 func (s *Store) Find(ctx context.Context, ip, mac string) ([]locate.Record, error) {
 	all, err := s.load(ctx)
-	if err != nil {
+	if err != nil || all == nil {
 		return nil, err
 	}
-	var out []locate.Record
+	out := []locate.Record{}
 	for _, r := range all {
 		if ip != "" && r.IP == ip || mac != "" && r.MAC == mac {
 			out = append(out, *r)
@@ -121,10 +125,10 @@ func (s *Store) Find(ctx context.Context, ip, mac string) ([]locate.Record, erro
 	return out, nil
 }
 
-// All returns every record, most recently seen first.
+// All returns every record, most recently seen first, or nil for an absent journal.
 func (s *Store) All(ctx context.Context) ([]locate.Record, error) {
 	all, err := s.load(ctx)
-	if err != nil {
+	if err != nil || all == nil {
 		return nil, err
 	}
 	out := make([]locate.Record, 0, len(all))
@@ -137,13 +141,13 @@ func (s *Store) All(ctx context.Context) ([]locate.Record, error) {
 
 func (s *Store) load(ctx context.Context) (map[string]*locate.Record, error) {
 	if s.root == nil {
-		return map[string]*locate.Record{}, nil
+		return nil, nil
 	}
 
 	var list []*locate.Record
 	err := s.root.ReadJSON(ctx, file, limit, &list)
 	if errors.Is(err, nstore.ErrNotFound) {
-		return map[string]*locate.Record{}, nil
+		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("sightings: %w", err)

@@ -51,7 +51,7 @@ func (r *Resources) archiveEndpointRows(ctx context.Context, v *workflow.View, i
 }
 
 // EndpointRecords returns current journal records or reconstructs the history of a fixed publication.
-// A journal miss falls back to the latest retained publication.
+// Only an absent journal falls back to the latest retained publication.
 func (r *Resources) EndpointRecords(ctx context.Context, batch, ip, mac string) ([]locate.Record, error) {
 	if batch == "" && r.App.History != nil {
 		var records []locate.Record
@@ -61,7 +61,7 @@ func (r *Resources) EndpointRecords(ctx context.Context, batch, ip, mac string) 
 		} else {
 			records, err = r.App.History.Find(ctx, ip, mac)
 		}
-		if err != nil || len(records) != 0 {
+		if err != nil || records != nil {
 			return records, err
 		}
 	}

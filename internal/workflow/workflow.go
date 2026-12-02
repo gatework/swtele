@@ -75,7 +75,8 @@ type Inventory interface {
 	ByAddr(host netip.Addr) (device.Device, bool)
 }
 
-// History keeps endpoint attachments across batches.
+// History keeps endpoint attachments across batches. Find and All return nil
+// for an absent journal and a non-nil slice for a published one.
 type History interface {
 	Record(ctx context.Context, batch string, at time.Time, seen []locate.Sighting, keep time.Duration) ([]locate.Move, error)
 	Find(ctx context.Context, ip, mac string) ([]locate.Record, error)

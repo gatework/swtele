@@ -138,7 +138,7 @@ swtele trend --environment lab --batch BATCH --select id=leaf --metric cpu --bat
 
 `--offline` 下查询文件台账和 SQLite 历史不会初始化数据目录、重建磁盘索引或写入 SQLite 旁文件。活动 WAL 的已提交观测仍可读取。单设备 `trend` 优先通过可选索引读取所选设备的指标片段，旧文件自动走完整指标文档。文件数、字节数和分配次数见[单设备 trend 基准](qa/trend.md)。
 
-`history IP或MAC` 优先读取当前环境持久保存的接入轨迹，缺少匹配时查询最新保留批次。`--batch ID` 只返回该批次当时可见的记录。
+`history IP或MAC` 查询当前环境持久保存的接入轨迹，查无匹配时返回空结果。仅在尚未生成轨迹文件时读取最新保留批次。`--batch ID` 返回该批次当时可见的记录。
 
 SQLite 历史库可离线读取 schema 1 至 4。初始化或升级到 schema 4 时，为指定设备和端口的原始采样与按日汇总建立索引。文件台账有独立的格式版本。
 

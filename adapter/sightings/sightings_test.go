@@ -32,11 +32,11 @@ func TestRecord(t *testing.T) {
 	if err != nil || len(recs) != 1 || !recs[0].First.Equal(at) || len(recs[0].Moves) != 1 || recs[0].Place.Port != "GE1/0/2" {
 		t.Fatalf("find = %+v, %v", recs, err)
 	}
-	// Unseen for longer than keep: dropped.
+	// Unseen for longer than keep: dropped from this published journal.
 	if _, err := s.Record(t.Context(), "b3", at.Add(100*24*time.Hour), nil, 90*24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	if recs, _ := s.Find(t.Context(), "192.0.2.10", ""); len(recs) != 0 {
+	if recs, err := s.Find(t.Context(), "192.0.2.10", ""); err != nil || recs == nil || len(recs) != 0 {
 		t.Errorf("stale record kept: %+v", recs)
 	}
 }
