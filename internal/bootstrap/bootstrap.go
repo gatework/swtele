@@ -8,12 +8,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/batch"
 	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/event"
@@ -381,6 +384,33 @@ func loadLifecycle(ctx context.Context, path string) (*lifecycle.Policy, error) 
 	return &p, nil
 }
 
+// ReadSnapshot reads a portable archive. A matching inventory can identify a
+// legacy capture by its observed hostname and platform, without opening a ledger.
+func (r *Resources) ReadSnapshot(ctx context.Context, path string, sel device.Selector) (*workflow.View, error) {
+	src, err := Source(path)
+	if err != nil {
+		return nil, err
+	}
+	var inv *device.Inventory
+	if r.inventoryPath != "" {
+		inv, err = inventory.ReadFile(ctx, r.inventoryPath)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
+		}
+	}
+	app := *r.App
+	app.Decoder = decoder{loc: r.Location, snapshotInventory: inv}
+	return app.ReadSnapshot(ctx, src, sel)
+}
+
+func sameHostname(a, b string) bool {
+	a = strings.TrimSuffix(strings.ToLower(a), ".")
+	b = strings.TrimSuffix(strings.ToLower(b), ".")
+	shortA, _, fullA := strings.Cut(a, ".")
+	shortB, _, fullB := strings.Cut(b, ".")
+	return shortA != "" && shortA == shortB && (a == b || !fullA || !fullB)
+}
+
 // Source opens a snapshot directory.
 func Source(dir string) (workflow.Source, error) {
 	d, err := snapshot.Open(dir)
@@ -390,15 +420,31 @@ func Source(dir string) (workflow.Source, error) {
 	return d, nil
 }
 
-type decoder struct{ loc *time.Location }
+type decoder struct {
+	loc               *time.Location
+	snapshotInventory *device.Inventory
+}
 
 func (d decoder) Decode(ctx context.Context, id device.Device, c capture.Capture) (*swtele.Device, error) {
+	var member device.Device
+	if d.snapshotInventory != nil && id.Platform == "" && id.ID == id.Mgmt.String() {
+		member, _ = d.snapshotInventory.ByAddr(c.Host)
+		if member.Mgmt.IsValid() && c.DeviceKey != "" && c.DeviceKey == cache.DeviceKey(member, member.Labels["view"]) {
+			id = member
+		}
+	}
 	dev, err := vendors.Decode(ctx, id, c, vendors.Options{Location: d.loc})
 	if errors.Is(err, vendors.ErrUnsupported) {
 		return nil, fmt.Errorf("%w: %w", workflow.ErrUnsupported, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: %w", err)
+	}
+	if c.DeviceKey == "" && member.Mgmt.IsValid() && member.Labels["view"] == "" {
+		platform, known := vendors.Resolve(member.Platform, capture.Capture{})
+		if known && platform == dev.Identity.Platform && sameHostname(member.Name, dev.System.Hostname) {
+			dev.Identity.ID, dev.Identity.Name, dev.Identity.Platform = member.ID, member.Name, member.Platform
+		}
 	}
 	return dev, nil
 }

@@ -186,11 +186,7 @@ func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*sessio
 		v, err = r.App.CollectionBase(cmd.Context(), withPrev)
 		origin = "采集请求"
 	case a.snapshot != "":
-		var source workflow.Source
-		source, err = bootstrap.Source(a.snapshot)
-		if err == nil {
-			v, err = r.App.ReadSnapshot(cmd.Context(), source, sel)
-		}
+		v, err = r.ReadSnapshot(cmd.Context(), a.snapshot, sel)
 		origin = "快照文件"
 	default:
 		v, err = r.App.Open(cmd.Context(), a.batch, withPrev)

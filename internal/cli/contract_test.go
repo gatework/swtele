@@ -293,6 +293,39 @@ func TestSnapshotPlatformFilterAndHistoricalIdentity(t *testing.T) {
 	}
 }
 
+func TestLegacySnapshotChecksInventoryBeforeUsingSpecificPlatform(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	addr := netip.MustParseAddr("192.0.2.7")
+	c := capture.Capture{Host: addr, Prompt: "<LAB-AC>", Outputs: []capture.Output{{Command: "display interface brief", Raw: "Brief information on interfaces in bridge mode:\n", RecordedAt: time.Now()}}}
+	if err := snapshot.WriteDir(t.Context(), filepath.Join(root, addr.String()), c); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(home, "swtele.yml")
+	if err := os.WriteFile(settings, []byte("inventory: inventory.yml\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		match bool
+	}{{"lab-ac.example.test", true}, {"reused-address.example.test", false}} {
+		body := fmt.Sprintf("devices: [{id: inventory-id, name: %s, mgmt: 192.0.2.7, platform: h3c_wireless}]\n", tc.name)
+		if err := os.WriteFile(filepath.Join(home, "inventory.yml"), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, diag bytes.Buffer
+		code := Run(t.Context(), []string{"--settings", settings, "devices", "--snapshot", root, "--select", "platform=h3c_wireless,id=inventory-id", "--json"}, Env{Home: home, Stdout: &out, Stderr: &diag})
+		var result struct {
+			Result []struct {
+				Device struct{ Identity device.Device }
+			}
+		}
+		found := json.Unmarshal(out.Bytes(), &result) == nil && len(result.Result) == 1 && result.Result[0].Device.Identity.ID == "inventory-id"
+		if found != tc.match || code != ExitError {
+			t.Fatalf("hostname %s: matched=%v code=%d %s", tc.name, found, code, &diag)
+		}
+	}
+}
+
 func TestSettingsValidateCollectionLimits(t *testing.T) {
 	for _, tc := range []struct{ field, doc string }{{"parallel", "parallel: -1"}, {"workers", "workers: -2"}, {"device_timeout", "device_timeout: secret-invalid-value"}, {"ssh.login_timeout", "ssh: {login_timeout: -1s}"}, {"ssh.command_timeout", "ssh: {command_timeout: 0s}"}} {
 		path := filepath.Join(t.TempDir(), "swtele.yml")
