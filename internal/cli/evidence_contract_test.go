@@ -239,6 +239,21 @@ func TestHistoricalNetworkAndInventoryScope(t *testing.T) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	f := cliFixture{env: cli.Env{Home: home, Now: func() time.Time { return at }}}
 	root := (nboot.Env{Home: home, App: "swtele"}).ToolDir("test")
+	var detail struct {
+		device.Device
+		ManualFields []string                 `json:"manual_fields"`
+		SourceValues map[string]device.Device `json:"source_values"`
+	}
+	show := func() {
+		t.Helper()
+		clear(detail.SourceValues)
+		detail.Device = device.Device{}
+		payload(t, f.run(t, 0, "inventory", "show", "::ffff:192.0.2.1", "--offline", "--json"), &detail)
+	}
+	show()
+	if detail.Name != "shared" || detail.SourceValues["yaml"].Name != "shared" {
+		t.Fatalf("YAML-only read: %+v", detail)
+	}
 	f.run(t, 0, "network", "subnet", "list", "--json")
 	f.run(t, 0, "inventory", "list", "--json")
 	f.run(t, 2, "inventory", "sync", "--offline")
@@ -264,6 +279,17 @@ func TestHistoricalNetworkAndInventoryScope(t *testing.T) {
 		t.Fatal("lost historical declaration", old)
 	}
 	f.run(t, 0, "inventory", "update", "192.0.2.1", "--name", "site-label")
+	f.run(t, 0, "inventory", "update", "192.0.2.1", "--site", "")
+	show()
+	if detail.Name != "site-label" || !reflect.DeepEqual(detail.ManualFields, []string{"name", "site"}) {
+		t.Fatalf("explicit overrides: %+v", detail)
+	}
+	f.run(t, 2, "inventory", "update", "192.0.2.1", "--name", "ignored", "--inherit", "name")
+	f.run(t, 0, "inventory", "update", "192.0.2.1", "--inherit", "name,site")
+	show()
+	if detail.Name != "shared" || len(detail.ManualFields) != 0 || len(detail.SourceValues) != 1 {
+		t.Fatalf("released overrides: %+v", detail)
+	}
 	f.run(t, 0, "inventory", "add", "192.0.2.71", "--id", "manual", "--platform", "h3c")
 	var inv []struct {
 		device.Device

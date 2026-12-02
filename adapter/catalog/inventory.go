@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/device"
+	domain "github.com/gatework/swtele/catalog"
 )
 
 // DeviceEntry identifies a device and the inventory sources contributing to it.
@@ -30,9 +31,16 @@ type record struct {
 	fields  []string
 }
 
-func inventoryRows(ctx context.Context, q querier) ([]record, error) {
-	rows, err := q.QueryContext(ctx, `SELECT source,mgmt,id,name,platform,vendor,model,version,role,site,labels,overrides,removed
-		FROM inventory_source_devices ORDER BY CASE source WHEN 'netdisco' THEN 1 WHEN 'yaml' THEN 2 ELSE 3 END,mgmt`)
+func inventoryRows(ctx context.Context, q querier, address string) ([]record, error) {
+	query := `SELECT source,mgmt,id,name,platform,vendor,model,version,role,site,labels,overrides,removed
+		FROM inventory_source_devices`
+	var args []any
+	if address != "" {
+		query += " WHERE mgmt=?"
+		args = append(args, address)
+	}
+	query += ` ORDER BY CASE source WHEN 'netdisco' THEN 1 WHEN 'yaml' THEN 2 ELSE 3 END,mgmt`
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: %w", err)
 	}
@@ -63,19 +71,7 @@ func inventoryRows(ctx context.Context, q querier) ([]record, error) {
 
 func merge(base *device.Device, r record) {
 	base.Mgmt = r.Mgmt
-	fields := []struct {
-		name  string
-		dst   *string
-		value string
-	}{
-		{"id", &base.ID, r.ID}, {"name", &base.Name, r.Name}, {"platform", &base.Platform, r.Platform}, {"vendor", &base.Vendor, r.Vendor},
-		{"model", &base.Model, r.Model}, {"version", &base.Version, r.Version}, {"role", &base.Role, r.Role}, {"site", &base.Site, r.Site},
-	}
-	for _, f := range fields {
-		if f.value != "" || slices.Contains(r.fields, f.name) {
-			*f.dst = f.value
-		}
-	}
+	domain.MergeDeviceFields(base, &r.Device, r.fields)
 	if slices.Contains(r.fields, "labels") {
 		base.Labels = maps.Clone(r.Labels)
 	} else if len(r.Labels) > 0 {
@@ -120,11 +116,41 @@ func effective(rows []record, includeDisabled bool) ([]DeviceEntry, error) {
 
 // Devices returns the effective inventory, optionally including operator-disabled devices.
 func (s *Store) Devices(ctx context.Context, includeDisabled bool) ([]DeviceEntry, error) {
-	rows, err := inventoryRows(ctx, s.db)
+	rows, err := inventoryRows(ctx, s.db, "")
 	if err != nil {
 		return nil, err
 	}
 	return effective(rows, includeDisabled)
+}
+
+// DeviceDetail includes the fields an operator explicitly set, even when empty.
+type DeviceDetail struct {
+	DeviceEntry
+	ManualFields []string                 `json:"manual_fields"`
+	SourceValues map[string]device.Device `json:"source_values"`
+}
+
+// DeviceDetail reads one effective identity, including its disable and override state.
+func (s *Store) DeviceDetail(ctx context.Context, yaml []device.Device, addr netip.Addr) (DeviceDetail, error) {
+	rows, err := s.previewRows(ctx, yaml, addr.Unmap())
+	if err != nil {
+		return DeviceDetail{}, err
+	}
+	entries, err := effective(rows, true)
+	if err != nil {
+		return DeviceDetail{}, err
+	}
+	if len(entries) == 0 {
+		return DeviceDetail{}, fmt.Errorf("清单中没有设备 %s", addr)
+	}
+	detail := DeviceDetail{DeviceEntry: entries[0], ManualFields: []string{}, SourceValues: make(map[string]device.Device, len(rows))}
+	for _, r := range rows {
+		detail.SourceValues[r.source] = r.Device
+		if r.source == "manual" || r.source == "override" {
+			detail.ManualFields = append(detail.ManualFields, r.fields...)
+		}
+	}
+	return detail, nil
 }
 
 func putDevice(ctx context.Context, tx *sql.Tx, r record) error {
@@ -241,7 +267,7 @@ func syncSource(ctx context.Context, tx *sql.Tx, source string, devices []device
 
 func replaceSource(ctx context.Context, tx *sql.Tx, source string, devices []device.Device) (SyncResult, error) {
 	var stats SyncResult
-	rows, err := inventoryRows(ctx, tx)
+	rows, err := inventoryRows(ctx, tx, "")
 	if err != nil {
 		return stats, err
 	}
@@ -291,7 +317,7 @@ func replaceSource(ctx context.Context, tx *sql.Tx, source string, devices []dev
 }
 
 func validateInventory(ctx context.Context, tx *sql.Tx) error {
-	rows, err := inventoryRows(ctx, tx)
+	rows, err := inventoryRows(ctx, tx, "")
 	if err != nil {
 		return err
 	}
@@ -311,15 +337,40 @@ func (s *Store) LastSync(ctx context.Context, source string) (time.Time, error) 
 	return time.Unix(0, ns.Int64).UTC(), nil
 }
 
+func (r *record) editFields(fields, inherit []string, patch func(*device.Device)) error {
+	if patch != nil {
+		patch(&r.Device)
+	}
+	values := domain.DeviceFields(&r.Device)
+	for _, key := range inherit {
+		if slices.Contains(fields, key) {
+			return fmt.Errorf("字段 %q 不能同时设置并撤销", key)
+		}
+		switch {
+		case key == "labels":
+			r.Labels = nil
+		case values[key] != nil:
+			*values[key] = ""
+		default:
+			return fmt.Errorf("未知清单字段 %q", key)
+		}
+	}
+	r.fields = slices.DeleteFunc(r.fields, func(key string) bool { return slices.Contains(inherit, key) })
+	r.fields = slices.Concat(r.fields, fields)
+	slices.Sort(r.fields)
+	r.fields = slices.Compact(r.fields)
+	return nil
+}
+
 // EditDevice changes only explicitly supplied manual fields. Removal suppresses
 // the address even when subsequent synchronizations continue to return it.
-func (s *Store) EditDevice(ctx context.Context, action string, addr netip.Addr, fields []string, patch func(*device.Device)) error {
+func (s *Store) EditDevice(ctx context.Context, action string, addr netip.Addr, fields []string, patch func(*device.Device), inherit ...string) error {
 	if !addr.IsValid() {
 		return fmt.Errorf("无效管理地址 %s", addr)
 	}
 	addr = addr.Unmap()
 	return s.write(ctx, func(tx *sql.Tx) error {
-		all, err := inventoryRows(ctx, tx)
+		all, err := inventoryRows(ctx, tx, addr.String())
 		if err != nil {
 			return err
 		}
@@ -348,10 +399,10 @@ func (s *Store) EditDevice(ctx context.Context, action string, addr netip.Addr, 
 		}
 		switch action {
 		case "add", "update":
-			patch(&r.Device)
-			r.fields = slices.Concat(r.fields, fields)
-			slices.Sort(r.fields)
-			r.fields = slices.Compact(r.fields)
+			if err := r.editFields(fields, inherit, patch); err != nil {
+				return err
+			}
+
 		case "restore":
 			return restoreDevice(ctx, tx, r, active, all)
 		case "remove":
@@ -359,11 +410,19 @@ func (s *Store) EditDevice(ctx context.Context, action string, addr netip.Addr, 
 		default:
 			return fmt.Errorf("未知设备操作 %q", action)
 		}
-		if err := putDevice(ctx, tx, r); err != nil {
-			return err
-		}
-		return validateInventory(ctx, tx)
+		return saveManual(ctx, tx, r)
 	})
+}
+
+func saveManual(ctx context.Context, tx *sql.Tx, r record) error {
+	if r.source == "override" && !r.removed && len(r.fields) == 0 {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM inventory_source_devices WHERE mgmt=? AND source='override'", r.Mgmt.String()); err != nil {
+			return fmt.Errorf("catalog: release overrides: %w", err)
+		}
+	} else if err := putDevice(ctx, tx, r); err != nil {
+		return err
+	}
+	return validateInventory(ctx, tx)
 }
 
 func restoreDevice(ctx context.Context, tx *sql.Tx, r record, active bool, rows []record) error {
@@ -382,17 +441,14 @@ func restoreDevice(ctx context.Context, tx *sql.Tx, r record, active bool, rows 
 		return nil
 	}
 	r.removed = false
-	if err := putDevice(ctx, tx, r); err != nil {
-		return err
-	}
-	return validateInventory(ctx, tx)
+	return saveManual(ctx, tx, r)
 }
 
 // InventorySnapshot atomically loads the effective collection targets and all
 // historically managed addresses, including addresses a synchronization retired.
 func (s *Store) InventorySnapshot(ctx context.Context) (devices []DeviceEntry, known map[netip.Addr]bool, err error) {
 	err = s.transaction(ctx, &sql.TxOptions{ReadOnly: true}, func(tx *sql.Tx) error {
-		rows, err := inventoryRows(ctx, tx)
+		rows, err := inventoryRows(ctx, tx, "")
 		if err != nil {
 			return err
 		}
@@ -426,6 +482,14 @@ func (s *Store) InventorySnapshot(ctx context.Context) (devices []DeviceEntry, k
 
 // Preview overlays the current YAML inventory in memory, without changing source rows or sync times.
 func (s *Store) Preview(ctx context.Context, yaml []device.Device, includeDisabled bool) ([]DeviceEntry, error) {
+	rows, err := s.previewRows(ctx, yaml, netip.Addr{})
+	if err != nil {
+		return nil, err
+	}
+	return effective(rows, includeDisabled)
+}
+
+func (s *Store) previewRows(ctx context.Context, yaml []device.Device, address netip.Addr) ([]record, error) {
 	var rows []record
 	if s.db != nil {
 		var exists bool
@@ -434,7 +498,11 @@ func (s *Store) Preview(ctx context.Context, yaml []device.Device, includeDisabl
 		}
 		if exists {
 			var err error
-			rows, err = inventoryRows(ctx, s.db)
+			var filter string
+			if address.IsValid() {
+				filter = address.String()
+			}
+			rows, err = inventoryRows(ctx, s.db, filter)
 			if err != nil {
 				return nil, err
 			}
@@ -443,7 +511,9 @@ func (s *Store) Preview(ctx context.Context, yaml []device.Device, includeDisabl
 	if yaml != nil {
 		rows = slices.DeleteFunc(rows, func(r record) bool { return r.source == "yaml" })
 		for _, d := range yaml {
-			rows = append(rows, record{source: "yaml", Device: d})
+			if !address.IsValid() || d.Mgmt.Unmap() == address {
+				rows = append(rows, record{source: "yaml", Device: d})
+			}
 		}
 		slices.SortStableFunc(rows, func(a, b record) int {
 			rank := func(src string) int {
@@ -459,5 +529,5 @@ func (s *Store) Preview(ctx context.Context, yaml []device.Device, includeDisabl
 			return rank(a.source) - rank(b.source)
 		})
 	}
-	return effective(rows, includeDisabled)
+	return rows, nil
 }

@@ -113,6 +113,8 @@ JSON 的 `.result` 保存业务结果。`.freshness.devices[]` 按设备列出�
 
 ```sh
 swtele inventory list --environment lab --select site=campus --json
+swtele inventory show 192.0.2.9 --environment lab --offline --json
+swtele inventory update 192.0.2.9 --environment lab --inherit name,site
 swtele inventory remove 192.0.2.9 --environment lab
 swtele inventory list --environment lab --disabled
 swtele inventory restore 192.0.2.9 --environment lab
@@ -135,5 +137,7 @@ swtele trend --environment lab --batch BATCH --select id=leaf --metric cpu --bat
 `assets history` 按批次返回设备身份、型号、版本、序列号和光模块观测。时间窗口含起点、排除终点。`system_coverage` 和 `optics_coverage` 分别描述系统和光模块维度，`unobserved` 表示本轮没有测到资产维度。保留下来的文件批次可直接查询。批次写入或回填时，SQLite 在同一事务中保存历史明细与资产观测，详细台账轮转后仍可查到已经归档的资产。
 
 `--offline` 下查询文件台账和 SQLite 历史不会初始化数据目录、重建磁盘索引或写入 SQLite 旁文件。活动 WAL 的已提交观测仍可读取。单设备 `trend` 优先通过可选索引读取所选设备的指标片段，旧文件自动走完整指标文档。文件数、字节数和分配次数见[单设备 trend 基准](qa/trend.md)。
+
+SQLite 历史库可离线读取 schema 1 至 4。初始化或升级到 schema 4 时，为指定设备和端口的原始采样与按日汇总建立索引。文件台账有独立的格式版本。
 
 设备等逐行列表的 JSON 默认返回全部命中项。`--sort` 使用表格列名，`--desc-order` 反向排序。显式 `--limit N` 截取排序后的结果，`--limit 0` 返回全部。风险 JSON 按发现明细列排序。软件、硬件和光模块资产汇总按可见分组取数，保留所选组内的设备或端口成员。

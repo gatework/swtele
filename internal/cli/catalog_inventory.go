@@ -14,6 +14,7 @@ import (
 	"github.com/gatework/netops/report"
 	"github.com/gatework/netops/term"
 
+	"github.com/gatework/swtele/catalog"
 	"github.com/gatework/swtele/internal/bootstrap"
 )
 
@@ -43,14 +44,7 @@ func (a *app) inventoryCmd() *cobra.Command {
 			}
 			labels := make([]string, 0, len(d.Sources))
 			for _, src := range d.Sources {
-				switch src {
-				case "manual":
-					labels = append(labels, "手工登记")
-				case "override":
-					labels = append(labels, "手工设置")
-				default:
-					labels = append(labels, src)
-				}
+				labels = append(labels, inventorySourceName(src))
 			}
 			t.Add(d.ID, d.Mgmt.String(), d.Name, d.Platform, d.Site, d.Role, strings.Join(labels, "、"), state)
 		}
@@ -59,7 +53,7 @@ func (a *app) inventoryCmd() *cobra.Command {
 	o.add(list, 100)
 	list.Flags().BoolVar(&disabled, "disabled", false, "列出已停用设备，可用 inventory restore <管理地址> 恢复")
 	list.Flags().StringArray("select", nil, "按管理 IP、设备名或 site=hq 等条件筛选，可重复")
-	cmd.AddCommand(list, &cobra.Command{Use: "sync", Short: "从 Netdisco 同步设备清单", Args: cobra.NoArgs, PreRunE: liveCatalogOnly, RunE: func(cmd *cobra.Command, _ []string) error {
+	cmd.AddCommand(list, a.showInventoryCmd(), &cobra.Command{Use: "sync", Short: "从 Netdisco 同步设备清单", Args: cobra.NoArgs, PreRunE: liveCatalogOnly, RunE: func(cmd *cobra.Command, _ []string) error {
 		if a.offline {
 			return invalid("inventory sync 需要连接 Netdisco，与 --offline 冲突")
 		}
@@ -91,6 +85,82 @@ func (a *app) inventoryCmd() *cobra.Command {
 	return cmd
 }
 
+func inventorySourceName(source string) string {
+	switch source {
+	case "manual":
+		return "手工登记"
+	case "override":
+		return "手工设置"
+	default:
+		return source
+	}
+}
+
+func inventoryValues(d device.Device) map[string]string {
+	fields := map[string]string{}
+	for k, p := range catalog.DeviceFields(&d) {
+		fields[k] = *p
+	}
+	var labels []string
+	for _, k := range slices.Sorted(maps.Keys(d.Labels)) {
+		labels = append(labels, k+"="+d.Labels[k])
+	}
+	fields["labels"] = strings.Join(labels, "、")
+	return fields
+}
+
+func (a *app) showInventoryCmd() *cobra.Command {
+	var o outFlags
+	cmd := &cobra.Command{Use: "show <管理地址>", Short: "查看设备的有效字段、来源与手工设置", Args: cobra.ExactArgs(1), PreRunE: liveCatalogOnly, RunE: func(cmd *cobra.Command, args []string) error {
+		addr, err := netip.ParseAddr(args[0])
+		if err != nil {
+			return invalid("管理地址无效: %w", err)
+		}
+		r, err := a.resources(cmd.Context(), true, false)
+		if err != nil {
+			return err
+		}
+		row, err := r.InventoryDetail(cmd.Context(), addr)
+		if err != nil {
+			return err
+		}
+		cols := []string{"字段", "有效值"}
+		for _, source := range row.Sources {
+			cols = append(cols, inventorySourceName(source))
+		}
+		t := &report.Table{Columns: cols}
+
+		effective := inventoryValues(row.Device)
+		inputs := make([]map[string]string, 0, len(row.Sources))
+		for _, source := range row.Sources {
+			inputs = append(inputs, inventoryValues(row.SourceValues[source]))
+		}
+		for _, k := range slices.Sorted(maps.Keys(effective)) {
+			label := fieldHelp[k]
+			if k == "labels" {
+				label = "标签"
+			}
+			cells := []string{label, dash(effective[k])}
+			for i, source := range row.Sources {
+				raw := inputs[i][k]
+				value := dash(raw)
+				if raw == "" && (source == "manual" || source == "override") && slices.Contains(row.ManualFields, k) {
+					value = "已置空"
+				}
+				cells = append(cells, value)
+			}
+			t.Add(cells...)
+		}
+		state := "启用"
+		if row.Disabled {
+			state = "停用"
+		}
+		return a.emit(&o, "清单设备", t, row, "管理地址 "+row.Mgmt.String()+"，"+state)
+	}}
+	cmd.Flags().StringVar(&o.format, "format", "table", flagFormat)
+	return cmd
+}
+
 func liveCatalogOnly(cmd *cobra.Command, _ []string) error {
 	if cmd.Flags().Changed("batch") {
 		return invalid("%s 操作当前清单或登记资料，不支持 --batch；请移除该参数", cmd.CommandPath())
@@ -114,14 +184,38 @@ func (a *app) catalogResult(action, id, title string) error {
 	return err
 }
 
-func deviceFields(d *device.Device) map[string]*string {
-	return map[string]*string{"id": &d.ID, "name": &d.Name, "platform": &d.Platform, "model": &d.Model, "vendor": &d.Vendor, "version": &d.Version, "site": &d.Site, "role": &d.Role}
+func inventoryChanges(cmd *cobra.Command, action string, src map[string]*string, inherit []string) ([]string, error) {
+	var changed []string
+	for key := range src {
+		if cmd.Flags().Changed(key) {
+			changed = append(changed, key)
+		}
+	}
+	if cmd.Flags().Changed("labels") {
+		changed = append(changed, "labels")
+	}
+	for _, key := range inherit {
+		if src[key] == nil && key != "labels" {
+			return nil, invalid("未知清单字段 %q", key)
+		}
+		if cmd.Flags().Changed(key) {
+			return nil, invalid("字段 %q 不能同时设置并撤销", key)
+		}
+	}
+	if action == "update" && len(changed) == 0 && len(inherit) == 0 {
+		return nil, invalid("请指定要更新的字段")
+	}
+	return changed, nil
 }
 
 func (a *app) editDeviceCmd(action string) *cobra.Command {
 	cmd := &cobra.Command{Use: action + " <管理地址>", Short: verb(action) + "清单设备", Args: cobra.ExactArgs(1), PreRunE: liveCatalogOnly}
+	var inherit []string
+	if action == "update" {
+		cmd.Flags().StringSliceVar(&inherit, "inherit", nil, "撤销指定字段的手工值，重新采用清单来源，可用逗号分隔")
+	}
 	var in device.Device
-	src := deviceFields(&in)
+	src := catalog.DeviceFields(&in)
 	if action == "add" || action == "update" {
 		for _, key := range slices.Sorted(maps.Keys(src)) {
 			cmd.Flags().StringVar(src[key], key, "", fieldHelp[key])
@@ -133,24 +227,16 @@ func (a *app) editDeviceCmd(action string) *cobra.Command {
 		if err != nil {
 			return invalid("管理地址无效: %w", err)
 		}
-		var changed []string
-		for key := range src {
-			if cmd.Flags().Changed(key) {
-				changed = append(changed, key)
-			}
-		}
-		if cmd.Flags().Changed("labels") {
-			changed = append(changed, "labels")
-		}
-		if action == "update" && len(changed) == 0 {
-			return invalid("请指定要更新的字段")
+		changed, err := inventoryChanges(cmd, action, src, inherit)
+		if err != nil {
+			return err
 		}
 		r, err := a.resources(cmd.Context(), true, false)
 		if err != nil {
 			return err
 		}
 		err = r.EditDevice(cmd.Context(), action, addr, changed, func(d *device.Device) {
-			target := deviceFields(d)
+			target := catalog.DeviceFields(d)
 			for _, key := range changed {
 				if key == "labels" {
 					d.Labels = in.Labels
@@ -158,7 +244,7 @@ func (a *app) editDeviceCmd(action string) *cobra.Command {
 					*target[key] = *src[key]
 				}
 			}
-		})
+		}, inherit...)
 		if err != nil {
 			return err
 		}

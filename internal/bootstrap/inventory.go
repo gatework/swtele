@@ -45,20 +45,41 @@ func (r *Resources) effectiveInventory(ctx context.Context, path string) (*devic
 }
 
 func (r *Resources) catalogInventory(ctx context.Context, yaml []device.Device, disabled bool) ([]InventoryDevice, error) {
-	var empty store.Store
-	rows, err := empty.Preview(ctx, yaml, disabled)
-	if err != nil {
-		return nil, err
-	}
-	err = sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
+	var rows []InventoryDevice
+	err := r.readInventory(ctx, func(st *store.Store) error {
+		var err error
+		rows, err = st.Preview(ctx, yaml, disabled)
+		return err
+	})
+	return rows, err
+}
+
+// readInventory uses the YAML view even before a database has been created.
+func (r *Resources) readInventory(ctx context.Context, read func(*store.Store) error) error {
+	opened := false
+	err := sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
 		s, err := store.Open(ctx, db, false)
 		if err != nil {
 			return err
 		}
-		rows, err = s.Preview(ctx, yaml, disabled)
+		opened = true
+		return read(s)
+	})
+	if err != nil || opened {
+		return err
+	}
+	return read(&store.Store{})
+}
+
+// InventoryDetail shows the effective identity and its current sources without syncing them.
+func (r *Resources) InventoryDetail(ctx context.Context, addr netip.Addr) (store.DeviceDetail, error) {
+	var detail store.DeviceDetail
+	err := r.readInventory(ctx, func(s *store.Store) error {
+		var err error
+		detail, err = s.DeviceDetail(ctx, r.yamlDevices, addr)
 		return err
 	})
-	return rows, err
+	return detail, err
 }
 
 // InventoryRows uses shared YAML for environment members, including their stable cache identities.
@@ -89,13 +110,13 @@ func (r *Resources) openInventoryWriter(ctx context.Context) (*store.Store, *sql
 }
 
 // EditDevice changes local enrollment in this environment.
-func (r *Resources) EditDevice(ctx context.Context, action string, addr netip.Addr, fields []string, patch func(*device.Device)) error {
+func (r *Resources) EditDevice(ctx context.Context, action string, addr netip.Addr, fields []string, patch func(*device.Device), inherit ...string) error {
 	st, db, err := r.openInventoryWriter(ctx)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	return st.EditDevice(ctx, action, addr, fields, patch)
+	return st.EditDevice(ctx, action, addr, fields, patch, inherit...)
 }
 
 // SyncInventory imports a complete, fresh Netdisco inventory into this environment.
