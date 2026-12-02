@@ -1,0 +1,145 @@
+package sqlite
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"slices"
+	"time"
+
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/ledger"
+
+	"github.com/gatework/swtele/locate"
+)
+
+// WindowAttachments serves published observations directly. For older indexes it
+// reconstructs the queried observations from retained models without backfilling.
+func (h *History) WindowAttachments(ctx context.Context, ip, mac string, from, to time.Time, replay func(BatchPoint) ([]locate.Sighting, error)) ([]locate.Sighting, error) {
+	pending, err := h.pendingAttachmentPoints(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(pending) == 0 {
+		return h.attachments(ctx, ip, mac, from, to)
+	}
+	lo, hi := bounds(from, to)
+	stored, err := scanRows(ctx, h.db, func(row *sql.Rows) (ownedSighting, error) {
+		var s ownedSighting
+		var body []byte
+		err := row.Scan(&s.batch, &s.published, &body)
+		if err == nil {
+			err = json.Unmarshal(body, &s.s)
+		}
+		return s, storageError("decode window attachment", err)
+	}, `SELECT e.batch,b.at,e.payload FROM hist_endpoint e JOIN hist_batch b ON b.batch=e.batch WHERE e.sampled>=? AND e.sampled<? AND (?='' OR e.ip=?) AND (?='' OR e.mac=?)`, lo, hi, ip, ip, mac, mac)
+	if err != nil {
+		return nil, err
+	}
+	repairing := map[string]bool{}
+	for _, p := range pending {
+		repairing[p.ID] = true
+	}
+	var result []ownedSighting
+	for _, row := range stored {
+		// The persistent repair also preserves frozen cross-domain evidence.
+		if !repairing[row.batch] || len(row.s.Associations) > 0 || row.s.Level == "wireless_ap" || row.s.Level == "vpc" {
+			result = append(result, row)
+		}
+	}
+	for _, p := range pending {
+		obs, err := replay(p)
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range obs {
+			at := s.ObservedAt.UnixNano()
+			if at >= lo && at < hi && (ip == "" || s.IP.String() == ip) && (mac == "" || s.MAC.String() == mac) {
+				result = append(result, ownedSighting{s: s, batch: p.ID, published: p.At.UnixNano()})
+			}
+		}
+	}
+	return orderedSightings(result), nil
+}
+
+type ownedSighting struct {
+	s         locate.Sighting
+	batch     string
+	published int64
+}
+
+// Match the SQLite observation key. When publications share an observation,
+// the earliest publication owns it. A frozen row wins a tie with its repair.
+func orderedSightings(rows []ownedSighting) []locate.Sighting {
+	compareKey := func(a, b locate.Sighting) int {
+		return cmp.Or(a.ObservedAt.Compare(b.ObservedAt), cmp.Compare(a.IP.String(), b.IP.String()), cmp.Compare(a.MAC.String(), b.MAC.String()), cmp.Compare(a.Mgmt, b.Mgmt), cmp.Compare(a.Port, b.Port), cmp.Compare(a.Site, b.Site), cmp.Compare(a.VRF, b.VRF), cmp.Compare(a.VLAN, b.VLAN), cmp.Compare(a.DeviceID, b.DeviceID))
+	}
+	slices.SortStableFunc(rows, func(a, b ownedSighting) int {
+		return cmp.Or(compareKey(a.s, b.s), cmp.Compare(a.published, b.published), cmp.Compare(a.batch, b.batch))
+	})
+	rows = slices.CompactFunc(rows, func(a, b ownedSighting) bool { return compareKey(a.s, b.s) == 0 })
+	out := make([]locate.Sighting, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.s)
+	}
+	return out
+}
+
+func (h *History) pendingAttachmentPoints(ctx context.Context) ([]BatchPoint, error) {
+	var indexed bool
+	if err := h.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='hist_endpoint_revision' AND type='table')").Scan(&indexed); err != nil {
+		return nil, storageError("read endpoint revision", err)
+	}
+	query := "SELECT b.batch,b.at FROM hist_batch b WHERE b.detail=1"
+	var args []any
+	if indexed {
+		query += " AND NOT EXISTS (SELECT 1 FROM hist_endpoint_revision e WHERE e.batch=b.batch AND e.revision>=?)"
+		args = append(args, endpointRevision)
+	}
+	return scanRows(ctx, h.db, func(row *sql.Rows) (BatchPoint, error) {
+		p := BatchPoint{Detail: true, legacy: true}
+		var at int64
+		err := row.Scan(&p.ID, &at)
+		p.At = stamp(at)
+		return p, storageError("read pending endpoint batch", err)
+	}, query+" ORDER BY b.at,b.batch", args...)
+}
+
+// RestoreAttachmentTimes restores clocks on the private replay of a pre-clock
+// device model. The saved table timestamp confirms that the old writer used
+// the device observation time. Modern partial acquisitions keep their own clocks.
+func (h *History) RestoreAttachmentTimes(ctx context.Context, batch string, l *ledger.Ledger) error {
+	rows, err := h.db.QueryContext(ctx, `SELECT m.host,a.sampled,f.sampled FROM hist_member m
+        LEFT JOIN hist_table a ON a.id=m.arp LEFT JOIN hist_table f ON f.id=m.fdb WHERE m.batch=?`, batch)
+	if err != nil {
+		return storageError("load archived table clocks", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var host string
+		var arp, fdb sql.NullInt64
+		if err := rows.Scan(&host, &arp, &fdb); err != nil {
+			return storageError("read archived table clocks", err)
+		}
+		d := l.Device(host)
+		if d == nil || len(d.Collected) > 0 || len(d.Acquisition) > 0 {
+			continue
+		}
+		at := d.Observed.UnixNano()
+		if !d.Observed.IsZero() && (arp.Valid && arp.Int64 == at || fdb.Valid && fdb.Int64 == at) {
+			for _, dim := range d.Coverage.Dimensions() {
+				if dim != swtele.DimARP && dim != swtele.DimMAC && d.Coverage.Status(dim).Usable() {
+					d.Collect(dim, d.Observed)
+				}
+			}
+		}
+		if arp.Valid {
+			d.Collect(swtele.DimARP, stamp(arp.Int64))
+		}
+		if fdb.Valid {
+			d.Collect(swtele.DimMAC, stamp(fdb.Int64))
+		}
+	}
+	return storageError("iterate archived table clocks", rows.Err())
+}

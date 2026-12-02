@@ -22,6 +22,7 @@ import (
 )
 
 func (a *app) historyCmd() *cobra.Command {
+	var window dateRange
 	var o outFlags
 	cmd := &cobra.Command{
 		Use: "history <IP|MAC>", Aliases: []string{"轨迹"}, Short: shortHistory, Args: cobra.ExactArgs(1),
@@ -38,6 +39,9 @@ func (a *app) historyCmd() *cobra.Command {
 				mac = m.String()
 			} else {
 				return invalid("无法识别的 IP 或 MAC 地址：%s", args[0])
+			}
+			if window.active() {
+				return a.attachmentWindow(cmd, r, window, ip, mac, &o)
 			}
 			recs, err := r.App.History.Find(cmd.Context(), ip, mac)
 			if err != nil {
@@ -60,6 +64,7 @@ func (a *app) historyCmd() *cobra.Command {
 			return emitRows(a, &o, "终端轨迹", t, recs, "时间均为 "+clk.zone())
 		},
 	}
+	window.flags(cmd)
 	o.add(cmd, 0)
 	return cmd
 }
@@ -193,6 +198,8 @@ func gapText(reason string) string {
 }
 
 func (a *app) batchesCmd() *cobra.Command {
+	var window dateRange
+	var archive bool
 	var o outFlags
 	cmd := &cobra.Command{
 		Use: "list", Short: shortBatches, Args: cobra.NoArgs,
@@ -200,6 +207,9 @@ func (a *app) batchesCmd() *cobra.Command {
 			r, err := a.resources(cmd.Context(), true, true)
 			if err != nil {
 				return err
+			}
+			if archive || window.active() {
+				return a.archivedBatches(cmd, r, window, &o)
 			}
 			clk := clock{loc: r.Location}
 			list, err := r.App.Ledgers.Batches()
@@ -241,6 +251,8 @@ func (a *app) batchesCmd() *cobra.Command {
 			return emitRows(a, &o, "台账批次", t, data, "时间均为 "+clk.zone())
 		},
 	}
+	window.flags(cmd)
+	cmd.Flags().BoolVar(&archive, "archive", false, "查看已索引的全部批次和明细保留状态")
 	o.add(cmd, 0)
 	return cmd
 }

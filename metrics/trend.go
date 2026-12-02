@@ -81,11 +81,12 @@ type Point struct {
 
 // Series is one device or port over the batches.
 type Series struct {
-	Mgmt   string  `json:"mgmt"`
-	Device string  `json:"device"`
-	Port   string  `json:"port,omitempty"`
-	Metric Metric  `json:"metric"`
-	Points []Point `json:"points"`
+	DeviceID string  `json:"device_id,omitempty"`
+	Mgmt     string  `json:"mgmt"`
+	Device   string  `json:"device"`
+	Port     string  `json:"port,omitempty"`
+	Metric   Metric  `json:"metric"`
+	Points   []Point `json:"points"`
 }
 
 // Growth returns the total measured counter growth as a float.

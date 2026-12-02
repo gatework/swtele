@@ -313,13 +313,13 @@ func (s Sighting) Location() Location {
 
 // Sightings locates every resolved ARP entry of the ledger, one per IP
 // and MAC pair, keeping those placed on an access port.
-func (x *Locator) Sightings() []Sighting { return x.sightings(false) }
+func (x *Locator) Sightings() []Sighting { return x.sightings(false, netip.Addr{}, swtele.MAC{}) }
 
 // Observations includes competing or unverified learning ports. They describe a
 // single scoped observation and never identify independent terminal moves.
-func (x *Locator) Observations() []Sighting { return x.sightings(true) }
+func (x *Locator) Observations() []Sighting { return x.sightings(true, netip.Addr{}, swtele.MAC{}) }
 
-func (x *Locator) sightings(includeCandidates bool) []Sighting {
+func (x *Locator) sightings(includeCandidates bool, ip netip.Addr, mac swtele.MAC) []Sighting {
 	type observedNetwork struct {
 		ip        netip.Addr
 		site, vrf string
@@ -330,6 +330,9 @@ func (x *Locator) sightings(includeCandidates bool) []Sighting {
 	var out []Sighting
 	for _, d := range x.l.Devices() {
 		for _, e := range d.L3.ARP {
+			if ip.IsValid() && e.IP != ip || !mac.IsZero() && e.MAC != mac {
+				continue
+			}
 			ref := ledger.ARPRef{Device: d, Entry: e}
 			if !x.matches(ref) || e.Incomplete || e.MAC.IsZero() || x.managedRespondent(e.MAC, d.Identity.Site) {
 				continue

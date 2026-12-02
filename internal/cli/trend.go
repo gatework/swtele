@@ -21,7 +21,8 @@ var metricText = map[metrics.Metric]string{
 }
 
 func (a *app) trendCmd() *cobra.Command {
-	var metric, port string
+	var metric, port, resolution string
+	var window dateRange
 	var batches int
 	var sustained bool
 	var o outFlags
@@ -35,6 +36,12 @@ func (a *app) trendCmd() *cobra.Command {
 			m, err := metrics.ParseMetric(metric)
 			if err != nil {
 				return invalid("无效的指标 %q（可选 crc、errors、discards、util、rx、cpu、mem、temp）", metric)
+			}
+			if window.active() || cmd.Flags().Changed("resolution") {
+				if a.batch != "" || cmd.Flags().Changed("batches") {
+					return invalid("历史时间窗口与 --batch、--batches 不能组合")
+				}
+				return a.archiveTrend(cmd, args, m, port, resolution, window, sustained, &o)
 			}
 			s, err := a.session(cmd, args, false)
 			if err != nil {
@@ -79,6 +86,8 @@ func (a *app) trendCmd() *cobra.Command {
 	cmd.Flags().StringVar(&port, "port", "", flagPort)
 	cmd.Flags().IntVar(&batches, "batches", 10, flagBatches)
 	cmd.Flags().BoolVar(&sustained, "sustained", false, flagSustained)
+	window.flags(cmd)
+	cmd.Flags().StringVar(&resolution, "resolution", "raw", "历史查询粒度：raw（逐点）或 day（UTC 日汇总）")
 	o.add(cmd, 50)
 	return cmd
 }
