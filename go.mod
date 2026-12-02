@@ -4,8 +4,8 @@ go 1.26.0
 
 require (
 	github.com/gatework/expect v0.5.1-0.20261201231008-60c07e84b8aa
-	github.com/gatework/net-connector v0.15.2-0.20261201231634-050048a1fd74
-	github.com/gatework/netops v0.15.1-0.20261201231603-bbf28f6b2136
+	github.com/gatework/net-connector v0.15.2-0.20261202022244-34057d6c8f95
+	github.com/gatework/netops v0.15.1-0.20261202022122-35d169ddf03f
 	github.com/spf13/cobra v1.10.2
 )
 
