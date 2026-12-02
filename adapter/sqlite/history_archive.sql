@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS history_schema (version INTEGER PRIMARY KEY);
-INSERT OR IGNORE INTO history_schema VALUES (3);
+INSERT OR IGNORE INTO history_schema VALUES (4);
 CREATE TABLE IF NOT EXISTS hist_batch (
   batch TEXT PRIMARY KEY, at INTEGER NOT NULL, detail INTEGER NOT NULL,
   manifest BLOB, receipts BLOB
@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS hist_sample (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS hist_sample_time ON hist_sample(sampled);
 CREATE INDEX IF NOT EXISTS hist_sample_query ON hist_sample(metric,sampled);
+CREATE INDEX IF NOT EXISTS hist_sample_port_time ON hist_sample(metric,host,port_key,sampled);
 CREATE INDEX IF NOT EXISTS hist_sample_identity ON hist_sample(identity);
 CREATE TABLE IF NOT EXISTS hist_day (
   metric TEXT NOT NULL, host TEXT NOT NULL, generation TEXT NOT NULL, port_key TEXT NOT NULL, day INTEGER NOT NULL,
@@ -47,6 +48,7 @@ CREATE TABLE IF NOT EXISTS hist_day (
   PRIMARY KEY(metric,host,generation,port_key,day)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS hist_day_identity ON hist_day(identity);
+CREATE INDEX IF NOT EXISTS hist_day_port_time ON hist_day(metric,host,port_key,day);
 CREATE INDEX IF NOT EXISTS hist_day_time ON hist_day(day);
 CREATE TABLE IF NOT EXISTS hist_change (
   batch TEXT NOT NULL, previous TEXT NOT NULL, at INTEGER NOT NULL,
