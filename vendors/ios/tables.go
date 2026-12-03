@@ -300,8 +300,8 @@ func decodeEnvironment(doc *clidoc.Doc, st *state) {
 
 var (
 	ospfRow = regexp.MustCompile(`^(\d+\.\d+\.\d+\.\d+)\s+(\d+)\s+(\S+/\s*\S+)\s+(\S+)\s+(\d+\.\d+\.\d+\.\d+)\s+(\S+)\s*$`)
-	bgpRow  = regexp.MustCompile(`^(\d+\.\d+\.\d+\.\d+)\s+4\s+(\d+)\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+(\S+)\s+(\S+(?: \(\S+\))?)\s*$`)
-	bgpInfo = regexp.MustCompile(`^(?:BGP router identifier|BGP table version|\d+(?:/\d+)? .*(?:entries|bytes)|BGP using|\d+ received paths|BGP activity|\d+ networks peaked|Neighbor\s+V\s+AS)`)
+	bgpRow  = regexp.MustCompile(`^(\S+)\s+4\s+(\d+(?:\.\d+)?)\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+(\S+)\s+(\S+(?: \(\S+\))?)\s*$`)
+	bgpInfo = regexp.MustCompile(`^(?:BGP router identifier|BGP table version|\d+(?:/\d+)? .*(?:entries|bytes)|BGP using|\d+ received paths|BGP activity|\d+ networks peaked)`)
 )
 
 func decodeOSPF(doc *clidoc.Doc, st *state) {
@@ -312,8 +312,7 @@ func decodeOSPF(doc *clidoc.Doc, st *state) {
 			m := ospfRow.FindStringSubmatch(l.Text)
 			p := swtele.Peer{Proto: swtele.ProtoOSPF, RouterID: m[1], State: strings.ReplaceAll(m[3], " ", ""), Interface: longName(m[6])}
 			p.Address, _ = netip.ParseAddr(m[5])
-			s := strings.ToUpper(p.State)
-			p.Established = strings.HasPrefix(s, "FULL") || s == "2WAY/DROTHER"
+			p.Established = clidoc.OSPFEstablished(p.State)
 			st.dev.L3.Peers = append(st.dev.L3.Peers, p)
 		default:
 			continue
@@ -322,25 +321,60 @@ func decodeOSPF(doc *clidoc.Doc, st *state) {
 	}
 }
 
-func decodeBGP(doc *clidoc.Doc, st *state) {
-	for _, l := range doc.Lines {
-		switch {
-		case blank(l.Text), bgpInfo.MatchString(l.Text):
-		case bgpRow.MatchString(l.Text):
-			m := bgpRow.FindStringSubmatch(l.Text)
-			p := swtele.Peer{Proto: swtele.ProtoBGP, Family: "ipv4", AS: m[2], Up: clidoc.Duration(m[3])}
-			p.Address, _ = netip.ParseAddr(m[1])
-			if n := clidoc.Int(m[4]); n.OK {
-				p.State, p.Prefixes, p.Established = "Established", n, true
-			} else {
-				p.State = m[4]
+var bgpHeader = regexp.MustCompile(`^Neighbor\s+V\s+AS\s+MsgRcvd\s+MsgSent\s+TblVer\s+InQ\s+OutQ\s+Up/Down\s+State/PfxRcd$`)
+
+func decodeBGP(family string) func(*clidoc.Doc, *state) {
+	return func(doc *clidoc.Doc, st *state) {
+		hasTable := false
+		for index := 0; index < len(doc.Lines); index++ {
+			line := doc.Lines[index]
+			text := strings.TrimSpace(line.Text)
+			switch {
+			case bgpHeader.MatchString(text):
+				hasTable = true
+			case blank(text), bgpInfo.MatchString(text), strings.EqualFold(text, "For address family: "+family+" Unicast"):
+			default:
+				addr, err := netip.ParseAddr(text)
+				wrapped := err == nil && addr.Is6() && index+1 < len(doc.Lines)
+				if wrapped {
+					// IOS wraps long peer addresses before the BGP version column.
+					text += " " + strings.TrimSpace(doc.Lines[index+1].Text)
+				}
+				p, ok := bgpPeer(family, text)
+				if !ok {
+					continue
+				}
+				st.dev.L3.Peers = append(st.dev.L3.Peers, p)
+				if wrapped {
+					index++
+					doc.Mark(doc.Lines[index])
+				}
+				hasTable = true
 			}
-			st.dev.L3.Peers = append(st.dev.L3.Peers, p)
-		default:
-			continue
+			doc.Mark(line)
 		}
-		doc.Mark(l)
+		if hasTable {
+			st.dev.L3.PeerTables = append(st.dev.L3.PeerTables, swtele.PeerTable{Proto: swtele.ProtoBGP, Family: family})
+		} else {
+			doc.Issue(clidoc.IssueEmptyBody, nil)
+		}
 	}
+}
+
+func bgpPeer(family, text string) (swtele.Peer, bool) {
+	m := bgpRow.FindStringSubmatch(text)
+	if m == nil {
+		return swtele.Peer{}, false
+	}
+	addr, err := netip.ParseAddr(m[1])
+	if err != nil {
+		return swtele.Peer{}, false
+	}
+	p := swtele.Peer{Proto: swtele.ProtoBGP, Family: family, Address: addr, AS: m[2], Up: clidoc.Duration(m[3]), State: m[4]}
+	if n := clidoc.Int(m[4]); n.OK && n.V >= 0 {
+		p.State, p.Prefixes, p.Established = "Established", n, true
+	}
+	return p, true
 }
 
 var arpRow = regexp.MustCompile(`^Internet\s+(\S+)\s+(\S+)\s+([0-9a-f.]{14}|Incomplete)\s+ARPA\s*(\S*)`)

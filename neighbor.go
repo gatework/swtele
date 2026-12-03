@@ -2,6 +2,7 @@ package swtele
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 )
@@ -17,10 +18,12 @@ func HostnameKey(name string) string {
 type Neighbor struct {
 	LocalPort string `json:"local_port"`
 	Protocol  string `json:"protocol"`
-	System    string `json:"system,omitempty"`
-	Port      string `json:"port,omitempty"`
-	PortDesc  string `json:"port_description,omitempty"`
-	ChassisID string `json:"chassis_id,omitempty"`
+	// Protocols records corroborating advertisements for the same port pair.
+	Protocols []string `json:"protocols,omitempty"`
+	System    string   `json:"system,omitempty"`
+	Port      string   `json:"port,omitempty"`
+	PortDesc  string   `json:"port_description,omitempty"`
+	ChassisID string   `json:"chassis_id,omitempty"`
 	// ChassisMAC is ChassisID when it is a MAC address.
 	ChassisMAC   MAC             `json:"chassis_mac,omitzero"`
 	MgmtAddr     netip.Addr      `json:"mgmt_address,omitzero"`
@@ -29,6 +32,27 @@ type Neighbor struct {
 	Capabilities []string        `json:"capabilities,omitempty"`
 	Power        AdvertisedPower `json:"advertised_power,omitzero"`
 	PVID         Opt[int]        `json:"pvid,omitzero"`
+}
+
+// ObservedProtocols returns the discovery protocols recorded at this end.
+func (n Neighbor) ObservedProtocols() []string {
+	if len(n.Protocols) != 0 {
+		return slices.Clone(n.Protocols)
+	}
+	if n.Protocol == "" {
+		return nil
+	}
+	return []string{n.Protocol}
+}
+
+// WithProtocolsOf retains the protocols of another advertisement for the same two ports.
+func (n Neighbor) WithProtocolsOf(other Neighbor) Neighbor {
+	protocols := slices.Concat(n.ObservedProtocols(), other.ObservedProtocols())
+	slices.Sort(protocols)
+	if protocols = slices.Compact(protocols); len(protocols) > 1 {
+		n.Protocols = protocols
+	}
+	return n
 }
 
 // AdvertisedPower records IEEE 802.3 LLDP power declarations in their reported units.

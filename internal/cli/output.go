@@ -21,6 +21,7 @@ import (
 // outFlags are the output options every listing command takes.
 type outFlags struct {
 	command *cobra.Command
+	schema  string
 	format  string
 	sort    string
 	desc    bool
@@ -111,7 +112,7 @@ func emitSummaries[T any](a *app, o *outFlags, title string, table *report.Table
 
 // v2 list results contain one compact record per displayed row.
 func writeListResult(a *app, o *outFlags, result any) error {
-	schema := strings.ReplaceAll(o.command.CommandPath(), " ", ".") + ".v2"
+	schema := cmp.Or(o.schema, strings.ReplaceAll(o.command.CommandPath(), " ", ".")+".v2")
 	return ncli.WriteResult(o.command.OutOrStdout(), schema, result, a.freshness)
 }
 
@@ -202,6 +203,10 @@ func rowCompare(t *report.Table, column string, desc bool) (func([]string, []str
 	if col < 0 {
 		return nil, invalid("没有名为 %q 的列（可选：%s）", column, strings.Join(t.Columns, "、"))
 	}
+	compare := compareCells
+	if column == "在线时长" {
+		compare = compareUptime
+	}
 	return func(x, y []string) int {
 		a, b := cell(x, col), cell(y, col)
 		emptyA, emptyB := a == "" || a == "-", b == "" || b == "-"
@@ -211,7 +216,7 @@ func rowCompare(t *report.Table, column string, desc bool) (func([]string, []str
 			}
 			return -1
 		}
-		r := compareCells(a, b)
+		r := compare(a, b)
 		if desc {
 			return -r
 		}
@@ -292,6 +297,9 @@ func (s *session) dataNote() string {
 
 func (s *session) sourceLabel() string {
 	if s.runtime {
+		if s.r.Environment == nil {
+			return "设备清单运行数据"
+		}
 		return "环境 " + s.r.Environment.Name
 	}
 	return "批次 " + s.v.Ledger.Batch

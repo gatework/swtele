@@ -20,6 +20,8 @@ func TestDuration(t *testing.T) {
 		"2d03h":                                      2*day + 3*time.Hour,
 		"01:02:03":                                   time.Hour + 2*time.Minute + 3*time.Second,
 		"1d02:03:04":                                 day + 2*time.Hour + 3*time.Minute + 4*time.Second,
+		"2 days, 00:03:05":                           2*day + 3*time.Minute + 5*time.Second,
+		"0 seconds":                                  0,
 		"0568h44m":                                   568*time.Hour + 44*time.Minute,
 		"12w3d":                                      12*week + 3*day,
 		"Kernel uptime is 11 day(s), 5 hour(s), 2 minute": 11*day + 5*time.Hour + 2*time.Minute,
@@ -29,7 +31,7 @@ func TestDuration(t *testing.T) {
 			t.Errorf("Duration(%q) = %v, want %v", in, got, want)
 		}
 	}
-	for _, in := range []string{"", "--", "never", "N/A"} {
+	for _, in := range []string{"", "--", "never", "N/A", "1 day, 00:60:00", "2 hours unknown", "999999999999 days"} {
 		if clidoc.Duration(in).OK {
 			t.Errorf("Duration(%q) is present", in)
 		}

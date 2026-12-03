@@ -65,7 +65,7 @@ type Comparison struct {
 }
 
 var dimensions = map[evidence.Dimension][]Kind{
-	swtele.DimSystem: {Version}, swtele.DimInterfaces: {PortState, PortDesc, PortSpeed}, swtele.DimOpticsInv: {OpticsSwapped},
+	swtele.DimVersion: {Version}, swtele.DimInterfaces: {PortState, PortDesc, PortSpeed}, swtele.DimOpticsInv: {OpticsSwapped},
 	swtele.DimNeighbors: {Neighbor}, swtele.DimBGP: {Peer}, swtele.DimOSPF: {Peer}, swtele.DimStack: {StackRole}, swtele.DimAggregates: {Aggregate}, swtele.DimConfig: {VLAN},
 }
 
@@ -199,7 +199,7 @@ type fact struct {
 }
 
 var measured = map[Kind]evidence.Dimension{
-	PortState: swtele.DimInterfaces, PortSpeed: swtele.DimInterfaces, Version: swtele.DimSystem, OpticsSwapped: swtele.DimOpticsInv,
+	PortState: swtele.DimInterfaces, PortSpeed: swtele.DimInterfaces, Version: swtele.DimVersion, OpticsSwapped: swtele.DimOpticsInv,
 }
 
 // missing distinguishes absent measurements from genuinely empty descriptions and VLAN names.
@@ -232,8 +232,8 @@ func facts(d, other *swtele.Device) map[string]fact {
 		}
 		putKey(kind, key, label, value)
 	}
-	if ok(swtele.DimSystem) {
-		put(Version, "software", d.System.Version)
+	if ok(swtele.DimVersion) {
+		put(Version, "software", d.RunningVersion())
 	}
 	if ok(swtele.DimInterfaces) {
 		portFacts(d, other, put)
@@ -248,7 +248,7 @@ func facts(d, other *swtele.Device) map[string]fact {
 			putKey(Neighbor, key, n.LocalPort+" → "+remote+" "+n.Port, "present")
 		}
 	}
-	peerFacts(d, ok, put)
+	peerFacts(d, other, ok, put)
 	if ok(swtele.DimStack) && d.Stack != nil {
 		for _, m := range d.Stack.Members {
 			put(StackRole, fmt.Sprintf("member %d", m.ID), m.Role)
@@ -298,13 +298,13 @@ func opticsFacts(d, other *swtele.Device, put func(Kind, string, string)) {
 	}
 }
 
-func peerFacts(d *swtele.Device, ok func(...evidence.Dimension) bool, put func(Kind, string, string)) {
+func peerFacts(d, other *swtele.Device, ok func(...evidence.Dimension) bool, put func(Kind, string, string)) {
 	for _, p := range d.L3.Peers {
 		dim := swtele.DimOSPF
 		if p.Proto == swtele.ProtoBGP {
 			dim = swtele.DimBGP
 		}
-		if ok(dim) {
+		if ok(dim) && other.L3.ObservedPeerTable(p) {
 			put(Peer, fmt.Sprintf("%s %s %s %s", p.Proto, p.VRF, p.Family, p.Address), p.State)
 		}
 	}

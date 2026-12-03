@@ -30,9 +30,9 @@ var platforms = []string{vendors.Alteon, vendors.Comware, vendors.Hillstone, ven
 // as partial evidence. Any additional omissions or unrecognized syntax fail
 // the gate, including in a previously affected command.
 var emptyBodyCeiling = map[string]map[string]int{
-	vendors.Comware:   {"display ospf peer": 2},
+	vendors.Comware:   {"display ospf peer": 2, "display ip vpn-instance": 11, "display ip routing-table 0.0.0.0 0": 1},
 	vendors.Hillstone: {"show ip ospf neighbor": 20, "show statistics-set predef_if_bw current": 1},
-	vendors.IOS:       {"show interfaces status err-disabled": 1},
+	vendors.IOS:       {"show interfaces status err-disabled": 1, "show bgp ipv6 unicast summary": 1},
 	vendors.NXOS:      {"show port-channel summary": 41},
 }
 
@@ -155,6 +155,7 @@ func TestPrivateCorpus(t *testing.T) {
 			t.Errorf("%s corpus coverage incomplete", v)
 		}
 	}
+	checkTimeIndex(t, root, devs)
 	runLedger(t, devs)
 }
 

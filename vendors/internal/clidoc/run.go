@@ -22,6 +22,9 @@ type Step[S any] struct {
 	// Prefix makes Command match every command that starts with it, for
 	// numbered commands such as "show lacp aggregate1".
 	Prefix bool
+	// RouteLookup recognizes a strictly scoped device point lookup. Its command
+	// label contains no observed device address or VRF.
+	RouteLookup func(string) (swtele.RouteObservation, bool)
 	// AllowEmpty lets Decode interpret a response with no body.
 	// Other steps record an empty_body issue.
 	AllowEmpty bool
@@ -75,7 +78,7 @@ func Run[S any](ctx context.Context, dev *swtele.Device, c capture.Capture, step
 		for _, i := range group {
 			out := c.Outputs[i]
 			target, st := dev, state
-			if last[out.Command] != i {
+			if last[out.Command] != i && steps[j].RouteLookup == nil {
 				if on == nil {
 					continue
 				}
@@ -87,6 +90,9 @@ func Run[S any](ctx context.Context, dev *swtele.Device, c capture.Capture, step
 			}
 		}
 	}
+	if len(dev.L3.Lookups) > 0 {
+		dev.UpdateLookupCoverage()
+	}
 	return ctx.Err()
 }
 
@@ -95,6 +101,12 @@ func Run[S any](ctx context.Context, dev *swtele.Device, c capture.Capture, step
 func match[S any](steps []Step[S], command string) int {
 	best := -1
 	for i, step := range steps {
+		if step.RouteLookup != nil {
+			if _, ok := step.RouteLookup(command); ok {
+				return i
+			}
+			continue
+		}
 		if !step.Prefix && step.Command == command {
 			return i
 		}
@@ -111,6 +123,12 @@ func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, ind
 	if err != nil {
 		return err
 	}
+	before := len(dev.L3.Forwarding)
+	prefixes := len(dev.L3.Prefixes)
+	if s.RouteLookup != nil {
+		obs, _ := s.RouteLookup(out.Command)
+		dev.L3.Lookups = append(dev.L3.Lookups, obs)
+	}
 	if doc.Failed() == "" {
 		if doc.Empty() && !s.AllowEmpty {
 			doc.Issue(IssueEmptyBody, nil)
@@ -118,7 +136,21 @@ func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, ind
 			s.Decode(doc, st)
 		}
 	}
+	routing := slices.Contains(s.Dims, swtele.DimForwarding)
+	if routing && doc.Failed() == "" {
+		checkRouteTables(doc, dev.L3.Forwarding[before:])
+	}
 	status, issues := doc.Finish()
+	for i := prefixes; i < len(dev.L3.Prefixes); i++ {
+		dev.L3.Prefixes[i].ObservedAt = out.RecordedAt.UTC()
+		dev.L3.Prefixes[i].Coverage = status
+	}
+	if s.RouteLookup != nil {
+		recordLookup(dev, out.RecordedAt, status)
+	}
+	if routing {
+		recordRouteTables(dev, before, out.RecordedAt, status)
+	}
 	for _, dim := range s.Dims {
 		dev.Observe(dim, status)
 		dev.Collect(dim, out.RecordedAt)

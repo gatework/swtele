@@ -8,6 +8,7 @@ import (
 	"io"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 )
 
 // configs opens the backup directory of the flag, else of the
@@ -39,14 +41,23 @@ func (a *app) configs(ctx context.Context, r *bootstrap.Resources, flag string) 
 }
 
 // collectOnce collects, imports and summarizes one run.
-func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, selectors device.Selector, configs string, events workflow.CollectionEvents) (workflow.CollectResult, workflow.ImportResult, error) {
+func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, selectors device.Selector, configs string, events workflow.CollectionEvents, syncErr error) (workflow.CollectResult, workflow.ImportResult, error) {
 	cfg, _, err := a.configs(ctx, r, configs)
 	if err != nil {
 		return workflow.CollectResult{}, workflow.ImportResult{}, err
 	}
-	cr, ir, err := r.App.Collect(ctx, selectors, cfg, events)
+	var progress func(string)
+	if !a.json && !a.quiet && a.env.Stderr != nil {
+		progress = func(name string) { fmt.Fprintf(a.env.Stderr, "准备外部观测 %s\n", term.SingleLine(name)) }
+	}
+	round := r.NewCollectionRound(syncErr, progress)
+	app := round.Workflow(&events)
+	cr, ir, err := app.Collect(ctx, selectors, cfg, events)
+	if ir.Manifest.Batch == "" {
+		ir.Manifest.CollectionSources = round.Sources()
+	}
 	if errors.Is(err, bootstrap.ErrNoCredentials) {
-		return cr, ir, invalid("缺少设备凭据：请在 ~/.gatework/.env 中设置 NC_DEVICE_USERNAME 与 NC_DEVICE_PASSWORD（或按平台的 NC_<平台>_USERNAME/PASSWORD），未连接任何设备")
+		return cr, ir, invalid("缺少设备凭据：请在 ~/.gatework/.env 中设置 NC_DEVICE_USERNAME 与 NC_DEVICE_PASSWORD（或按平台的 NC_<平台>_USERNAME/PASSWORD）")
 	}
 	if errors.Is(err, workflow.ErrNoCollector) {
 		return cr, ir, errors.New("未配置在线采集：请在 ~/.gatework/swtele.yml 中设置 inventory（设备清单），并在 ~/.gatework/.env 中提供 NC_DEVICE_USERNAME/NC_DEVICE_PASSWORD")
@@ -69,63 +80,140 @@ func (a *app) collectionProgress(cmd *cobra.Command) (workflow.CollectionEvents,
 func (a *app) collectCmd() *cobra.Command {
 	var configs string
 	var maxAge time.Duration
+	var dryRun bool
 	cmd := &cobra.Command{
 		Use: "collect [选择器...]", Aliases: []string{"采集"}, Short: shortCollect,
-		Example: "  swtele collect                 # 采集清单中全部 H3C 与 NX-OS 设备\n  swtele collect site=hq role=access",
+		Example: "  swtele collect                 # 按各平台的默认命令采集清单中的设备\n  swtele collect site=hq role=access",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := ncli.ValidateCollection(true, maxAge); err != nil {
 				return err
 			}
-			r, err := a.load(cmd.Context())
+			if _, err := selectDevices(cmd, args); err != nil {
+				return err
+			}
+			r, err := a.openResources(cmd.Context(), bootstrap.Settings{Query: true, ReadOnly: dryRun})
 			if err != nil {
 				return err
 			}
-			if maxAge > 0 {
-				return a.collectWithin(cmd, r, args, configs, maxAge)
+			var syncErr error
+			if !dryRun && r.Config.Netdisco != nil {
+				syncErr, err = r.PrepareInventory(cmd.Context(), a.env.Now(), true)
+				if err != nil {
+					return err
+				}
 			}
 			selectors, err := collectionSelectors(cmd, args, r.Inventory)
 			if err != nil {
 				return err
 			}
-			events, finish := a.collectionProgress(cmd)
-			cr, ir, err := a.collectOnce(cmd.Context(), r, selectors, configs, events)
-			finish()
-			if a.json {
-				if writeErr := a.invocation.WriteResult(map[string]any{"collect": cr, "import": ir}, nil); writeErr != nil {
-					return writeErr
+			if dryRun {
+				plan, err := r.PlanCollection(cmd.Context(), selectors)
+				if err != nil {
+					return err
 				}
-			} else if cr.Devices > 0 {
-				fmt.Fprintf(a.out(), "采集 %d 台，成功 %d 台，失败 %d 台\n", cr.Devices, cr.Collected, len(cr.Failed))
-				for _, h := range cr.Failed {
-					fmt.Fprintf(a.out(), "  失败：%s\n", h)
-				}
-				if ir.Manifest.Batch != "" {
-					fmt.Fprintf(a.out(), "批次 %s：解析 %d 台，终端 %d 个，迁移 %d 个\n", ir.Manifest.Batch, ir.Decoded, ir.Endpoints, len(ir.Moves))
+				return a.showCollectionPlan(plan)
+			}
+			if maxAge > 0 && configs == "" && r.ConfigsDir == "" && r.CanReuseNativeCollection() {
+				done, err := a.useRecentCollection(cmd, r, selectors, maxAge)
+				if done || err != nil {
+					return err
 				}
 			}
-			return errors.Join(err, partialCollection(cr))
+			events, finish := a.collectionProgress(cmd)
+			cr, ir, err := a.collectOnce(cmd.Context(), r, selectors, configs, events, syncErr)
+			finish()
+			return errors.Join(err, a.writeCollection(cr, ir, r))
 		},
 	}
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "预览设备、配置命令及外部来源范围")
 	ncli.CollectionFlags(cmd.Flags(), nil, &maxAge)
 	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
 	return cmd
 }
 
-// collectWithin reuses the dimension and receipt checks used by analysis commands.
-func (a *app) collectWithin(cmd *cobra.Command, r *bootstrap.Resources, args []string, configs string, age time.Duration) error {
-	sel, err := selectDevices(cmd, args)
-	if err != nil {
-		return err
+func (a *app) useRecentCollection(cmd *cobra.Command, r *bootstrap.Resources, sel device.Selector, age time.Duration) (bool, error) {
+	batch, err := r.ReusableCollection(cmd.Context(), sel, age, a.env.Now())
+	if err != nil || batch == "" {
+		return false, err
 	}
-	s, err := a.refreshSelection(cmd, &session{r: r}, sel, nil, age, configs, false)
+	v, err := r.App.OpenSelected(cmd.Context(), batch, true, ledger.Selection{Selectors: []device.Selector{sel}})
 	if err != nil {
-		return err
+		return false, err
 	}
+	summary := a.collectionReadiness(v, r, sel)
+	sources := selectedSources(v.Manifest.CollectionSources, observedMembers(v.Ledger, v.Manifest, sel), sel)
 	if a.json {
-		return a.writeQuery(map[string]string{"path": r.Data, "batch": s.v.Manifest.Batch})
+		return true, a.writeQuery(map[string]any{"path": r.Data, "batch": batch, "reused": true, "readiness": summary, "sources": sources})
+	}
+	if !a.quiet {
+		fmt.Fprintf(a.out(), "复用批次 %s\n", term.SingleLine(batch))
+		writeSources(a.out(), sources)
+		writeReadiness(a.out(), summary)
 	}
 	_, err = fmt.Fprintln(a.out(), term.SingleLine(r.Data))
-	return err
+	return true, err
+}
+
+func (a *app) writeCollection(cr workflow.CollectResult, ir workflow.ImportResult, r *bootstrap.Resources) error {
+	summary := a.collectionReadiness(cr.View, r, device.Selector{})
+	if a.json {
+		if writeErr := a.invocation.WriteResult(map[string]any{"collect": cr, "import": ir, "readiness": summary, "sources": ir.Manifest.CollectionSources}, nil); writeErr != nil {
+			return writeErr
+		}
+	} else if cr.Devices > 0 {
+		fmt.Fprintf(a.out(), "采集 %d 台，成功 %d 台，失败 %d 台\n", cr.Devices, cr.Collected, len(cr.Failed))
+		for _, h := range cr.Failed {
+			fmt.Fprintf(a.out(), "  失败：%s\n", h)
+		}
+		if ir.Manifest.Batch != "" {
+			fmt.Fprintf(a.out(), "批次 %s：解析 %d 台，配置备份 %d 台，配置意图解析 %d 台，终端 %d 个，迁移 %d 个\n", ir.Manifest.Batch, ir.Decoded, cr.BackedUp, ir.Configured, ir.Endpoints, len(ir.Moves))
+			writeReadiness(a.out(), summary)
+			writeSources(a.out(), ir.Manifest.CollectionSources)
+		}
+	}
+	return errors.Join(partialCollection(cr), sourceGaps(ir.Manifest.CollectionSources))
+}
+
+func (a *app) showCollectionPlan(p bootstrap.CollectionPlan) error {
+	if a.json {
+		if err := a.writeQuery(p); err != nil {
+			return err
+		}
+	} else {
+		for _, d := range p.Devices {
+			fmt.Fprintf(a.out(), "%s (%s)  %s\n", term.SingleLine(d.Device.Label()), term.SingleLine(d.Device.Platform), d.Status)
+			for _, cmd := range slices.Concat(d.Commands, d.ConfigCommands) {
+				fmt.Fprintln(a.out(), "  "+term.SingleLine(cmd))
+			}
+			for _, cmd := range d.Conditional {
+				fmt.Fprintln(a.out(), "  按本轮设备状态执行  "+term.SingleLine(cmd))
+			}
+			for _, cmd := range d.PreviouslyApplicable {
+				fmt.Fprintln(a.out(), "  上一批次适用  "+term.SingleLine(cmd))
+			}
+		}
+		writeSources(a.out(), p.Sources)
+	}
+	return sourceGaps(p.Sources)
+}
+
+func sourceGaps(sources []ledger.CollectionSource) error {
+	var gaps []string
+	for _, src := range sources {
+		if src.Status == "partial" || src.Status == "failed" {
+			gaps = append(gaps, term.SingleLine(src.Name)+" ("+src.Reason+")")
+		}
+	}
+	if len(gaps) == 0 {
+		return nil
+	}
+	return fmt.Errorf("采集来源存在缺口：%s", strings.Join(gaps, "、"))
+}
+
+func writeSources(w io.Writer, sources []ledger.CollectionSource) {
+	for _, src := range sources {
+		fmt.Fprintf(w, "%s  %s  %d 台  %s\n", term.SingleLine(src.Name), src.Status, len(src.Hosts), src.Reason)
+	}
 }
 
 func partialCollection(cr workflow.CollectResult) error {
@@ -246,8 +334,8 @@ func (a *app) bus(r *bootstrap.Resources) (*event.Bus, error) {
 
 // watchRun is one scheduled run: collect, import, assess, and publish the
 // high findings and endpoint moves.
-func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.Bus, selectors device.Selector) (string, error) {
-	cr, ir, err := a.collectOnce(ctx, r, selectors, "", workflow.CollectionEvents{})
+func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.Bus, selectors device.Selector, syncErr error) (string, error) {
+	cr, ir, err := a.collectOnce(ctx, r, selectors, "", workflow.CollectionEvents{}, syncErr)
 	if err != nil {
 		if ir.Manifest.Batch != "" {
 			return "已发布批次 " + ir.Manifest.Batch, err
@@ -286,7 +374,7 @@ func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.B
 		return "", err
 	}
 	summary := fmt.Sprintf("采集 %d/%d 台，批次 %s，高危发现 %d，终端迁移 %d", cr.Collected, cr.Devices, ir.Manifest.Batch, high, len(ir.Moves))
-	if err := partialCollection(cr); err != nil {
+	if err := errors.Join(partialCollection(cr), sourceGaps(ir.Manifest.CollectionSources)); err != nil {
 		return fmt.Sprintf("%s，失败 %d 台，部分 %d 台", summary, len(cr.Failed), len(cr.Partial)), err
 	}
 	return summary, nil
@@ -304,7 +392,7 @@ func (a *app) scheduledCollection(ctx context.Context, r *bootstrap.Resources, c
 	if err != nil {
 		return "", err
 	}
-	return a.watchRun(ctx, r, bus, selectors)
+	return a.watchRun(ctx, r, bus, selectors, warning)
 }
 
 func logWatch(w io.Writer, summary string, cause error) {

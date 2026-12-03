@@ -128,11 +128,14 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 
 ## 在线采集与定时巡检
 
-- `swtele collect [选择器]` 经 net-connector 和 netops `ops.Collect` 执行所选设备的采集清单。首次以成功设备建批，以后从最新台账派生。成功设备的本轮回显写入 `raw/`，未选设备和失败设备保留父批事实和采集时间。清单的 `refreshed.hosts` 和 `refreshed.failed` 记录本轮结果。
+- `swtele collect [选择器]` 先冻结本轮清单，按各自的登记范围拉取 Fabric 与 Wireless 上游数据，再通过 net-connector 执行所选设备的运行命令与配置读取流程。首次以成功设备建批，以后从最新台账派生。成功设备的本轮回显写入 `raw/`，未选设备和失败设备保留父批事实和采集时间。清单的 `refreshed.hosts` 和 `refreshed.failed` 记录本轮结果。
 - 局部刷新从原快照目录或原始缓存读取父批回显，核对设备输入摘要后替换本次执行的命令。无法核验的设备保留父批记录，其采集结果标为不完整。使用 `--max-age` 时，所需维度都完整且有时限内的观测时间才会跳过采集。
 - 所有写入先核对采集开始时的最新批次，写完设备、指标与清单后切换 `LATEST`。固定快照构建和在线采集共用发布日志。重启时按 LATEST 判断批次及原始输入的提交状态。两个任务同时从同一父批出发时，后发布的任务会收到冲突，可基于最新批次重试。
 - 凭据来自 `~/.gatework/.env` 中的 `NC_DEVICE_USERNAME` / `NC_DEVICE_PASSWORD`。
-- 采集清单只含语料采集时已被全网设备接受的命令。已能解码、但未经实机验证的 `display version` / `show version` 需要 `extra_commands: true` 才会采集。
+- `net-connector/vendors/<厂商>` 用 `TelemetryReader` 声明常规遥测，用 `RoutingReader` 声明路由表、OSPF/BGP 和 LLDP/CDP。修改同级驱动后，在 swtele 运行 `go generate ./vendors` 更新内置清单，独立构建直接使用生成文件。
+- 版本回显同时提供系统身份与独立的 `version` 维度。逐台软件查询采用该维度的状态和原始采集时间。配置版本保存在 `Device.Config.Version`，清单版本保存在 `Identity.Version`。
+- swtele 按解码器声明的维度选择命令，并按所查地址族选择路由表。默认命令以历史实机回显为依据；型号相关的额外探针通过 `extra_commands: true` 启用。详见[各平台的路由范围](forwarding.md)。
+- 普通查询读取最近发布批次。独立命令回显、本轮命令收据和配置读取的摘要用于判断是否可复用。同一管理地址的不同身份或逻辑视图分别核对。
 - `swtele watch`：用 netops `job` 按计划（`schedule` 或 `--every`）采集，用全网拓扑评估本轮成功设备。高危发现与终端迁移作为 netops 事件写入 `events_file`，运行记录保存在 `runs/`。
 - 批次保留 `retention_batches` 个（默认 30）。
 
@@ -147,10 +150,11 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 
 这四个平台都没有配置叠加。语料中 830 台设备全部可以解码。
 
+已对覆盖六类平台的七台设备运行只读 `collect`，样本包括 Fabric 成员和无线控制器。`watch` 的调度、事件和批次发布使用假 Dialer 验证。
+
 ## 未完成
 
-- **在线采集与 watch 未经实机验证**：已用假 Dialer 测通 `ops.Collect`、raw 存储、导入的整条链路。
-- **补采命令**：`display stp brief`、`show vpc brief`、路由表摘要，需实机验证并补解码器。
+- **补采命令**：`display stp brief`、`show vpc brief`，需实机验证并补解码器。
 - **netops 缺口**：
   - `iface` 缺 Vlan-interface、LoopBack、M-GE、SGE、REG、NULL 等族，当前在 `swtele.InterfaceKey` 中补齐。
   - `neighbor` 的 Comware LLDP list 模板支持两种列顺序。遇到长单元格换行时，解码器按列宽识别续行，再与 verbose 的邻居数核对。

@@ -63,7 +63,7 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	var carried string
+	var first, carried string
 	for n := range 3 {
 		observed, sample := at.Add(time.Duration(n)*time.Hour), at
 		if n == 2 {
@@ -76,6 +76,9 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 		if n == 1 {
 			carried = batch.Batch
 		}
+		if n == 0 {
+			first = batch.Batch
+		}
 	}
 	run := func(args ...string) string {
 		t.Helper()
@@ -87,6 +90,9 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 		return out.String()
 	}
 	for _, cmd := range []string{"port", "errors"} {
+		if data := run(cmd, "--batch", first, "--growing", "--json"); !strings.Contains(data, "previous_sample_required") {
+			t.Fatalf("%s did not report the missing first comparison", cmd)
+		}
 		rows, err := csv.NewReader(strings.NewReader(run(cmd, "--growing", "--format", "csv"))).ReadAll()
 		if err != nil || len(rows) != 2 || rows[1][1] != "GE1/0/1" {
 			t.Fatalf("%s --growing: %v, %v", cmd, rows, err)

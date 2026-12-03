@@ -25,6 +25,7 @@ type state struct {
 }
 
 var steps = []clidoc.Step[*state]{
+	clidoc.NewVersionStep("show system info", decodeSystemInfo),
 	clidoc.NewStep("show interface all", decodeInterfaces, swtele.DimInterfaces, swtele.DimAddresses),
 	clidoc.NewStep("show counter interface all", decodeCounters, swtele.DimCounters),
 	clidoc.NewStep("show lacp aggregate-ethernet all", decodeLACP, swtele.DimAggregates).WithEmptyBody(),
@@ -35,11 +36,15 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep("show system environmentals power", decodeEnv("power"), swtele.DimEnvironment),     //nolint:misspell // PAN-OS command
 	clidoc.NewStep("show routing protocol ospf neighbor", decodeOSPF, swtele.DimOSPF),
 	clidoc.NewStep("show routing protocol bgp summary", decodeBGP, swtele.DimBGP).WithEmptyBody(),
+	clidoc.NewStep("show routing route", decodeRIB, swtele.DimForwarding),
+	clidoc.NewStep("show routing fib", decodeFIB, swtele.DimForwarding),
 	clidoc.NewStep("show arp all", decodeARP, swtele.DimARP),
 	clidoc.NewStep("show mac all", decodeMAC, swtele.DimMAC),
 	clidoc.NewStep("show transceiver all", decodeTransceiver, swtele.DimOptics),
 	clidoc.NewPrefixStep("show log system", decodeLog, swtele.DimLogs),
 	clidoc.NewStep("show lldp neighbors all", decodeLLDP, swtele.DimNeighbors),
+	clidoc.NewStep("show clock", decodeClock, swtele.DimClock),
+	clidoc.NewStep("show ntp", decodeNTP, swtele.DimNTP),
 }
 
 // Options tune decoding.
@@ -53,10 +58,7 @@ var haRole = regexp.MustCompile(`\((active|passive|suspended|non-functional)\)[>
 
 // Decode builds the device model from the outputs of one capture.
 func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options) (*swtele.Device, error) {
-	loc := o.Location
-	if loc == nil {
-		loc = time.UTC
-	}
+	loc := clidoc.DeviceLocation(o.Location)
 	dev := swtele.New(id, c.RecordedAt())
 	newState := func(d *swtele.Device) *state { return &state{dev: d, loc: loc} }
 	if err := clidoc.Run(ctx, dev, c, steps, newState, o.OnOutput); err != nil {

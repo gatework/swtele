@@ -36,11 +36,16 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep("show statistics-set predef_if_bw current", decodeRates, swtele.DimRates),
 	clidoc.NewStep("show arp", decodeARP, swtele.DimARP),
 	clidoc.NewStep("show mac", decodeMAC, swtele.DimMAC),
-	clidoc.NewStep("show ip vrouter", decodeVRouter),
+	clidoc.NewStep("show ip route", decodeRoutes, swtele.DimForwarding),
+	clidoc.NewPrefixStep("show ip route vrouter ", decodeRoutes, swtele.DimForwarding),
+	clidoc.NewStep("show ipv6 route", decodeRoutes, swtele.DimForwarding),
+	clidoc.NewStep("show ip vrouter", decodeVRouter, swtele.DimVRFs),
 	clidoc.NewStep("show ip ospf neighbor", decodeOSPF, swtele.DimOSPF),
 	clidoc.NewStep("show ip bgp summary", decodeBGP, swtele.DimBGP),
 	clidoc.NewStep("show logging event severity err", decodeLog, swtele.DimLogs),
 	clidoc.NewStep("show lldp neighbor-information", decodeLLDP, swtele.DimNeighbors),
+	clidoc.NewStep("show clock", decodeClock, swtele.DimClock),
+	clidoc.NewStep("show ntp status", decodeNTP, swtele.DimNTP),
 }
 
 // Options tune decoding.
@@ -55,10 +60,7 @@ var haRole = regexp.MustCompile(`\((M|B)\)[#>]?\s*$`)
 
 // Decode builds the device model from the outputs of one capture.
 func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options) (*swtele.Device, error) {
-	loc := o.Location
-	if loc == nil {
-		loc = time.UTC
-	}
+	loc := clidoc.DeviceLocation(o.Location)
 	dev := swtele.New(id, c.RecordedAt())
 	newState := func(d *swtele.Device) *state { return &state{dev: d, loc: loc} }
 	if err := clidoc.Run(ctx, dev, c, steps, newState, o.OnOutput); err != nil {

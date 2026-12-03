@@ -46,23 +46,29 @@ func (s *Store) installInputs(ctx context.Context, inputs []capture.Capture) err
 		return nil
 	}
 	tx := s.inputDir()
-	cache, err := snapshot.Open(filepath.Dir(tx))
-	if err != nil {
-		return err
-	}
 	hosts := make(map[netip.Addr]bool, len(inputs))
+	order := make([]netip.Addr, 0, len(inputs))
 	for _, c := range inputs {
 		h := c.Host.Unmap()
 		if !h.IsValid() || !filepath.IsLocal(h.String()) || filepath.Base(h.String()) != h.String() || hosts[h] {
 			return errors.New("store: invalid or repeated input host")
 		}
 		hosts[h] = true
+		order = append(order, h)
 		if err := snapshot.WriteDir(ctx, filepath.Join(tx, "new", h.String()), c); err != nil {
 			return err
 		}
 	}
-	for _, c := range inputs {
-		h := c.Host.Unmap()
+	return s.installPrepared(ctx, order)
+}
+
+func (s *Store) installPrepared(ctx context.Context, hosts []netip.Addr) error {
+	tx := s.inputDir()
+	cache, err := snapshot.Open(filepath.Dir(tx))
+	if err != nil {
+		return err
+	}
+	for _, h := range hosts {
 		if err := withHost(ctx, cache, h, func() error { return installHost(ctx, tx, h.String()) }); err != nil {
 			return err
 		}

@@ -95,21 +95,56 @@ type Collector interface {
 // CollectionEvents observes the selected targets and the outcome of each
 // device session before decoding and publishing the ledger.
 type CollectionEvents struct {
-	Targets  func(int)
-	Started  func(netip.Addr)
-	Finished func(netip.Addr, bool)
+	// Consume decodes each bounded group before the collector releases its raw captures.
+	Consume func(capture.Capture, *cache.Receipt, NativeBackup, func(context.Context, evidence.Digest) (string, error)) error
+	// Prepare gathers same-round producer observations for the selected inventory members.
+	Prepare func(context.Context, []device.Device) error
+	// StartedAt bounds inputs shared with an upstream producer in this collection.
+	StartedAt   time.Time
+	RoundInputs func(context.Context, device.Device) (capture.Capture, []cache.CommandReceipt, error)
+	Targets     func(int)
+	Started     func(netip.Addr)
+	Finished    func(netip.Addr, bool)
+}
+
+// NativePlan describes one inventory member's ordered runtime and guarded configuration reads.
+// Conditional entries identify the driver templates expanded only after current feature discovery.
+type NativePlan struct {
+	Commands             []string `json:"commands,omitempty"`
+	ConfigCommands       []string `json:"config_commands,omitempty"`
+	Conditional          []string `json:"conditional,omitempty"`
+	PreviouslyApplicable []string `json:"previously_applicable,omitempty"`
+}
+
+// InputStage writes accepted raw inputs to a private generation as each device
+// finishes; its publication participates in the same batch compare-and-swap.
+type InputStage interface {
+	Put(ctx context.Context, raw capture.Capture) error
+	Publish(ctx context.Context, expected string, manifest ledger.Manifest, devices []*swtele.Device) (ledger.Manifest, error)
+	Close() error
+}
+
+// NativeBackup identifies the result of this round's verified configuration read.
+type NativeBackup struct {
+	Backup  *swtele.ConfigurationBackup
+	Failure failure.Code
 }
 
 // CollectResult summarizes a collection.
 type CollectResult struct {
+	// BackedUp counts verified running configurations bound to published native devices.
+	BackedUp int `json:"backed_up"`
 	// View holds the published fleet and its pinned counter baseline.
-	View      *View             `json:"-"`
-	Captures  []capture.Capture `json:"-"`
-	Devices   int               `json:"devices"`
-	Collected int               `json:"collected"`
-	Failed    []string          `json:"failed,omitempty"`
-	Partial   []string          `json:"partial,omitempty"`
-	Receipts  []cache.Receipt   `json:"receipts,omitempty"`
+	View        *View                                                  `json:"-"`
+	Captures    []capture.Capture                                      `json:"-"`
+	Backups     map[netip.Addr]NativeBackup                            `json:"-"`
+	BackupText  func(context.Context, evidence.Digest) (string, error) `json:"-"`
+	Unsupported []string                                               `json:"unsupported,omitempty"`
+	Devices     int                                                    `json:"devices"`
+	Collected   int                                                    `json:"collected"`
+	Failed      []string                                               `json:"failed,omitempty"`
+	Partial     []string                                               `json:"partial,omitempty"`
+	Receipts    []cache.Receipt                                        `json:"receipts,omitempty"`
 }
 
 // StoredReceipt records the covered dimensions of an existing observation.
@@ -134,7 +169,7 @@ func StoredReceipt(d *swtele.Device, source cache.Source, dims []evidence.Dimens
 func parsedReceipt(r *cache.Receipt, d *swtele.Device) bool {
 	complete := r.Failure == ""
 	for i, dim := range r.Dimensions {
-		if dim.Status == evidence.StatusUnsupported {
+		if dim.Status == evidence.StatusUnsupported || dim.Status == evidence.StatusNotRequested && len(dim.Commands) == 0 {
 			continue
 		}
 		status := d.ObserveAcquisition(dim)
@@ -239,7 +274,7 @@ func (a *App) Build(ctx context.Context, src Source, cfg Configs, sel device.Sel
 	}
 	for _, r := range results {
 		m.SourceHosts = append(m.SourceHosts, r.host.String())
-		if r.partial {
+		if r.partial || incompleteRouting(r.dev) {
 			m.Partial = append(m.Partial, r.host.String())
 		}
 	}
@@ -415,7 +450,7 @@ func (v *View) Lifecycle(p lifecycle.Policy, devs []*swtele.Device) map[*swtele.
 	for _, d := range devs {
 		id := d.Identity.Clone()
 		id.Name = d.Name()
-		id.Version = cmp.Or(d.System.Version, id.Version)
+		id.Version = d.RunningVersion()
 		id.Model = cmp.Or(d.System.Model, id.Model)
 		out[d] = p.Evaluate(id, v.Ledger.At)
 	}
@@ -668,11 +703,18 @@ func (a *App) decodeCapture(ctx context.Context, c capture.Capture, cfg Configs,
 			r.partial = true
 		}
 	}
-	if parent != nil && r.dev.SameInventoryDevice(parent.Identity) && len(r.dev.L3.Forwarding) == 0 {
-		r.dev.L3.Forwarding = parent.L3.Forwarding
-	}
-	if !r.partial && r.dev.Config == nil && parent != nil && r.dev.SameInventoryDevice(parent.Identity) && parent.Config != nil {
-		inheritConfig(r.dev, parent)
+	if !r.partial && parent != nil && cache.DeviceKey(r.dev.Identity, r.dev.Identity.Labels["view"]) == cache.DeviceKey(parent.Identity, parent.Identity.Labels["view"]) {
+		if r.dev.Config == nil && parent.Config != nil {
+			inheritConfig(r.dev, parent)
+		}
+		if parent.Backup != nil {
+			r.dev.Backup = parent.Backup
+			r.dev.Observe(swtele.DimConfigBackup, parent.Coverage.Status(swtele.DimConfigBackup))
+			r.dev.Collect(swtele.DimConfigBackup, parent.Backup.At)
+			if rc, ok := parent.Acquisition[swtele.DimConfigBackup]; ok {
+				r.dev.ObserveAcquisition(rc)
+			}
+		}
 	}
 	return r
 }
@@ -697,7 +739,6 @@ func (a *App) overlayConfig(ctx context.Context, d *swtele.Device, cfg Configs) 
 
 func inheritConfig(d, parent *swtele.Device) {
 	d.Config = parent.Config
-	d.System.Version = cmp.Or(d.System.Version, parent.Config.Version)
 	d.Observe(swtele.DimConfig, parent.Coverage.Status(swtele.DimConfig))
 	d.Collect(swtele.DimConfig, parent.Collected[swtele.DimConfig])
 }

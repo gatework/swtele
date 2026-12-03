@@ -1,0 +1,108 @@
+package bootstrap
+
+import (
+	"cmp"
+	"context"
+	"path/filepath"
+	"time"
+
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/config"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/store/snapshot"
+
+	"github.com/gatework/swtele"
+)
+
+type configCaptureSession interface {
+	ConfigCapture(ctx context.Context) (string, capture.Capture, error)
+}
+
+type nativeConfigArchive struct {
+	dir   string
+	store *archive.Archive
+}
+
+func openNativeConfigArchive(dir string) (*nativeConfigArchive, error) {
+	a, err := archive.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &nativeConfigArchive{dir: dir, store: a}, nil
+}
+
+func (a *nativeConfigArchive) text(ctx context.Context, digest evidence.Digest) (string, error) {
+	return a.store.Get(ctx, config.Version{Digest: digest})
+}
+
+// Preserve the verified configuration text by content and its exact ordered
+// procedural evidence (including both PAN-OS candidate checks) independently.
+func (a *nativeConfigArchive) save(ctx context.Context, d device.Device, state *nativeDevice, text string, raw capture.Capture, err error, source cache.Source) (string, error) {
+	key := cache.DeviceKey(d, d.Labels["view"])
+	raw.Host, raw.DeviceKey = d.Mgmt, key
+	state.configCommands = make([]cache.CommandReceipt, 0, len(raw.Outputs))
+	for _, o := range raw.Outputs {
+		state.configCommands = append(state.configCommands, cache.CommandReceipt{Command: o.Command, Source: source, ObservedAt: o.RecordedAt, Digest: o.Digest(), Failure: o.Failure})
+	}
+	if err != nil {
+		return "", err
+	}
+	if len(raw.Outputs) != len(state.profile.config) || text == "" {
+		return "", failure.New(failure.CodeIncomplete, "configuration")
+	}
+	now := time.Now()
+	for i, o := range raw.Outputs {
+		if !o.OK() || o.Command != state.profile.config[i] || o.RecordedAt.IsZero() || o.RecordedAt.After(now) {
+			return "", failure.New(failure.CodeIncomplete, "configuration procedure")
+		}
+	}
+	at := raw.RecordedAt().UTC()
+	procedure := procedureDigest(raw)
+	wire, err := snapshot.Open(filepath.Join(a.dir, "procedures", string(procedure)))
+	if err == nil {
+		err = wire.Save(ctx, raw)
+	}
+	if err != nil {
+		return "", failure.Wrap(failure.CodeStorage, "archive configuration evidence", err)
+	}
+	doc, err := a.store.Put(ctx, config.Backup{Device: key, Text: text, At: at, Normalized: evidence.DigestString(text), Source: "swtele.collect"})
+	if err != nil {
+		return "", failure.Wrap(failure.CodeStorage, "archive configuration", err)
+	}
+	state.backup.Backup = &swtele.ConfigurationBackup{DeviceKey: key, Digest: doc.Version.Digest, At: at, Procedure: procedure}
+	return text, nil
+}
+
+func (s *nativeDevice) configReceipt() cache.DimensionReceipt {
+	rc := cache.DimensionReceipt{Dimension: swtele.DimConfigBackup, Source: cache.SourceCollected, Commands: s.configCommands, Status: evidence.StatusFailed}
+	if s.backup.Backup != nil {
+		if len(rc.Commands) > 0 {
+			rc.Source = rc.Commands[0].Source
+		}
+		rc.ObservedAt = s.backup.Backup.At
+		rc.Status = evidence.StatusComplete
+	} else if len(rc.Commands) == 0 {
+		rc.Source = cache.SourceUnavailable
+		for _, cmd := range s.profile.config {
+			rc.Commands = append(rc.Commands, cache.CommandReceipt{Command: cmd, Source: cache.SourceUnavailable, Failure: s.backup.Failure})
+		}
+	}
+	return rc
+}
+
+func procedureDigest(raw capture.Capture) evidence.Digest {
+	h := evidence.NewHasher("swtele.configuration-procedure.v1").String("key", raw.DeviceKey)
+	for _, o := range raw.Outputs {
+		prompt := cmp.Or(o.Prompt, raw.Prompt)
+		before, after := prompt, prompt
+		if o.RecordedPrompts != nil {
+			before, after = o.RecordedPrompts.Before, o.RecordedPrompts.After
+		}
+		h.String("command", o.Command).String("sha256", string(o.Digest())).String("at", o.RecordedAt.UTC().Format(time.RFC3339Nano)).Int("duration_ms", o.Duration.Milliseconds()).String("before", before).String("after", after)
+	}
+	return h.Sum()
+}

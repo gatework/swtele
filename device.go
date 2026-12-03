@@ -20,29 +20,38 @@ const Schema = 3
 // so that analyses skip what was not observed instead of reporting a
 // false finding.
 const (
-	DimSystem      evidence.Dimension = "system"
-	DimCPU         evidence.Dimension = "cpu"
-	DimMemory      evidence.Dimension = "memory"
-	DimAlarms      evidence.Dimension = "alarms"
-	DimEnvironment evidence.Dimension = "environment"
-	DimInterfaces  evidence.Dimension = "interfaces"
-	DimCounters    evidence.Dimension = "counters"
-	DimRates       evidence.Dimension = "rates"
-	DimAddresses   evidence.Dimension = "addresses"
-	DimOptics      evidence.Dimension = "optics"
-	DimOpticsInv   evidence.Dimension = "optics_inventory"
-	DimAggregates  evidence.Dimension = "aggregates"
-	DimStack       evidence.Dimension = "stack"
-	DimMAD         evidence.Dimension = "mad"
-	DimSTP         evidence.Dimension = "stp"
-	DimNeighbors   evidence.Dimension = "neighbors"
-	DimARP         evidence.Dimension = "arp"
-	DimMAC         evidence.Dimension = "mac"
-	DimOSPF        evidence.Dimension = "ospf"
-	DimBGP         evidence.Dimension = "bgp"
-	DimFlap        evidence.Dimension = "flap"
-	DimLogs        evidence.Dimension = "logs"
-	DimConfig      evidence.Dimension = "config"
+	DimSystem        evidence.Dimension = "system"
+	DimVersion       evidence.Dimension = "version"
+	DimClock         evidence.Dimension = "clock"
+	DimNTP           evidence.Dimension = "ntp"
+	DimVRFs          evidence.Dimension = "vrfs"
+	DimRouteSummary  evidence.Dimension = "route_summary"
+	DimRoutePrefixes evidence.Dimension = "route_prefixes"
+	DimCPU           evidence.Dimension = "cpu"
+	DimMemory        evidence.Dimension = "memory"
+	DimAlarms        evidence.Dimension = "alarms"
+	DimEnvironment   evidence.Dimension = "environment"
+	DimInterfaces    evidence.Dimension = "interfaces"
+	DimCounters      evidence.Dimension = "counters"
+	DimRates         evidence.Dimension = "rates"
+	DimAddresses     evidence.Dimension = "addresses"
+	DimOptics        evidence.Dimension = "optics"
+	DimOpticsInv     evidence.Dimension = "optics_inventory"
+	DimAggregates    evidence.Dimension = "aggregates"
+	DimStack         evidence.Dimension = "stack"
+	DimMAD           evidence.Dimension = "mad"
+	DimSTP           evidence.Dimension = "stp"
+	DimNeighbors     evidence.Dimension = "neighbors"
+	DimARP           evidence.Dimension = "arp"
+	DimMAC           evidence.Dimension = "mac"
+	DimForwarding    evidence.Dimension = "forwarding"
+	DimRouteLookups  evidence.Dimension = "route_lookups"
+	DimOSPF          evidence.Dimension = "ospf"
+	DimBGP           evidence.Dimension = "bgp"
+	DimFlap          evidence.Dimension = "flap"
+	DimLogs          evidence.Dimension = "logs"
+	DimConfig        evidence.Dimension = "config"
+	DimConfigBackup  evidence.Dimension = "configuration_backup"
 )
 
 // Device is the runtime state of one device at one observation: the
@@ -68,6 +77,7 @@ type Device struct {
 	// Acquisition records the command plan and its outcomes for dimensions
 	// observed online. Offline captures without a plan retain decoder coverage.
 	Acquisition map[evidence.Dimension]cache.DimensionReceipt `json:"acquisition,omitempty"`
+	Backup      *ConfigurationBackup                          `json:"configuration_backup,omitempty"`
 	// Config is the configured intent, when a configuration was read.
 	Config *DeviceConfig    `json:"config,omitempty"`
 	Issues []evidence.Issue `json:"issues,omitempty"`
@@ -88,6 +98,15 @@ func (d *Device) Name() string {
 		return d.System.Hostname
 	}
 	return d.Identity.Mgmt.String()
+}
+
+// RunningVersion returns the software release from a usable version observation.
+// Older ledgers can contain a configuration-derived System.Version without this evidence.
+func (d *Device) RunningVersion() string {
+	if d.Coverage.Status(DimVersion).Usable() {
+		return d.System.Version
+	}
+	return ""
 }
 
 // SameInventoryDevice reports whether an address and stable ID refer to this
@@ -272,4 +291,19 @@ func (t *Interfaces) UnmarshalJSON(b []byte) error {
 	}
 	*t = next
 	return nil
+}
+
+// UpdateLookupCoverage reconciles the dimension with the per-address answers
+// still represented in the device after a capture or a derived batch.
+func (d *Device) UpdateLookupCoverage() {
+	delete(d.Collected, DimRouteLookups)
+	status := evidence.StatusComplete
+	for _, o := range d.L3.Lookups {
+		status = evidence.Worse(status, o.Coverage)
+		d.Collect(DimRouteLookups, o.ObservedAt)
+	}
+	if len(d.L3.Lookups) == 0 {
+		status = evidence.StatusNotRequested
+	}
+	d.Coverage = d.Coverage.With(DimRouteLookups, status)
 }

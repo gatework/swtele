@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,14 +36,25 @@ const (
 // ErrUnsupported reports a platform without a decoder.
 var ErrUnsupported = errors.New("vendors: unsupported platform")
 
-// aliases maps net-connector platform keys to decoders.
+// aliases maps inventory and decoder names to the registered transport driver.
 var aliases = map[string]string{
-	"h3c": Comware, "h3c_wireless": Comware, "hp_comware": Comware, "comware": Comware,
-	"cisco_nxos": NXOS, "nxos": NXOS,
-	"hillstone": Hillstone, "stoneos": Hillstone,
-	"radware": Alteon, "alteon": Alteon,
-	"palo_alto": PANOS, "panos": PANOS,
-	"cisco_ios": IOS, "cisco_xe": IOS, "ios": IOS,
+	"h3c": "h3c", "h3c_wireless": "h3c_wireless", "hp_comware": "h3c", Comware: "h3c",
+	"cisco_nxos": "cisco_nxos", NXOS: "cisco_nxos",
+	Hillstone: Hillstone, "stoneos": Hillstone,
+	"radware": "radware", Alteon: "radware",
+	"palo_alto": "palo_alto", PANOS: "palo_alto",
+	"cisco_ios": "cisco_ios", "cisco_xe": "cisco_ios", IOS: "cisco_ios",
+}
+
+var decoders = map[string]string{
+	"h3c": Comware, "h3c_wireless": Comware, "cisco_nxos": NXOS,
+	Hillstone: Hillstone, "radware": Alteon, "palo_alto": PANOS, "cisco_ios": IOS,
+}
+
+// DriverPlatform returns the canonical net-connector transport key for a
+// supported inventory name. The stored identity keeps its original platform.
+func DriverPlatform(platform string) string {
+	return aliases[strings.ToLower(strings.TrimSpace(platform))]
 }
 
 // OutputReport summarizes one raw response. Index is its zero-based position
@@ -66,22 +78,89 @@ func Resolve(platform string, c capture.Capture) (string, bool) {
 	switch {
 	case has(c, "show port-channel summary"), has(c, "show interface transceiver details"):
 		return NXOS, true
-	case has(c, "display interface brief"), has(c, "display interface"):
+	case has(c, "display ip routing-table"), has(c, "display ip routing-table all-routes"), has(c, "display ipv6 routing-table"), has(c, "display interface brief"), has(c, "display interface"):
 		return Comware, true
 	case has(c, "show statistics-set predef_if_bw current"):
 		return Hillstone, true
-	case has(c, "/info/sys/general"), has(c, "/info/link"):
+	case has(c, "/info/l3/route/dump"), has(c, "/info/sys/general"), has(c, "/info/link"):
 		return Alteon, true
-	case has(c, "show counter interface all"), has(c, "show interface all"):
+	case has(c, "show routing fib"), has(c, "show counter interface all"), has(c, "show interface all"):
 		return PANOS, true
 	case has(c, "show etherchannel summary"), has(c, "show interfaces"):
 		return IOS, true
+	}
+	if name, ok := routePlatform(c); ok {
+		return name, true
+	}
+	return versionPlatform(c)
+}
+
+// Version-only snapshots share command spellings across several platforms.
+// Select a decoder only when the last successful reply has an OS signature.
+func versionPlatform(c capture.Capture) (string, bool) {
+	var name string
+	for _, cmd := range []string{"display version", "show version", "show system info"} {
+		out, ok := c.Output(cmd)
+		if !ok || !out.OK() {
+			continue
+		}
+		for line := range strings.SplitSeq(out.Raw, "\n") {
+			text := strings.TrimSpace(line)
+			var candidate string
+			switch {
+			case cmd == "display version" && comware.RecognizesVersion(text):
+				candidate = Comware
+			case cmd == "show version" && (strings.HasPrefix(text, "Cisco Nexus Operating System") || strings.HasPrefix(text, "NXOS: version ")):
+				candidate = NXOS
+			case cmd == "show version" && ios.RecognizesVersion(text):
+				candidate = IOS
+			case cmd == "show version" && hillstone.RecognizesVersion(text):
+				candidate = Hillstone
+			case cmd == "show system info" && strings.HasPrefix(text, "sw-version: "):
+				candidate = PANOS
+			default:
+				continue
+			}
+			if name != "" && name != candidate {
+				return "", false
+			}
+			name = candidate
+		}
+	}
+	return name, name != ""
+}
+
+// IOS, NX-OS and StoneOS share show ip route. Identify the syntax from
+// a table header; a rejected or filtered probe is insufficient.
+func routePlatform(c capture.Capture) (string, bool) {
+	for _, out := range c.Outputs {
+		if out.OK() && ios.RecognizesLookup(out.Command, out.Raw) {
+			return IOS, true
+		}
+		fields := strings.Fields(out.Command)
+		if !out.OK() || len(fields) < 3 || fields[0] != "show" || (fields[1] != "ip" && fields[1] != "ipv6") || fields[2] != "route" {
+			continue
+		}
+		if len(fields) != 3 && !(len(fields) == 5 && (fields[3] == "vrf" || fields[3] == "vrouter")) {
+			continue
+		}
+		for line := range strings.SplitSeq(out.Raw, "\n") {
+			s := strings.TrimSpace(line)
+			switch {
+			case strings.HasPrefix(s, "Routing Table for Virtual Router <") && strings.HasSuffix(s, ">"):
+				return Hillstone, true
+			case strings.HasPrefix(s, `IP Route Table for VRF "`), strings.HasPrefix(s, `IPv6 Routing Table for VRF "`):
+				return NXOS, true
+			case strings.HasPrefix(s, "Gateway of last resort is "), strings.HasPrefix(s, "IPv6 Routing Table - "):
+				return IOS, true
+			}
+		}
 	}
 	return "", false
 }
 
 func platformName(platform string) string {
-	return aliases[strings.ToLower(strings.TrimSpace(platform))]
+	return decoders[DriverPlatform(platform)]
 }
 
 func has(c capture.Capture, cmd string) bool {
@@ -151,6 +230,19 @@ func Commands(name string) []string {
 		return ios.Commands()
 	}
 	return nil
+}
+
+// DecoderCommandsFor includes historical command spellings that can be read
+// from a capture even when they are not enabled for online collection.
+func DecoderCommandsFor(platform string, dims []evidence.Dimension) []string {
+	name := platformName(platform)
+	var commands []string
+	for _, cmd := range Commands(name) {
+		if slices.ContainsFunc(feeds(name, cmd), func(dim evidence.Dimension) bool { return slices.Contains(dims, dim) }) {
+			commands = append(commands, cmd)
+		}
+	}
+	return commands
 }
 
 // feeds returns the dimensions a command of decoder name feeds.

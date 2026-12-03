@@ -37,6 +37,10 @@ func (s *Store) latestOrEmpty(ctx context.Context) (string, error) {
 // the parent is read under the same lock used by writers and retention.
 // The manifest and LATEST are the final two atomic writes.
 func (s *Store) Publish(ctx context.Context, expectedLatest string, m ledger.Manifest, devs []*swtele.Device, inputs []capture.Capture) (ledger.Manifest, error) {
+	return s.publish(ctx, expectedLatest, m, devs, func(ctx context.Context) error { return s.installInputs(ctx, inputs) })
+}
+
+func (s *Store) publish(ctx context.Context, expectedLatest string, m ledger.Manifest, devs []*swtele.Device, install func(context.Context) error) (ledger.Manifest, error) {
 	if s.readOnly {
 		return ledger.Manifest{}, os.ErrPermission
 	}
@@ -70,7 +74,7 @@ func (s *Store) Publish(ctx context.Context, expectedLatest string, m ledger.Man
 		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
 	}
 	m.Batch, m.Schema, m.At = filepath.Base(b.Root()), swtele.Schema, m.At.UTC()
-	err = s.writeBatch(ctx, b, &m, parent, devs, inputs)
+	err = s.writeBatchWith(ctx, b, &m, parent, devs, install)
 	if err == nil {
 		receipt, writeErr := s.root.Write(ctx, "ledger/LATEST", []byte(m.Batch+"\n"))
 		if receipt.Committed && writeErr != nil {
@@ -94,6 +98,10 @@ func (s *Store) Publish(ctx context.Context, expectedLatest string, m ledger.Man
 }
 
 func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manifest, parent ledger.Manifest, devs []*swtele.Device, inputs []capture.Capture) error {
+	return s.writeBatchWith(ctx, b, m, parent, devs, func(ctx context.Context) error { return s.installInputs(ctx, inputs) })
+}
+
+func (s *Store) writeBatchWith(ctx context.Context, b *nstore.Store, m *ledger.Manifest, parent ledger.Manifest, devs []*swtele.Device, install func(context.Context) error) error {
 	if _, err := disk.WriteFile(ctx, filepath.Join(s.inputDir(), "batch"), []byte(m.Batch)); err != nil {
 		return err
 	}
@@ -122,7 +130,7 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 	m.Devices = slices.Sorted(maps.Keys(changed))
 	m.Receipts = slices.Clone(m.Receipts)
 	for i, rc := range m.Receipts {
-		if rc.Source == cache.SourceCollected {
+		if rc.Source == cache.SourceCollected || rc.Source == cache.SourceReused && changed[rc.Device.Mgmt.String()] {
 			m.Receipts[i].Stored = changed[rc.Device.Mgmt.String()]
 		}
 	}
@@ -151,7 +159,7 @@ func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manif
 	if err := writeMetricFiles(ctx, b, "", snap); err != nil {
 		return err
 	}
-	if err := s.installInputs(ctx, inputs); err != nil {
+	if err := install(ctx); err != nil {
 		return err
 	}
 	return writeManifest(ctx, b, m)

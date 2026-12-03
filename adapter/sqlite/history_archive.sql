@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS history_schema (version INTEGER PRIMARY KEY);
-INSERT OR IGNORE INTO history_schema VALUES (4);
+INSERT OR IGNORE INTO history_schema VALUES (5);
 CREATE TABLE IF NOT EXISTS hist_batch (
   batch TEXT PRIMARY KEY, at INTEGER NOT NULL, detail INTEGER NOT NULL,
   manifest BLOB, receipts BLOB
@@ -71,3 +71,22 @@ CREATE INDEX IF NOT EXISTS hist_endpoint_batch ON hist_endpoint(batch);
 CREATE TABLE IF NOT EXISTS hist_endpoint_revision (
   batch TEXT PRIMARY KEY REFERENCES hist_batch, revision INTEGER NOT NULL
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS hist_route_model (
+  device TEXT PRIMARY KEY REFERENCES hist_device(id) ON DELETE CASCADE,
+  facts BLOB NOT NULL, digest TEXT NOT NULL, forwarding TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS hist_route_set (id TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS hist_route_table (
+  device TEXT NOT NULL REFERENCES hist_route_model(device) ON DELETE CASCADE,
+  vrf TEXT NOT NULL, family TEXT NOT NULL, sampled INTEGER, coverage TEXT NOT NULL, source TEXT NOT NULL,
+  routes TEXT NOT NULL REFERENCES hist_route_set(id),
+  PRIMARY KEY(device,vrf,family)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS hist_route_table_set ON hist_route_table(routes);
+CREATE TABLE IF NOT EXISTS hist_route_entry (
+  routes TEXT NOT NULL REFERENCES hist_route_set(id) ON DELETE CASCADE,
+  bits INTEGER NOT NULL, network TEXT NOT NULL, ordinal INTEGER NOT NULL, payload BLOB NOT NULL, digest TEXT NOT NULL,
+  PRIMARY KEY(routes,bits,network,ordinal)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS hist_route_subnet ON hist_route_entry(routes,network,bits,ordinal);

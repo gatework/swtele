@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -26,7 +27,11 @@ const maxRefresh = 50
 // the dimensions it reads, and the devices beyond the selection its
 // answer depends on.
 type refreshSpec struct {
+	routeFamily     string
+	routeTarget     netip.Prefix
+	routeVRF        string
 	inventoryAssets bool
+	versionDetails  bool
 	dims            []evidence.Dimension
 	related         func(s *session, args []string) []*swtele.Device
 	collect         bool
@@ -42,8 +47,8 @@ var (
 	dimsOptics   = []evidence.Dimension{swtele.DimInterfaces, swtele.DimOptics, swtele.DimOpticsInv}
 	dimsTopology = []evidence.Dimension{swtele.DimInterfaces, swtele.DimNeighbors, swtele.DimAggregates, swtele.DimStack, swtele.DimAddresses}
 	dimsLocate   = []evidence.Dimension{swtele.DimInterfaces, swtele.DimNeighbors, swtele.DimAggregates, swtele.DimARP, swtele.DimMAC, swtele.DimAddresses}
-	dimsPath     = slices.Concat(dimsLocate, []evidence.Dimension{swtele.DimCounters, swtele.DimOptics})
-	dimsSystem   = []evidence.Dimension{swtele.DimSystem}
+	dimsRoute    = slices.Concat(dimsLocate, []evidence.Dimension{swtele.DimForwarding})
+	dimsPath     = slices.Concat(dimsLocate, []evidence.Dimension{swtele.DimForwarding, swtele.DimCounters, swtele.DimOptics})
 	dimsCapacity = []evidence.Dimension{swtele.DimInterfaces, swtele.DimRates, swtele.DimFlap}
 	dimsFlap     = []evidence.Dimension{swtele.DimInterfaces, swtele.DimFlap, swtele.DimLogs, swtele.DimCounters}
 	dimsHealth   = []evidence.Dimension{swtele.DimSystem, swtele.DimCPU, swtele.DimMemory, swtele.DimEnvironment, swtele.DimStack, swtele.DimMAD, swtele.DimAggregates, swtele.DimOSPF, swtele.DimBGP, swtele.DimSTP, swtele.DimInterfaces}
@@ -180,6 +185,9 @@ func (a *app) collectSession(cmd *cobra.Command, s *session, sel selection, sp *
 func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, dims []evidence.Dimension, age time.Duration, configs string, withPrev bool) (*session, error) {
 	ctx := cmd.Context()
 	app := s.r.App
+	if sp := a.refresh[cmd]; sp != nil && sp.routeFamily != "" {
+		app = s.r.RouteCollectionApp()
+	}
 	if app.Refresher == nil {
 		return nil, invalid("采集需要 inventory 设备清单和设备凭据")
 	}
@@ -215,7 +223,8 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	if err != nil && res.Batch != "" {
 		return nil, a.publishedError(err, nil, &res)
 	}
-	if err != nil && len(res.Current) == 0 {
+	detail := a.refresh[cmd] != nil && a.refresh[cmd].versionDetails
+	if err != nil && len(res.Current) == 0 && !(detail && len(res.Receipts) > 0) {
 		return nil, err
 	}
 	if err != nil && res.Batch == "" {
@@ -231,7 +240,11 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	for _, rc := range res.Receipts {
 		a.freshness.Devices = append(a.freshness.Devices, cache.Freshness{Device: rc.Device, Receipt: &rc, Failure: rc.Failure})
 	}
-	s.setView(v.ForDevices(res.Current, s.r.Inventory.All()))
+	current := res.Current
+	if detail {
+		current = inventoryAssets(current, a.freshness.Devices, true, false)
+	}
+	s.setView(v.ForDevices(current, s.r.Inventory.All()))
 	s.devs = s.v.Ledger.Devices()
 	return s, nil
 }

@@ -59,6 +59,10 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep(cmdPortChannel, decodePortChannel, swtele.DimAggregates),
 	clidoc.NewStep(cmdResources, decodeResources, swtele.DimCPU, swtele.DimMemory),
 	clidoc.NewStep(cmdEnvironment, decodeEnvironment, swtele.DimEnvironment),
+	clidoc.NewStep("show ip route", decodeRoutes, swtele.DimForwarding),
+	clidoc.NewStep("show ipv6 route", decodeRoutes, swtele.DimForwarding),
+	clidoc.NewStep("show ip route vrf all", decodeRoutes, swtele.DimForwarding),
+	clidoc.NewStep("show ipv6 route vrf all", decodeRoutes, swtele.DimForwarding),
 	clidoc.NewStep(cmdOSPF, decodeOSPF, swtele.DimOSPF),
 	clidoc.NewStep(cmdBGP, decodeBGP, swtele.DimBGP),
 	clidoc.NewStep(cmdARP, decodeARP, swtele.DimARP),
@@ -66,6 +70,12 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep(cmdLog, decodeLog, swtele.DimLogs),
 	clidoc.NewStep(cmdLLDP, decodeLLDP, swtele.DimNeighbors),
 	clidoc.NewStep(cmdCDP, decodeCDP, swtele.DimNeighbors),
+	clidoc.NewStep("show clock", decodeClock, swtele.DimClock),
+	clidoc.NewStep("show ntp peer-status", decodeNTP, swtele.DimNTP),
+	clidoc.NewStep("show ipv6 route summary vrf all", decodeRouteSummary, swtele.DimRouteSummary),
+	clidoc.NewStep("show ip route summary vrf all", decodeRouteSummary, swtele.DimRouteSummary),
+	clidoc.NewStep("show vrf", decodeVRFs, swtele.DimVRFs),
+	clidoc.NewStep("show ip route 0.0.0.0/0 vrf all", decodeDefaultPrefix, swtele.DimRoutePrefixes),
 }
 
 // Options tune decoding.
@@ -78,10 +88,7 @@ type Options struct {
 
 // Decode builds the device model from the outputs of one capture.
 func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options) (*swtele.Device, error) {
-	loc := o.Location
-	if loc == nil {
-		loc = time.UTC
-	}
+	loc := clidoc.DeviceLocation(o.Location)
 	dev := swtele.New(id, c.RecordedAt())
 	newState := func(d *swtele.Device) *state { return &state{dev: d, loc: loc} }
 	if err := clidoc.Run(ctx, dev, c, steps, newState, o.OnOutput); err != nil {

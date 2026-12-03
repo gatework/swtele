@@ -261,14 +261,26 @@ func members(a *swtele.Aggregate, text string) {
 var (
 	ospfProcess = regexp.MustCompile(`^\s*OSPF Process ID (\S+) VRF (\S+)`)
 	ospfRow     = regexp.MustCompile(`^\s*(\d+\.\d+\.\d+\.\d+)\s+(\d+)\s+(\S+/\s*\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$`)
-	ospfInfo    = regexp.MustCompile(`^\s*(?:Total number of neighbors|Neighbor ID\s+Pri)`)
 )
 
 func decodeOSPF(doc *clidoc.Doc, st *state) {
+	pre, blocks := doc.Blocks(ospfProcess.MatchString)
+	decodeOSPFSection(doc, st, pre)
+	for _, lines := range blocks {
+		decodeOSPFSection(doc, st, lines)
+	}
+}
+
+func decodeOSPFSection(doc *clidoc.Doc, st *state, lines []parse.Line) {
 	process, vrf := "", ""
-	for _, l := range doc.Lines {
+	start := len(st.dev.L3.Peers)
+	hasCount := false
+	for _, l := range lines {
 		switch {
-		case blank(l.Text), ospfInfo.MatchString(l.Text):
+		case blank(l.Text), strings.HasPrefix(strings.TrimSpace(l.Text), "Neighbor ID"):
+		case strings.HasPrefix(strings.TrimSpace(l.Text), "Total number of neighbors:"):
+			hasCount = true
+			continue
 		case ospfProcess.MatchString(l.Text):
 			m := ospfProcess.FindStringSubmatch(l.Text)
 			process, vrf = m[1], m[2]
@@ -278,26 +290,51 @@ func decodeOSPF(doc *clidoc.Doc, st *state) {
 			p := swtele.Peer{Proto: swtele.ProtoOSPF, Process: process, VRF: vrf, RouterID: m[1], State: state,
 				Up: clidoc.Duration(m[4]), Interface: longName(m[6])}
 			p.Address, _ = netip.ParseAddr(m[5])
-			s := strings.ToUpper(state)
-			p.Established = strings.HasPrefix(s, "FULL") || s == "2WAY/DROTHER"
+			rid, _ := netip.ParseAddr(p.RouterID)
+			if !rid.Is4() || !p.Address.Is4() {
+				continue
+			}
+			p.Established = clidoc.OSPFEstablished(state)
 			st.dev.L3.Peers = append(st.dev.L3.Peers, p)
 		default:
 			continue
 		}
 		doc.Mark(l)
 	}
+	doc.CheckSectionCount(lines, "Total number of neighbors", len(st.dev.L3.Peers)-start)
+	if process != "" {
+		st.dev.L3.PeerTables = append(st.dev.L3.PeerTables, swtele.PeerTable{Proto: swtele.ProtoOSPF, VRF: vrf, Process: process, Family: "ipv4"})
+		if !hasCount && len(st.dev.L3.Peers) == start {
+			doc.Issue(clidoc.IssueEmptyBody, &lines[0])
+		}
+	}
 }
 
 var (
-	bgpVRF  = regexp.MustCompile(`^BGP summary information for VRF (\S+), address family (.+)$`)
-	bgpHead = regexp.MustCompile(`^Neighbor\s+V\s+AS\s+MsgRcvd`)
-	bgpRow  = regexp.MustCompile(`^(\S+)\s+4\s+(\S+)\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+(\S+)\s+(\S+)\s*$`)
-	bgpInfo = regexp.MustCompile(`^(?:BGP router identifier|BGP table version|\d+ network entries|BGP attribute entries|BGP community entries|\d+ received paths|\d+ identical|Neighbor\s+T\s+AS|Dampening|History paths|BGP AS path|.*\s+(?:I|E)\s+\d+\s+\d+\s+\d+)`)
+	bgpVRF   = regexp.MustCompile(`^BGP summary information for VRF (\S+), address family (.+)$`)
+	bgpHead  = regexp.MustCompile(`^Neighbor\s+V\s+AS\s+MsgRcvd`)
+	bgpRow   = regexp.MustCompile(`^(\S+)\s+4\s+(\S+)\s+\d+\s+\d+\s+\d+\s+\d+\s+\d+\s+(\S+)\s+(\S+(?: \(\S+\))?)\s*$`)
+	bgpCount = regexp.MustCompile(`^BGP table version is .* config peers (\d+), capable peers (\d+)`)
+	bgpInfo  = regexp.MustCompile(`^(?:BGP router identifier|BGP table version|\d+ network entries|BGP attribute entries|BGP community entries|\d+ received paths|\d+ identical|Neighbor\s+T\s+AS|Dampening|History paths|BGP AS path|.*\s+(?:I|E)\s+\d+\s+\d+\s+\d+)`)
 )
 
 func decodeBGP(doc *clidoc.Doc, st *state) {
+	pre, blocks := doc.Blocks(bgpVRF.MatchString)
+	start := len(st.dev.L3.PeerTables)
+	decodeBGPSection(doc, st, pre)
+	for _, lines := range blocks {
+		decodeBGPSection(doc, st, lines)
+	}
+	if len(blocks) > 0 && start == len(st.dev.L3.PeerTables) {
+		doc.Issue(clidoc.IssueEmptyBody, nil)
+	}
+}
+
+func decodeBGPSection(doc *clidoc.Doc, st *state, lines []parse.Line) {
 	vrf, family, inTable := "", "", false
-	for _, l := range doc.Lines {
+	start := len(st.dev.L3.Peers)
+	var configured, capable swtele.Opt[int]
+	for _, l := range lines {
 		text := l.Text
 		switch {
 		case blank(text):
@@ -305,6 +342,9 @@ func decodeBGP(doc *clidoc.Doc, st *state) {
 		case bgpVRF.MatchString(text):
 			m := bgpVRF.FindStringSubmatch(text)
 			vrf, family = m[1], strings.ToLower(m[2])
+		case bgpCount.MatchString(text):
+			m := bgpCount.FindStringSubmatch(text)
+			configured, capable = clidoc.Int(m[1]), clidoc.Int(m[2])
 		case bgpHead.MatchString(text):
 			inTable = true
 		case inTable && bgpRow.MatchString(text):
@@ -325,6 +365,15 @@ func decodeBGP(doc *clidoc.Doc, st *state) {
 			continue
 		}
 		doc.Mark(l)
+	}
+	// "all summary" also prints bare headings for inactive address families.
+	// The active table can omit configured peers which did not negotiate this AF.
+	count := len(st.dev.L3.Peers) - start
+	if vrf != "" && (configured.OK || count > 0) {
+		st.dev.L3.PeerTables = append(st.dev.L3.PeerTables, swtele.PeerTable{Proto: swtele.ProtoBGP, VRF: vrf, Family: family})
+		if configured.OK && (count > configured.V || capable.OK && count < capable.V) {
+			doc.Issue(clidoc.IssueMismatch, &lines[0])
+		}
 	}
 }
 

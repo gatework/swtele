@@ -19,7 +19,7 @@ import (
 	"github.com/gatework/swtele/overlay"
 )
 
-func addFabric(ctx context.Context, s *overlay.Snapshot, c capture.Capture) {
+func addFabric(ctx context.Context, s *overlay.Snapshot, c capture.Capture) *device.Config {
 	sw := device.Switch{Identity: device.Identity{Mgmt: c.Host}}
 	ev := map[evidence.Dimension]overlay.Evidence{}
 	for _, p := range nxos.Probes() {
@@ -45,6 +45,10 @@ func addFabric(ctx context.Context, s *overlay.Snapshot, c capture.Capture) {
 		s.Evidence = append(s.Evidence, e)
 	}
 	projectFabric(s, &sw, ev)
+	if ev[device.DimConfig].Status.Complete() {
+		return sw.Config
+	}
+	return nil
 }
 
 func projectFabric(s *overlay.Snapshot, sw *device.Switch, ev map[evidence.Dimension]overlay.Evidence) {

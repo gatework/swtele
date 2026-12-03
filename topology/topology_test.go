@@ -32,7 +32,8 @@ func TestDuplicateAdvertisements(t *testing.T) {
 	}
 	mg.Neighbors = []swtele.Neighbor{{LocalPort: "GigabitEthernet1/0/1", System: "leaf", Port: "mgmt0", Protocol: "lldp"}}
 	g := topology.Build(ledger.New("t", time.Unix(0, 0), []*swtele.Device{leaf, mg}))
-	if len(g.Links) != 1 || g.Links[0].State != topology.Confirmed {
+	if len(g.Links) != 1 || g.Links[0].State != topology.Confirmed ||
+		len(g.Links[0].Neighbor.ObservedProtocols()) != 2 || len(g.Links[0].Reversed().Neighbor.ObservedProtocols()) != 1 {
 		t.Fatalf("links %+v", g.Links)
 	}
 

@@ -105,6 +105,7 @@ func expireDetails(ctx context.Context, tx *sql.Tx, detail int64) error {
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM hist_device WHERE NOT EXISTS(SELECT 1 FROM hist_member WHERE device=hist_device.id);
+DELETE FROM hist_route_set WHERE NOT EXISTS(SELECT 1 FROM hist_route_table WHERE routes=hist_route_set.id);
 DELETE FROM hist_table WHERE NOT EXISTS(SELECT 1 FROM hist_member WHERE arp=hist_table.id) AND NOT EXISTS(SELECT 1 FROM hist_member WHERE fdb=hist_table.id)`); err != nil {
 		return storageError("release unreferenced tables", err)
 	}

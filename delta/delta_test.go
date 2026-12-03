@@ -109,3 +109,22 @@ func TestPortAliasesAcrossBatches(t *testing.T) {
 		t.Fatalf("port alias drift: %+v", c)
 	}
 }
+
+func TestPeerDeltaRequiresSameVRFAndFamily(t *testing.T) {
+	t.Parallel()
+	a, b := dev("192.0.2.1", true, "", false), dev("192.0.2.1", true, "", false)
+	for _, d := range []*swtele.Device{a, b} {
+		d.Observe(swtele.DimBGP, evidence.StatusComplete)
+	}
+	a.L3.Peers = []swtele.Peer{{Proto: swtele.ProtoBGP, VRF: "blue", Family: "ipv6", Address: netip.MustParseAddr("2001:db8::1"), State: "Established"}}
+	a.L3.PeerTables = []swtele.PeerTable{{Proto: swtele.ProtoBGP, VRF: "blue", Family: "ipv6"}}
+	for _, tc := range []struct {
+		vrf, family string
+		want        int
+	}{{"blue", "ipv4", 0}, {"red", "ipv6", 0}, {"blue", "ipv6", 1}} {
+		b.L3.PeerTables = []swtele.PeerTable{{Proto: swtele.ProtoBGP, VRF: tc.vrf, Family: tc.family}}
+		if len(delta.Device(a, b)) != tc.want || len(delta.Device(b, a)) != tc.want {
+			t.Errorf("unexpected changes for %s/%s", tc.vrf, tc.family)
+		}
+	}
+}

@@ -128,9 +128,13 @@ func (w *routingWalk) follow(key routeKey, win sampleWindow, steps []RouteStep) 
 		w.finish(key, steps, "转发表采样时间未知或超出关联窗口", false)
 		return
 	}
-	entries, source := bestRoutes(tab, key.ip)
+	entries, source := tab.LongestMatch(key.ip)
 	if len(entries) == 0 {
 		w.finish(key, steps, "完整转发表中没有匹配的可用路由", false)
+		return
+	}
+	if swtele.RouteSelection(entries) != "" {
+		w.finish(key, steps, "该前缀只有候选路由，缺少设备选路结果", false)
 		return
 	}
 	for _, e := range entries {
@@ -151,46 +155,17 @@ func (w *routingWalk) expired(win sampleWindow) bool {
 }
 
 func tableFor(d *swtele.Device, vrf string) *swtele.ForwardingTable {
-	for i := range d.L3.Forwarding {
-		t := &d.L3.Forwarding[i]
-		if routingVRF(t.VRF) == vrf && t.Family == "ipv4" {
-			return t
-		}
-	}
-	return nil
-}
-
-// When this table records installed state, only installed entries are
-// eligible. A RIB-only table retains its own selected-route provenance.
-func bestRoutes(t *swtele.ForwardingTable, target netip.Addr) ([]swtele.ForwardingEntry, string) {
-	fib := slices.ContainsFunc(t.Entries, func(e swtele.ForwardingEntry) bool { return e.Installed.OK })
-	source := "rib"
-	if fib {
-		source = "fib"
-	}
-	bits := -1
-	var best []swtele.ForwardingEntry
-	for _, e := range t.Entries {
-		eligible := e.Selected.Or(false)
-		if fib {
-			eligible = e.Installed.Or(false)
-		}
-		if !eligible || !e.Prefix.Contains(target) || e.Prefix.Bits() < bits {
-			continue
-		}
-		if e.Prefix.Bits() > bits {
-			bits = e.Prefix.Bits()
-			best = best[:0]
-		}
-		best = append(best, e)
-	}
-	return best, source
+	return d.L3.Table(vrf, "ipv4")
 }
 
 func (w *routingWalk) advance(key routeKey, win sampleWindow, steps []RouteStep, n swtele.NextHop) {
 	vrf := routingVRF(cmp.Or(n.VRF, key.vrf))
 	key.vrf = vrf
 	switch n.Action {
+	case "broadcast":
+		w.finish(key, steps, "命中广播路由，无法确定单播路径", false)
+	case "encap":
+		w.finish(key, steps, "命中 VXLAN 封装下一跳，缺少隧道转发证据", false)
 	case "discard":
 		w.finish(key, steps, "命中丢弃路由", false)
 	case "lookup":

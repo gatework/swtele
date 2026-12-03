@@ -17,8 +17,15 @@ var (
 	verHost     = regexp.MustCompile(`^\s*Device\s+name:\s+(\S+)`)
 	verUptime   = regexp.MustCompile(`^\s*Kernel\s+uptime\s+is\s+(.+)$`)
 	verSerial   = regexp.MustCompile(`^\s*Processor\s+Board\s+ID\s+(\S+)`)
-	verInfo     = regexp.MustCompile(`^\s*(?:Cisco Nexus Operating System\b|TAC support:|Copyright\b|Software$|Hardware$|BIOS:|(?:BIOS|NXOS|system) (?:image file|compile time):?|bootflash:|Last reset\b|Reason:|System version:|Service:|plugin[s]?:)`)
+	verInfo     = regexp.MustCompile(`^\s*(?:Cisco Nexus Operating System\b|TAC support:|Copyright\b|Software$|Hardware$|BIOS:|(?:BIOS|NXOS|system) (?:image file|compile time):?|bootflash:|Last reset\b|Reason:|System version:|Service:|[Pp]lugins?:?$)`)
 )
+
+// Fixed notice lines and hardware headers found alongside NX-OS identity.
+var verNotice = regexp.MustCompile(`(?i)^\s*(?:All rights reserved\b|The copyrights to certain\b|owned by other third\b` +
+	`|licenses, such as open\b|otherwise stated, there is\b|limited to warranties of\b` +
+	`|Certain components of this\b|(?:the GNU|GNU|Lesser) General Public License\b` +
+	`|A copy of each\b|https?://(?:www\.)?(?:opensource\.org|gnu\.org)/|Intel\(R\) .*\bmemory\b` +
+	`|Core Plugin(?:,|$)|Active Package\(s\):|Host NXOS:|NXOS boot mode:)`)
 
 func decodeVersion(doc *clidoc.Doc, st *state) {
 	f := doc.VersionFacts("cisco_nxos")
@@ -41,6 +48,7 @@ func decodeVersion(doc *clidoc.Doc, st *state) {
 		}
 		doc.Mark(l)
 	}
+	doc.MarkMatching(verNotice)
 	doc.RecordVersion(&st.dev.System, f)
 }
 

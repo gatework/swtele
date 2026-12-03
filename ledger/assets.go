@@ -13,20 +13,22 @@ import (
 // AssetObservation retains the identity and the measured inventory at a particular batch.
 // An empty component list has meaning only with its coverage and sample time.
 type AssetObservation struct {
-	Batch          string          `json:"batch"`
-	At             time.Time       `json:"at"`
-	Snapshot       string          `json:"snapshot,omitempty"`
-	Device         device.Device   `json:"device"`
-	Status         string          `json:"status"`
-	Observed       time.Time       `json:"observed_at,omitzero"`
-	SystemAt       time.Time       `json:"system_at,omitzero"`
-	OpticsAt       time.Time       `json:"optics_at,omitzero"`
-	SystemCoverage evidence.Status `json:"system_coverage,omitempty"`
-	OpticsCoverage evidence.Status `json:"optics_coverage,omitempty"`
-	Model          string          `json:"model,omitempty"`
-	Version        string          `json:"version,omitempty"`
-	Serial         string          `json:"serial,omitempty"`
-	Optics         []AssetOptic    `json:"optics,omitempty"`
+	Batch           string          `json:"batch"`
+	At              time.Time       `json:"at"`
+	Snapshot        string          `json:"snapshot,omitempty"`
+	Device          device.Device   `json:"device"`
+	Status          string          `json:"status"`
+	Observed        time.Time       `json:"observed_at,omitzero"`
+	SystemAt        time.Time       `json:"system_at,omitzero"`
+	VersionAt       time.Time       `json:"version_at,omitzero"`
+	OpticsAt        time.Time       `json:"optics_at,omitzero"`
+	SystemCoverage  evidence.Status `json:"system_coverage,omitempty"`
+	VersionCoverage evidence.Status `json:"version_coverage,omitempty"`
+	OpticsCoverage  evidence.Status `json:"optics_coverage,omitempty"`
+	Model           string          `json:"model,omitempty"`
+	Version         string          `json:"version,omitempty"`
+	Serial          string          `json:"serial,omitempty"`
+	Optics          []AssetOptic    `json:"optics,omitempty"`
 }
 
 // AssetOptic identifies one observed pluggable unit at its port.
@@ -37,10 +39,14 @@ type AssetOptic struct {
 
 func assetRow(m Manifest, r Round, d *swtele.Device) AssetObservation {
 	row := AssetObservation{Batch: m.Batch, At: m.At, Snapshot: m.SnapshotID, Device: d.Identity,
-		SystemCoverage: r.Status(d, swtele.DimSystem), OpticsCoverage: r.Status(d, swtele.DimOpticsInv)}
+		SystemCoverage: r.Status(d, swtele.DimSystem), OpticsCoverage: r.Status(d, swtele.DimOpticsInv),
+		VersionCoverage: r.Status(d, swtele.DimVersion)}
+	if row.VersionCoverage.Usable() {
+		row.Version, row.VersionAt = d.RunningVersion(), d.CollectedAt(swtele.DimVersion)
+	}
 	if row.SystemCoverage.Usable() {
 		row.SystemAt = d.CollectedAt(swtele.DimSystem)
-		row.Version, row.Serial = d.System.Version, d.System.Serial
+		row.Serial = d.System.Serial
 		if d.System.ModelFrom != "neighbor" {
 			row.Model = d.System.Model
 		}
@@ -54,13 +60,17 @@ func assetRow(m Manifest, r Round, d *swtele.Device) AssetObservation {
 		}
 	}
 	row.Observed = row.SystemAt
+	if row.VersionAt.After(row.Observed) {
+		row.Observed = row.VersionAt
+	}
 	if row.OpticsAt.After(row.Observed) {
 		row.Observed = row.OpticsAt
 	}
 	switch {
-	case !row.SystemCoverage.Usable() && !row.OpticsCoverage.Usable():
+	case !row.SystemCoverage.Usable() && !row.VersionCoverage.Usable() && !row.OpticsCoverage.Usable():
 		row.Status = "unobserved"
-	case slices.Contains(m.Partial, d.Identity.Mgmt.String()) || row.SystemCoverage == evidence.StatusPartial || row.OpticsCoverage == evidence.StatusPartial:
+	case slices.Contains(m.Partial, d.Identity.Mgmt.String()) || row.SystemCoverage == evidence.StatusPartial ||
+		row.VersionCoverage == evidence.StatusPartial || row.OpticsCoverage == evidence.StatusPartial:
 		row.Status = "partial"
 	default:
 		row.Status = "observed"

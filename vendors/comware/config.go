@@ -31,9 +31,6 @@ func Overlay(ctx context.Context, dev *swtele.Device, text string, at time.Time)
 		globalLine(c, n)
 	}
 	dev.Config = c
-	if dev.System.Version == "" {
-		dev.System.Version = c.Version
-	}
 	dev.Observe(swtele.DimConfig, evidence.StatusComplete)
 	return nil
 }

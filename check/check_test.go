@@ -304,3 +304,21 @@ func TestPeerEvidence(t *testing.T) {
 		t.Fatalf("peer reported lost without a later observation: %v", got)
 	}
 }
+
+func TestPeerLostRequiresSameAddressFamily(t *testing.T) {
+	t.Parallel()
+	now, prev := dev(time.Unix(9000, 0)), dev(time.Unix(7200, 0))
+	for _, d := range []*swtele.Device{now, prev} {
+		d.Observe(swtele.DimBGP, evidence.StatusComplete)
+		d.Collect(swtele.DimBGP, d.Observed)
+	}
+	prev.L3.Peers = []swtele.Peer{{Proto: swtele.ProtoBGP, Family: "ipv6", Address: netip.MustParseAddr("2001:db8::1")}}
+	now.L3.PeerTables = []swtele.PeerTable{{Proto: swtele.ProtoBGP, Family: "ipv4"}}
+	if n := run(t, now, prev)["routing.peer_lost"]; n != 0 {
+		t.Fatalf("IPv4 summary reported %d lost IPv6 peers", n)
+	}
+	now.L3.PeerTables[0].Family = "ipv6"
+	if n := run(t, now, prev)["routing.peer_lost"]; n != 1 {
+		t.Fatalf("observed empty IPv6 summary reported %d lost peers", n)
+	}
+}

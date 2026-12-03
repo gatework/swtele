@@ -503,8 +503,15 @@ func (g *Graph) add(d *swtele.Device, n swtele.Neighbor, remote *swtele.Device, 
 		// A direct advertisement takes precedence over a relayed one.
 		// Of equivalent records keep the one with an advertised PVID.
 		prev := g.Links[i]
-		if prev.State == Shared && !shared || prev.State == link.State && !prev.Neighbor.PVID.OK && n.PVID.OK {
+		if prev.State == Shared && !shared {
 			g.Links[i] = link
+		} else if prev.State == link.State {
+			if !prev.Neighbor.PVID.OK && n.PVID.OK {
+				link.Neighbor = link.Neighbor.WithProtocolsOf(prev.Neighbor)
+				g.Links[i] = link
+			} else {
+				g.Links[i].Neighbor = prev.Neighbor.WithProtocolsOf(n)
+			}
 		}
 		return
 	}

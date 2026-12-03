@@ -1,5 +1,14 @@
 # Changelog
 
+## 未发布
+
+## v0.15.0（2026-12-03）
+
+- 六个平台的路由表回显可直接进入采集批次。`route <IP>` 按设备和 VRF 做最长前缀匹配，保留等价下一跳、逻辑出口和可核实的物理端口。
+- `collect` 默认按平台和型号采集运行状态、设备版本、在线时间和配置备份，并调用所选设备对应的 Fabric、Wireless 采集。采集结果和 `cache status --collection` 展示每个业务查询的证据缺口。
+- `route` 等日常查询读取最近发布的批次。首次建账使用 `collect`，显式 `--offline` 可读取已有运行缓存。
+- `topology peers` 支持按 OSPF、BGP 和 VRF 查询会话、已确认链路及表覆盖情况。
+
 ## v0.14.0（2026-12-03）
 
 - `ledger build --snapshot ID --forwarding FILE` 可同时冻结 IPv4 FIB 或已选 RIB。按批次重放时核对逐设备摘要，保留 VRF、覆盖状态、原采样时间与等价下一跳。

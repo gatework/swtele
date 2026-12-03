@@ -97,10 +97,21 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep(cmdLLDPVerbose, decodeLLDPVerbose, swtele.DimNeighbors),
 	clidoc.NewStep(cmdARP, decodeARP, swtele.DimARP),
 	clidoc.NewStep(cmdMAC, decodeMAC, swtele.DimMAC),
+	clidoc.NewStep("display ipv6 routing-table", decodeIPv6Routes, swtele.DimForwarding),
+	clidoc.NewStep("display ip routing-table", decodeRoutes, swtele.DimForwarding),
+	clidoc.NewStep("display ip routing-table all-routes", decodeAllRoutes, swtele.DimForwarding),
 	clidoc.NewStep(cmdOSPF, decodeOSPF, swtele.DimOSPF),
 	clidoc.NewStep(cmdBGP, decodeBGP, swtele.DimBGP),
 	clidoc.NewStep(cmdBGPUnicast, decodeBGP, swtele.DimBGP),
 	clidoc.NewStep(cmdLog, decodeLog, swtele.DimLogs),
+	clidoc.NewStep("display clock", decodeClock, swtele.DimClock),
+	clidoc.NewStep("display ntp status", decodeNTP, swtele.DimNTP),
+	clidoc.NewStep("display ntp-service status", decodeNTP, swtele.DimNTP),
+	clidoc.NewStep("display ntp-service sessions", decodeNTPSessions, swtele.DimNTP),
+	clidoc.NewStep("display ip routing-table statistics", decodeRouteSummary, swtele.DimRouteSummary),
+	clidoc.NewStep("display ipv6 routing-table statistics", decodeRouteSummary, swtele.DimRouteSummary),
+	clidoc.NewStep("display ip vpn-instance", decodeVRFs, swtele.DimVRFs),
+	clidoc.NewStep("display ip routing-table 0.0.0.0 0", decodeDefaultPrefix, swtele.DimRoutePrefixes),
 }
 
 // Options tune decoding.
@@ -115,10 +126,7 @@ type Options struct {
 // Decode builds the device model from the outputs of one capture.
 // Commands absent from the capture leave their dimensions not requested.
 func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options) (*swtele.Device, error) {
-	loc := o.Location
-	if loc == nil {
-		loc = time.UTC
-	}
+	loc := clidoc.DeviceLocation(o.Location)
 	dev := swtele.New(id, c.RecordedAt())
 	_, hasDetail := c.Output(cmdLLDPVerbose)
 	newState := func(d *swtele.Device) *state {

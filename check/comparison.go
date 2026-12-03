@@ -46,8 +46,10 @@ func (t *Target) Comparable(f assess.Finding) bool {
 	case "routing.peer_down", "routing.peer_lost", "routing.peer_recent":
 		parts := f.Subject.Parts()
 		proto := swtele.Protocol(parts[len(parts)-1].Kind)
-		dim := (swtele.Peer{Proto: proto}).Dimension()
-		return t.complete(t.Device, dim) && (f.Rule != "routing.peer_lost" || t.Prev != nil && t.Prev.Coverage.Complete(dim) && t.Device.SampleInterval(t.Prev, dim) > 0)
+		peer := swtele.Peer{Proto: proto, VRF: findingValue(f, "vrf"), Family: findingValue(f, "family"), Process: findingValue(f, "process")}
+		dim := peer.Dimension()
+		return t.complete(t.Device, dim) && t.Device.L3.ObservedPeerTable(peer) && (f.Rule != "routing.peer_lost" ||
+			t.Prev != nil && t.Prev.Coverage.Complete(dim) && t.Prev.L3.ObservedPeerTable(peer) && t.Device.SampleInterval(t.Prev, dim) > 0)
 	case "health.cpu":
 		return slices.ContainsFunc(t.Device.System.CPU, func(c swtele.CPULoad) bool {
 			return c.Unit.String() == f.Subject.Key() && (c.Min5.OK || c.Now.OK)

@@ -45,6 +45,7 @@ func MergeCDP(dev *swtele.Device, cdp []swtele.Neighbor) {
 			continue
 		}
 		peer := &dev.Neighbors[j]
+		*peer = peer.WithProtocolsOf(n)
 		if n.Platform != "" {
 			peer.Platform = n.Platform
 		}
@@ -72,4 +73,10 @@ func sameNeighbor(a, b swtele.Neighbor) bool {
 	aShort, _, aQualified := strings.Cut(aName, ".")
 	bShort, _, bQualified := strings.Cut(bName, ".")
 	return aName == bName || aShort == bShort && (!aQualified || !bQualified)
+}
+
+// OSPFEstablished recognizes a full adjacency and a healthy two-way DROther peer.
+func OSPFEstablished(state string) bool {
+	part, role, _ := strings.Cut(strings.ToUpper(state), "/")
+	return part == "FULL" || (part == "2WAY" || part == "2-WAY") && role == "DROTHER"
 }

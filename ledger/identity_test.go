@@ -47,3 +47,23 @@ func TestRemoteRequiresConsistentUniqueIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeInventoryIndexesOnlyObservedDevices(t *testing.T) {
+	t.Parallel()
+	core := swtele.New(device.Device{Name: "core", Mgmt: netip.MustParseAddr("192.0.2.1")}, time.Time{})
+	leaf := swtele.New(device.Device{Name: "leaf", Mgmt: netip.MustParseAddr("192.0.2.2")}, time.Time{})
+	missing := device.Device{Name: "absent", Mgmt: netip.MustParseAddr("192.0.2.3")}
+	peer := swtele.Neighbor{System: "leaf", MgmtAddr: leaf.Identity.Mgmt, Platform: "Example9000"}
+	core.Neighbors = []swtele.Neighbor{peer}
+	host := netip.MustParseAddr("198.51.100.5")
+	leaf.L3.ARP = []swtele.ARPEntry{{IP: host}}
+	l := ledger.NewWithInventory("runtime", time.Time{}, []*swtele.Device{core, leaf}, []device.Device{core.Identity, leaf.Identity, missing})
+	found := l.ViewOf(leaf)
+	if found.System.Model != peer.Platform || l.Remote(peer) != found || len(l.ARP(host)) != 1 || l.ARP(host)[0].Device != found {
+		t.Fatal("model inference, neighbor and address indexes must use the same observation")
+	}
+	absent := swtele.Neighbor{System: missing.Name, MgmtAddr: missing.Mgmt}
+	if !l.KnownNeighbor(absent) || l.Remote(absent) != nil || l.Len() != 2 {
+		t.Fatal("an inventory identity without an observation must stay outside the model")
+	}
+}

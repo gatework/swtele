@@ -86,7 +86,7 @@ func TestFileRotationPreservesDetailedReplayAndAssetObservations(t *testing.T) {
 			d.L2.MACs = append(d.L2.MACs, swtele.MACEntry{MAC: rare, VLAN: 11, Port: "Gi1", Kind: swtele.MACDynamic})
 		}
 		rc := cache.Receipt{Device: d.Identity, Stored: true, Source: cache.SourceCollected}
-		for _, dim := range []evidence.Dimension{swtele.DimSystem, swtele.DimARP, swtele.DimMAC} {
+		for _, dim := range []evidence.Dimension{swtele.DimSystem, swtele.DimVersion, swtele.DimARP, swtele.DimMAC} {
 			d.Collect(dim, instant)
 			d.Observe(dim, evidence.StatusComplete)
 			rc.Dimensions = append(rc.Dimensions, cache.DimensionReceipt{Dimension: dim, Status: evidence.StatusComplete, ObservedAt: instant, Source: cache.SourceCollected})
@@ -115,7 +115,7 @@ func TestFileRotationPreservesDetailedReplayAndAssetObservations(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := v.Ledger.ByMgmt(host)
-	if v.Manifest.Batch != first.Batch || d == nil || d.System.Version != "old" || len(d.L3.ARP) != 1 || d.L3.ARP[0].VRF != "blue" || len(d.L2.MACs) != 2 || d.L2.MACs[0].MAC != hw || len(v.Manifest.Receipts) != 1 || len(v.Manifest.Receipts[0].Dimensions) != 3 {
+	if v.Manifest.Batch != first.Batch || d == nil || d.System.Version != "old" || len(d.L3.ARP) != 1 || d.L3.ARP[0].VRF != "blue" || len(d.L2.MACs) != 2 || d.L2.MACs[0].MAC != hw || len(v.Manifest.Receipts) != 1 || len(v.Manifest.Receipts[0].Dimensions) != 4 {
 		t.Fatal("lost historical device, receipts or forwarding tables")
 	}
 	mixed, _, err := sqlite.LoadAddressBatch(ctx, r.Data, first.Batch, at, []string{rare.String(), ip.String(), hw.String()})

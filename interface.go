@@ -100,6 +100,8 @@ type Interface struct {
 	Switching *Switchport `json:"switching,omitempty"`
 	Addresses []IfAddr    `json:"addresses,omitempty"`
 	VRF       string      `json:"vrf,omitempty"`
+	// VLANID is the observed VLAN bound to a routed VLAN interface.
+	VLANID Opt[int] `json:"vlan_id,omitzero"`
 	// Aggregate is the name of the aggregate this port is a member of.
 	Aggregate string       `json:"aggregate,omitempty"`
 	Counters  Counters     `json:"counters,omitzero"`

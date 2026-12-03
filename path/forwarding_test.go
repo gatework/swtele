@@ -90,6 +90,11 @@ func TestForwardingAcrossVRFs(t *testing.T) {
 	if r = trace(); r.Status != path.Partial || r.Routes[0].Steps[3].Source != "rib" {
 		t.Fatalf("RIB-only: %+v", r)
 	}
+	b.L3.Forwarding[0].Entries[0].Selected = swtele.Opt[bool]{}
+	b.L3.Forwarding[0].Entries[0].Candidate = true
+	if r = trace(); r.Status == path.Found || r.Routes[0].Delivered || !strings.Contains(r.Routes[0].Stop.Reason, "候选路由") {
+		t.Fatalf("candidate presented as observed forwarding: %+v", r)
+	}
 	b.L3.Forwarding[0].Coverage = evidence.StatusPartial
 	if r = trace(); r.Routes[0].Delivered || !strings.Contains(r.Routes[0].Stop.Reason, "覆盖不完整") {
 		t.Fatalf("partial coverage: %+v", r)

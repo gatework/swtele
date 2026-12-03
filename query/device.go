@@ -56,7 +56,7 @@ func Model(v string) Device {
 
 // Version matches the software version by substring.
 func Version(v string) Device {
-	return func(r DeviceRow) bool { return contains(r.Device.System.Version, v) }
+	return func(r DeviceRow) bool { return contains(r.Device.RunningVersion(), v) }
 }
 
 // CPU returns the highest CPU load of d (5-minute, else current).

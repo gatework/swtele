@@ -6,7 +6,6 @@ package alteon
 import (
 	"context"
 	"fmt"
-	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/facts"
 	"github.com/gatework/netops/set"
 
 	"github.com/gatework/swtele"
@@ -21,16 +21,18 @@ import (
 )
 
 type state struct {
-	dev *swtele.Device
-	loc *time.Location
+	dev       *swtele.Device
+	loc       *time.Location
+	clockZone *time.Location
 }
 
 var steps = []clidoc.Step[*state]{
-	clidoc.NewStep("/info/sys/general", decodeGeneral, swtele.DimSystem),
+	clidoc.NewVersionStep("/info/sys/general", decodeGeneral),
 	clidoc.NewStep("/info/link", decodeLink, swtele.DimInterfaces),
 	clidoc.NewStep("/info/port", decodePort, swtele.DimInterfaces),
 	clidoc.NewStep("/info/transceiver", decodeTransceiver, swtele.DimOptics, swtele.DimOpticsInv),
 	clidoc.NewStep("/info/l2/trunk", decodeTrunk, swtele.DimAggregates),
+	clidoc.NewStep("/info/l3/route/dump", decodeRoutes, swtele.DimForwarding),
 	clidoc.NewStep("/info/l3/ip", decodeIP, swtele.DimAddresses),
 	clidoc.NewStep("/stats/mp/cpu", decodeMPCPU, swtele.DimCPU),
 	clidoc.NewPrefixStep("/stats/sp", decodeSP, swtele.DimCPU, swtele.DimMemory),
@@ -50,6 +52,8 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep("/info/l3/bgp/summary", decodeDisabled, swtele.DimBGP),
 	clidoc.NewStep("/info/l3/ospf/nbr", decodeDisabled, swtele.DimOSPF),
 	clidoc.NewStep("/info/sys/log", decodeLog, swtele.DimLogs),
+	clidoc.NewStep("/info/sys/time", decodeClock, swtele.DimClock),
+	clidoc.NewStep("/stats/sys/ntp", decodeNTP, swtele.DimNTP),
 }
 
 // Options tune decoding.
@@ -60,10 +64,7 @@ type Options struct {
 
 // Decode builds the device model from the outputs of one capture.
 func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options) (*swtele.Device, error) {
-	loc := o.Location
-	if loc == nil {
-		loc = time.UTC
-	}
+	loc := clidoc.DeviceLocation(o.Location)
 	dev := swtele.New(id, c.RecordedAt())
 	newState := func(d *swtele.Device) *state { return &state{dev: d, loc: loc} }
 	if err := clidoc.Run(ctx, dev, c, steps, newState, o.OnOutput); err != nil {
@@ -99,34 +100,44 @@ func port(st *state, name string) *swtele.Interface {
 }
 
 var (
-	genModel   = regexp.MustCompile(`^(Alteon .+)$`)
-	genUp      = regexp.MustCompile(`^Switch is up (.+)\.$`)
-	genMAC     = regexp.MustCompile(`^MAC Address\s+:\s+(\S+)`)
-	genSerial  = regexp.MustCompile(`^Hardware Serial Number\s+:\s+(\S+)`)
+	genModel  = regexp.MustCompile(`^(Alteon .+)$`)
+	genUp     = regexp.MustCompile(`^Switch is up (.+)\.$`)
+	genMAC    = regexp.MustCompile(`^MAC Address\s+:\s+(\S+)`)
+	genSerial = regexp.MustCompile(`^Hardware Serial Number\s+:\s+(\S+)`)
+	genInfo   = regexp.MustCompile(`(?i)^(?:Boot (?:Version|Time)|Last (?:Boot|Apply|Save)\s*:|System (?:Name|Contact` +
+		`|Location)\s*:|System Information at\s|Time zone\s*:|Memory profile is\s|Hardware (?:DB No` +
+		`|MainBoard No\|Rev)\s*:|(?:Mode of operation|HA State|Cluster ID)\s*:|Switch has been ` +
+		`|Note - When the measured\b|the anomaly threshold at\b|temperature at\b|will be generated\.)`)
 	genVersion = regexp.MustCompile(`^Software Version (\S+)`)
 )
 
 func decodeGeneral(doc *clidoc.Doc, st *state) {
-	sys := &st.dev.System
+	var f facts.Facts
 	for _, l := range doc.Lines {
 		text := strings.TrimSpace(l.Text)
 		switch {
-		case genModel.MatchString(text) && sys.Model == "":
-			sys.Model = text
+		case genModel.MatchString(text):
+			if f.Model == "" {
+				f.Model = text
+			}
 		case genUp.MatchString(text):
-			sys.Uptime = clidoc.Duration(strings.ReplaceAll(genUp.FindStringSubmatch(text)[1], " and ", ", "))
+			f.Uptime = genUp.FindStringSubmatch(text)[1]
 		case genSerial.MatchString(text):
-			sys.Serial = genSerial.FindStringSubmatch(text)[1]
+			f.Serial = genSerial.FindStringSubmatch(text)[1]
 		case genVersion.MatchString(text):
-			sys.Version = genVersion.FindStringSubmatch(text)[1]
+			f.Version = genVersion.FindStringSubmatch(text)[1]
 		case genMAC.MatchString(text):
 			if mac, err := swtele.ParseMAC(genMAC.FindStringSubmatch(text)[1]); err == nil {
 				st.dev.Stack = stack(st)
 				st.dev.Stack.MAC = mac
 			}
+		case genInfo.MatchString(text):
+		default:
+			continue
 		}
-		doc.Mark(l) // boot, apply and note lines carry no ledger value
+		doc.Mark(l)
 	}
+	doc.RecordVersion(&st.dev.System, f)
 }
 
 func stack(st *state) *swtele.Stack {
@@ -246,17 +257,14 @@ func decodeIP(doc *clidoc.Doc, st *state) {
 			if m[5] == "up" {
 				i.Oper, i.Admin = swtele.StateUp, swtele.StateUp
 			}
-			addr, err1 := netip.ParseAddr(m[2])
-			mask, err2 := netip.ParseAddr(m[3])
-			if err1 == nil && err2 == nil {
-				bits := 0
-				for _, b := range mask.As4() {
-					for ; b&0x80 != 0; b <<= 1 {
-						bits++
-					}
-				}
-				i.Addresses = append(i.Addresses, swtele.IfAddr{Prefix: netip.PrefixFrom(addr, bits), Primary: true})
+			prefix, ok := ipv4Prefix(m[2], m[3])
+			vlan := clidoc.Int(m[4]).Or(0)
+			if !ok || vlan < 1 || vlan > 4094 {
+				doc.Issue(clidoc.IssueValue, &l)
+				break
 			}
+			i.Addresses = append(i.Addresses, swtele.IfAddr{Prefix: prefix, Primary: true})
+			i.VLANID = swtele.Some(vlan)
 		default:
 			continue
 		}

@@ -16,6 +16,7 @@ import (
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/lifecycle"
 	"github.com/gatework/netops/report"
 
 	"github.com/gatework/swtele"
@@ -29,8 +30,9 @@ func (a *app) assetsCmd() *cobra.Command {
 			"  swtele assets software site=hq        # 软件版本分布（配置 lifecycle 后含合规）\n" +
 			"  swtele assets hardware --format csv   # 型号分布",
 	}
-	software := a.refreshable(a.assetSoftwareCmd(), dimsSystem, nil)
+	software := a.refreshable(a.assetSoftwareCmd(), []evidence.Dimension{swtele.DimVersion}, nil)
 	hardware := a.refreshable(a.assetHardwareCmd(), []evidence.Dimension{swtele.DimSystem, swtele.DimNeighbors}, nil)
+	software.Flags().BoolVar(&a.refresh[software].versionDetails, "detail", false, "逐台显示运行版本、在线时长与观测状态")
 	a.refresh[software].inventoryAssets = true
 	a.refresh[hardware].inventoryAssets = true
 	cmd.AddCommand(a.assetHistoryCmd(), a.refreshable(a.assetOpticsCmd(), dimsOptics, nil), software, hardware)
@@ -39,18 +41,22 @@ func (a *app) assetsCmd() *cobra.Command {
 
 // inventoryAssets includes the inventory identity when the platform has no probe for the asset dimension.
 // Only the local asset report sees these rows. The receipts retain their original failures.
-func inventoryAssets(observed []*swtele.Device, receipts []cache.Freshness) []*swtele.Device {
-	if len(observed) == len(receipts) {
-		return observed
-	}
+func inventoryAssets(observed []*swtele.Device, receipts []cache.Freshness, versionDetails, offline bool) []*swtele.Device {
 	seen := make(map[netip.Addr]bool, len(observed))
 	for _, d := range observed {
 		seen[d.Identity.Mgmt] = true
 	}
 	for _, r := range receipts {
-		if !seen[r.Device.Mgmt] && r.Failure == failure.CodeUnsupported {
-			observed = append(observed, swtele.New(r.Device, time.Time{}))
+		if seen[r.Device.Mgmt] || (!versionDetails && r.Failure != failure.CodeUnsupported) {
+			continue
 		}
+		d := swtele.New(r.Device, time.Time{})
+		if versionDetails {
+			status, at := versionGap(r, offline)
+			d.Collect(swtele.DimVersion, at)
+			d.Observe(swtele.DimVersion, status)
+		}
+		observed = append(observed, d)
 	}
 	return observed
 }
@@ -137,23 +143,22 @@ func (a *app) assetSoftwareCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			verdicts := map[*swtele.Device]string{}
+			var verdicts map[*swtele.Device]lifecycle.Verdict
 			if lp := s.r.Lifecycle; lp != nil {
-				for d, v := range s.v.Lifecycle(*lp, s.devs) {
-					verdicts[d] = lifecycleText[v.Status]
-					if v.Compliant() {
-						verdicts[d] = "合规"
-					}
-				}
+				verdicts = s.v.Lifecycle(*lp, s.devs)
 			} else if nonCompliant {
 				return invalid("未配置 lifecycle 策略文件，无法判定版本合规")
 			}
+			selected := s.devs
+			if nonCompliant {
+				selected = slices.DeleteFunc(slices.Clone(selected), func(d *swtele.Device) bool { return verdicts[d].Compliant() })
+			}
+			if a.refresh[cmd].versionDetails {
+				return a.softwareDetails(&o, s, selected, verdicts)
+			}
 			tl := newTally[*swtele.Device]()
-			for _, d := range s.devs {
-				if nonCompliant && verdicts[d] == "合规" {
-					continue
-				}
-				tl.add(d, platformText(d.Identity.Platform), dash(d.System.Version), dash(verdicts[d]))
+			for _, d := range selected {
+				tl.add(d, platformText(d.Identity.Platform), dash(d.RunningVersion()), dash(lifecycleText[verdicts[d].Status]))
 			}
 			var groups []softwareAsset
 			t := &report.Table{Columns: []string{"平台", "版本", "合规", "设备数", "型号", "示例设备"}}
@@ -191,7 +196,7 @@ func (a *app) assetHardwareCmd() *cobra.Command {
 			tl := newTally[*swtele.Device]()
 			incomplete := 0
 			for _, d := range s.devs {
-				if !d.Coverage.Complete(swtele.DimSystem) && (d.System.Model == "" || d.System.Version == "") {
+				if !d.Coverage.Complete(swtele.DimSystem) && (d.System.Model == "" || d.RunningVersion() == "") {
 					incomplete++
 				}
 				tl.add(d, platformText(d.Identity.Platform), modelText(d))
@@ -205,8 +210,8 @@ func (a *app) assetHardwareCmd() *cobra.Command {
 				key, ds := tl.keys[k], tl.rows[k]
 				vers := map[string]bool{}
 				for _, d := range ds {
-					if d.System.Version != "" {
-						vers[d.System.Version] = true
+					if version := d.RunningVersion(); version != "" {
+						vers[version] = true
 					}
 				}
 				group := hardwareAsset{key[0], key[1], len(ds), len(vers), examples(ds)}

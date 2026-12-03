@@ -1,0 +1,254 @@
+package bootstrap
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/store/snapshot"
+
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/vendors"
+)
+
+func TestFullCollectionBindsGuardedConfigAndUsesObservedFeatures(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	d := f.c.inv.all[0]
+	sel, _ := device.ParseSelector(d.Mgmt.String())
+	f.dial.configText = "sysname unit\nbgp 64512\nip vpn-instance blue\nipv6 route-static 2001:db8:: 32 Null0\nreturn"
+	cr, ir, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := cr.View.Ledger.ByMgmt(d.Mgmt)
+	b := model.Backup
+	if b == nil || b.Digest != evidence.DigestString(f.dial.configText) || b.At.IsZero() || b.DeviceKey != cache.DeviceKey(d, "") || !model.Coverage.Complete(swtele.DimConfigBackup) || model.Config == nil || model.Config.Hostname != "unit" || !model.Config.At.Equal(b.At) {
+		t.Fatalf("guarded config metadata %+v; batch %s", b, ir.Manifest.Batch)
+	}
+	for _, want := range []string{"display bgp peer ipv4 unicast", "display ip routing-table all-routes", "display ipv6 routing-table"} {
+		if !slices.Contains(f.dial.asked, want) {
+			t.Errorf("missing feature read %q", want)
+		}
+	}
+	raw, err := snapshot.ReadDir(t.Context(), filepath.Join(filepath.Dir(f.c.raw.Root()), "configurations", "procedures", string(b.Procedure), d.Mgmt.String()))
+	if err != nil || len(raw.Outputs) != 1 || raw.DeviceKey != b.DeviceKey || raw.Outputs[0].Digest() != model.Acquisition[swtele.DimConfigBackup].Commands[0].Digest {
+		t.Fatalf("wire evidence mismatch: %v", err)
+	}
+	f.dial.configErr = failure.New(failure.CodeIncomplete, "truncated")
+	next, _, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := next.View.Ledger.ByMgmt(d.Mgmt)
+	if failed.Backup != nil || failed.Config != nil || failed.Coverage.Status(swtele.DimConfigBackup) != evidence.StatusFailed || !slices.Contains(next.Partial, d.Mgmt.String()) {
+		t.Fatalf("old config leaked into failed current read: %+v", failed.Backup)
+	}
+	old, err := f.app.Open(t.Context(), ir.Manifest.Batch, false)
+	if err != nil || old.Ledger.ByMgmt(d.Mgmt).Backup.Digest != b.Digest {
+		t.Fatal("failure changed previous batch")
+	}
+}
+
+func TestFullCollectionReusesOnlySignedCurrentCommands(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	d := f.c.inv.all[0]
+	sel, _ := device.ParseSelector(d.Mgmt.String())
+	start := time.Now().UTC().Add(-time.Minute)
+	raw := capture.Capture{Host: d.Mgmt, DeviceKey: cache.DeviceKey(d, d.Labels["view"])}
+	at := start.Add(time.Second)
+	ver := "display version"
+	cfg := "display current-configuration"
+	makeOutput := func(cmd, body string) capture.Output {
+		return capture.Output{Command: cmd, Raw: cmd + "\n" + body + "\n<sw1>", Prompt: "<sw1>", RecordedAt: at}
+	}
+	raw.Outputs = []capture.Output{makeOutput(ver, answers[ver]), makeOutput(cfg, "sysname shared\nreturn"), makeOutput("display cpu-usage", "corrupt")}
+	var rec []cache.CommandReceipt
+	for _, o := range raw.Outputs {
+		rec = append(rec, cache.CommandReceipt{Command: o.Command, Source: cache.SourceCollected, ObservedAt: o.RecordedAt, Digest: o.Digest()})
+	}
+	rec[2].Digest = evidence.DigestString("different")
+	prepared := false
+	events := workflow.CollectionEvents{StartedAt: start, Prepare: func(_ context.Context, devices []device.Device) error {
+		prepared = len(devices) == 1 && devices[0].Mgmt == d.Mgmt && len(f.dial.opened) == 0
+		return nil
+	}, RoundInputs: func(_ context.Context, _ device.Device) (capture.Capture, []cache.CommandReceipt, error) {
+		return raw, rec, nil
+	}}
+	cr, _, err := f.app.Collect(t.Context(), sel, nil, events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := cr.View.Ledger.ByMgmt(d.Mgmt)
+	if !prepared || f.dial.configReads != 0 || len(f.dial.opened) != 1 || slices.Contains(f.dial.asked, ver) || !slices.Contains(f.dial.asked, "display cpu-usage") || got.Config == nil || got.Config.Hostname != "shared" {
+		t.Fatalf("mismatched reuse plan: cfgReads=%d sessions=%d", f.dial.configReads, len(f.dial.opened))
+	}
+	for _, dim := range []evidence.Dimension{swtele.DimConfigBackup, swtele.DimVersion} {
+		obs := got.Acquisition[dim]
+		if len(obs.Commands) != 1 || obs.Commands[0].Source != cache.SourceReused || !obs.ObservedAt.Equal(at) {
+			t.Errorf("wrong reused source or time for %s", dim)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*capture.Capture, []cache.CommandReceipt)
+	}{
+		{"other identity", func(c *capture.Capture, _ []cache.CommandReceipt) { c.DeviceKey = cache.DeviceKey(d, "other") }},
+		{"other address", func(c *capture.Capture, _ []cache.CommandReceipt) { c.Host = netip.MustParseAddr("192.0.2.99") }},
+		{"historical read", func(c *capture.Capture, rs []cache.CommandReceipt) {
+			c.Outputs[0].RecordedAt = start.Add(-time.Minute)
+			rs[0].ObservedAt = c.Outputs[0].RecordedAt
+		}},
+		{"future read", func(c *capture.Capture, rs []cache.CommandReceipt) {
+			c.Outputs[0].RecordedAt = time.Now().Add(time.Hour)
+			rs[0].ObservedAt = c.Outputs[0].RecordedAt
+		}},
+		{"unproven body", func(c *capture.Capture, _ []cache.CommandReceipt) { c.Outputs[0].Raw += "x" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := raw
+			c.Outputs = slices.Clone(raw.Outputs)
+			cmds := slices.Clone(rec)
+			tc.mutate(&c, cmds)
+			if _, ok := verifiedCommands(d, c, cmds, start, time.Now())[ver]; ok {
+				t.Fatal("unsafe evidence reused")
+			}
+		})
+	}
+}
+
+func TestFullPlanVendorCommands(t *testing.T) {
+	t.Parallel()
+	c := &collector{}
+	tests := map[string][]string{
+		"h3c":        {"display current-configuration"},
+		"cisco_nxos": {"show running-config"},
+		"cisco_ios":  {"show running-config"},
+		"hillstone":  {"show configuration running"},
+		"radware":    {"/cfg/dump"},
+		"palo_alto":  {"set cli config-output-format set", "show config diff", "configure", "show", "exit", "show config diff"},
+	}
+	for platform, steps := range tests {
+		p := c.Plan(device.Device{Platform: platform}, nil)
+		if !slices.Equal(p.ConfigCommands, steps) || len(p.Commands) == 0 {
+			t.Errorf("plan %s: %v", platform, p.ConfigCommands)
+		}
+	}
+	text := "ipv6 unicast-routing\nvrf definition blue\nvrf definition blue\nvrf definition red;show\nvrf definition -opt\nvrf definition new vrf\nvrf definition default"
+	got, err := vendors.DependentCommands(t.Context(), device.Device{Platform: "cisco_ios"}, text, capture.Capture{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"show ip route vrf blue", "show ipv6 route vrf blue"}) {
+		t.Fatalf("dynamic commands %v", got)
+	}
+}
+
+func TestPrepareFailureStopsNativeDial(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	errPrepare := errors.New("cancel prepare")
+	_, _, err := f.app.Collect(t.Context(), device.Selector{}, nil, workflow.CollectionEvents{Prepare: func(context.Context, []device.Device) error { return errPrepare }})
+	if !errors.Is(err, errPrepare) || len(f.dial.opened) != 0 {
+		t.Fatalf("prepared %d sessions with error %v", len(f.dial.opened), err)
+	}
+}
+
+func TestCompletelyCoveredDeviceUsesNoSession(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	d := f.c.inv.all[0]
+	sel, _ := device.ParseSelector(d.Mgmt.String())
+	at := time.Now().UTC().Add(-time.Second)
+	p := f.c.Plan(d, nil)
+	raw := capture.Capture{Host: d.Mgmt, DeviceKey: cache.DeviceKey(d, "")}
+	var receipts []cache.CommandReceipt
+	for _, cmd := range slices.Concat(p.Commands, p.ConfigCommands) {
+		body := answers[cmd]
+		if cmd == p.ConfigCommands[0] {
+			body = "sysname reused\nreturn"
+		}
+		o := capture.Output{Command: cmd, Raw: cmd + "\n" + body + "\n<sw1>", Prompt: "<sw1>", RecordedAt: at}
+		raw.Outputs = append(raw.Outputs, o)
+		receipts = append(receipts, cache.CommandReceipt{Command: cmd, Source: cache.SourceCollected, ObservedAt: at, Digest: o.Digest()})
+	}
+	got, _, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{StartedAt: at.Add(-time.Second), RoundInputs: func(context.Context, device.Device) (capture.Capture, []cache.CommandReceipt, error) {
+		return raw, receipts, nil
+	}})
+	if err != nil || len(f.dial.opened) != 0 || got.Collected != 1 || got.Receipts[0].Source != cache.SourceReused || !got.Receipts[0].Stored {
+		t.Fatalf("precollected device opened %d sessions or could not publish: %v", len(f.dial.opened), err)
+	}
+}
+
+func TestRejectedOrSupersededReceiptIsRecollected(t *testing.T) {
+	t.Parallel()
+	d := device.Device{ID: "sw", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "nxos"}
+	at := time.Now().UTC().Add(-time.Second)
+	known := capture.Output{Command: "show running-config", Raw: "hostname sw", RecordedAt: at}
+	rec := cache.CommandReceipt{Command: known.Command, Digest: known.Digest(), ObservedAt: at, Source: cache.SourceCollected}
+	c := capture.Capture{Host: d.Mgmt, DeviceKey: cache.DeviceKey(d, ""), Outputs: []capture.Output{known}}
+	check := func(c capture.Capture, receipts []cache.CommandReceipt) {
+		t.Helper()
+		if len(verifiedCommands(d, c, receipts, at.Add(-time.Second), time.Now())) != 0 {
+			t.Fatal("unverified response entered the read plan")
+		}
+	}
+	duplicate := known
+	duplicate.Failure = failure.CodeRejected
+	c.Outputs = append(c.Outputs, duplicate)
+	check(c, []cache.CommandReceipt{rec})
+	c.Outputs = c.Outputs[:1]
+	bad := rec
+	bad.Failure = failure.CodeIncomplete
+	check(c, []cache.CommandReceipt{rec, bad})
+	c.Outputs[0].Raw = "show running-config\r\n% Invalid input detected at '^' marker.\nunit#"
+	rec.Digest = c.Outputs[0].Digest()
+	check(c, []cache.CommandReceipt{rec})
+}
+
+func TestNativeTransportTimeoutContinuesOnOneNewSession(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	d := f.c.inv.all[0]
+	sel, _ := device.ParseSelector(d.Mgmt.String())
+	f.dial.stopAt = "display link-aggregation verbose"
+	cr, _, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{})
+	if err != nil || len(f.dial.opened) != 2 || f.dial.configReads != 1 || !slices.Equal(f.dial.asked, f.c.Plan(d, nil).Commands) {
+		t.Fatalf("interrupted read: sessions=%d backup=%d remaining=%d err=%v", len(f.dial.opened), f.dial.configReads, len(f.dial.asked), err)
+	}
+	if !slices.Contains(cr.Partial, d.Mgmt.String()) || cr.Receipts[0].Failure != failure.CodeTimeout {
+		t.Fatal("lost first terminal failure")
+	}
+	radware := f.c.Plan(device.Device{Platform: "radware"}, nil)
+	if radware.Commands[len(radware.Commands)-1] != "/info/l3/ip" {
+		t.Fatal("slow Alteon address read precedes independent telemetry")
+	}
+}
+
+func TestWirelessModelExclusionsRespectExactInventoryModel(t *testing.T) {
+	t.Parallel()
+	c := collector{}
+	for model, missing := range map[string]string{"H3C WX5540H": "display ospf peer", "WX5540X": "display ospf peer", "H3C WX2580X Access Controller": "display irf"} {
+		p := c.Plan(device.Device{Platform: "h3c_wireless", Model: model}, nil)
+		if slices.Contains(p.Commands, missing) || slices.Contains(p.Conditional, missing) {
+			t.Errorf("%s scheduled rejected command %q", model, missing)
+		}
+	}
+	for _, model := range []string{"WX5540HA", "WX3508H"} {
+		if !slices.Contains(c.Plan(device.Device{Platform: "h3c_wireless", Model: model}, nil).Commands, "display ospf peer") {
+			t.Errorf("%s incorrectly excluded", model)
+		}
+	}
+}

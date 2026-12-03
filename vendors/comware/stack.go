@@ -10,14 +10,16 @@ import (
 )
 
 var (
-	irfHeader = regexp.MustCompile(`^\s*MemberID\s+(?:Slot\s+)?Role\s+Priority\s+CPU-Mac\s+Description`)
-	irfRow    = regexp.MustCompile(`^\s*([*+]*)\s*(\d+)\s+(?:(\d+)\s+)?(Master|Standby|Loading|Slave)\s+(\d+)\s+([0-9a-fA-F-]{14})\s*(.*)$`)
-	irfBridge = regexp.MustCompile(`^\s*The bridge MAC of the IRF is: (\S+)`)
-	irfInfo   = regexp.MustCompile(`^\s*(?:\* indicates|\+ indicates|Auto upgrade|Auto merge|Mac persistent|Domain ID|IRF mode|Topology Info|Link\s+neighbor|IRF-Port1\s+IRF-Port2|MemberID\s+Link|-{5,})`)
-	irfMember = regexp.MustCompile(`^Member (\d+)\s*$`)
-	irfLinkH  = regexp.MustCompile(`^\s*IRF Port\s+Interface\s+Status\s*$`)
-	irfLinkR  = regexp.MustCompile(`^\s*(\d+)?\s+(\S+)\s+(\S+)\s*$`)
-	topoRow   = regexp.MustCompile(`^\s*(\d+)\s+(UP|DOWN|DIS|TIMEOUT|ISOLATE)\s+(\S+)\s+(UP|DOWN|DIS|TIMEOUT|ISOLATE)\s+(\S+)\s+(\S+)\s*$`)
+	irfHeader      = regexp.MustCompile(`^\s*Member ?ID\s+(?:Slot\s+)?Role\s+Priority\s+CPU[- ][Mm][Aa][Cc]\s+Description`)
+	irfRow         = regexp.MustCompile(`^\s*([*+>]*)\s*(\d+)\s+(?:(\d+)\s+)?(Master|Standby|Loading|Slave)\s+(\d+)\s+([0-9a-fA-F-]{14})\s*(.*)$`)
+	irfDomain      = regexp.MustCompile(`(?i)(?:topo-)?domain ID\s*:\s*(\S+)`)
+	irfBridge      = regexp.MustCompile(`^\s*(?:The bridge MAC of the IRF is|Bridge MAC of the IRF): (\S+)`)
+	irfInfo        = regexp.MustCompile(`^\s*(?:\* indicates|\+ indicates|Auto upgrade|Auto merge|Mac persistent|MAC persistence|Topo-domain ID|Domain ID|The (?:asterisk \(\*\)|plus sign \(\+\)|right angle bracket \(>\)) indicates|IRF mode|Topology Info|Link\s+neighbor|IRF-Port1\s+IRF-Port2|MemberID\s+Link|-{5,})`)
+	irfMember      = regexp.MustCompile(`^Member (\d+)\s*$`)
+	irfMemberLinks = regexp.MustCompile(`^\s*Member ID\s+Member Interfaces\s+Status\s*$`)
+	irfLinkH       = regexp.MustCompile(`^\s*IRF Port\s+Interface\s+Status\s*$`)
+	irfLinkR       = regexp.MustCompile(`^\s*(\d+)?\s+(\S+)\s+(\S+)\s*$`)
+	topoRow        = regexp.MustCompile(`^\s*(\d+)\s+(UP|DOWN|DIS|TIMEOUT|ISOLATE)\s+(\S+)\s+(UP|DOWN|DIS|TIMEOUT|ISOLATE)\s+(\S+)\s+(\S+)\s*$`)
 )
 
 func stack(st *state) *swtele.Stack {
@@ -32,7 +34,7 @@ func decodeIRF(doc *clidoc.Doc, st *state) {
 	for _, l := range doc.Lines {
 		switch {
 		case irfHeader.MatchString(l.Text), irfInfo.MatchString(l.Text):
-			if m := regexp.MustCompile(`Domain ID\s*:\s*(\S+)`).FindStringSubmatch(l.Text); m != nil {
+			if m := irfDomain.FindStringSubmatch(l.Text); m != nil {
 				s.Domain = m[1]
 			}
 		case irfBridge.MatchString(l.Text):
@@ -63,20 +65,28 @@ func decodeIRFTopology(doc *clidoc.Doc, st *state) {
 func decodeIRFLink(doc *clidoc.Doc, st *state) {
 	s := stack(st)
 	member, irfPort := 0, 0
+	var memberTable bool
 	for _, l := range doc.Lines {
 		switch {
 		case irfMember.MatchString(l.Text):
 			member = clidoc.Int(irfMember.FindStringSubmatch(l.Text)[1]).Or(0)
+		case irfMemberLinks.MatchString(l.Text):
+			memberTable = true
 		case irfLinkH.MatchString(l.Text):
+			memberTable = false
 		case irfLinkR.MatchString(l.Text):
 			m := irfLinkR.FindStringSubmatch(l.Text)
 			if m[1] != "" {
-				irfPort = clidoc.Int(m[1]).Or(0)
+				if memberTable {
+					member = clidoc.Int(m[1]).Or(0)
+				} else {
+					irfPort = clidoc.Int(m[1]).Or(0)
+				}
 			}
 			if strings.EqualFold(m[2], "disable") {
 				break
 			}
-			s.Links = append(s.Links, swtele.StackLink{Member: member, Port: irfPort, Interface: longName(m[2]), State: upDown(m[3])})
+			s.Links = append(s.Links, swtele.StackLink{Member: member, Port: irfPort, Interface: longName(strings.TrimSuffix(m[2], "(ctrl&data)")), State: upDown(m[3])})
 		default:
 			continue
 		}

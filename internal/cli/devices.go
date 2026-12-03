@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -157,7 +158,7 @@ func summarizeDevice(r query.DeviceRow) deviceSummary {
 	d := r.Device
 	s := deviceSummary{
 		DeviceID: d.Identity.ID, Device: d.Name(), Mgmt: d.Identity.Mgmt, Platform: d.Identity.Platform,
-		Model: d.System.Model, Version: d.System.Version,
+		Model: d.System.Model, Version: d.RunningVersion(),
 		CPU: observed(query.CPU(d)), Memory: observed(query.Memory(d)), Temperature: observed(query.Temperature(d)),
 		Score: observed(r.Score, r.Score >= 0), Findings: r.Findings,
 	}
@@ -231,7 +232,15 @@ func (a *app) deviceCmd() *cobra.Command {
 				return err
 			}
 			if a.json {
-				return a.writeQuery(s.devs)
+				devices := slices.Clone(s.devs)
+				for i, d := range devices {
+					if !d.Usable(swtele.DimVersion) {
+						view := *d
+						view.System.Version, view.System.Uptime = "", swtele.Opt[time.Duration]{}
+						devices[i] = &view
+					}
+				}
+				return a.writeQuery(devices)
 			}
 			if len(s.devs) > 5 {
 				return invalid("选择器匹配 %d 台设备；设备 360 一次最多显示 5 台，列表请用 swtele devices", len(s.devs))
@@ -255,9 +264,9 @@ func (a *app) deviceCmd() *cobra.Command {
 func (a *app) printDevice(cmd *cobra.Command, s *session, d *swtele.Device) error {
 	w, sys := a.out(), d.System
 	fmt.Fprintf(w, "设备：%s（%s）\n", d.Name(), d.Identity.Mgmt)
-	fmt.Fprintf(w, "  平台 %s，型号 %s，版本 %s", platformText(d.Identity.Platform), modelText(d), dash(sys.Version))
-	if up, ok := sys.Uptime.Get(); ok {
-		fmt.Fprintf(w, "，已运行 %d 天", int(up.Hours()/24))
+	fmt.Fprintf(w, "  平台 %s，型号 %s，版本 %s", platformText(d.Identity.Platform), modelText(d), dash(d.RunningVersion()))
+	if up, ok := sys.Uptime.Get(); ok && d.Usable(swtele.DimVersion) {
+		fmt.Fprintf(w, "，已运行 %s", uptimeText(up))
 	}
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "  采集于 %s（%s），%s；%s\n", s.clk.time(d.Observed), s.clk.zone(), s.sourceLabel(), coverageLine(d))

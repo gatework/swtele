@@ -25,7 +25,7 @@ import (
 //go:embed history_archive.sql
 var schema string
 
-const historySchemaVersion = 4
+const historySchemaVersion = 5
 
 // History shares the caller's database and does not close it.
 type History struct{ db *sql.DB }
@@ -57,8 +57,13 @@ func NewHistory(ctx context.Context, db *sql.DB) (*History, error) {
 				return storageError("migrate history schema", err)
 			}
 		}
-		_, err := tx.ExecContext(ctx, schema)
-		return storageError("initialize history schema", err)
+		if _, err := tx.ExecContext(ctx, schema); err != nil {
+			return storageError("initialize history schema", err)
+		}
+		if initialized {
+			return backfillRouteIndex(ctx, tx)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -246,8 +251,18 @@ func writeDevice(ctx context.Context, tx *sql.Tx, batch string, d *swtele.Device
 		return storageError("insert device facts", err)
 	}
 	id := string(evidence.DigestOf(b))
-	if _, err = tx.ExecContext(ctx, "INSERT INTO hist_device VALUES(?,?) ON CONFLICT DO NOTHING", id, b); err != nil {
+	res, err := tx.ExecContext(ctx, "INSERT INTO hist_device VALUES(?,?) ON CONFLICT DO NOTHING", id, b)
+	if err != nil {
 		return storageError("insert device facts", err)
+	}
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return storageError("register device model", err)
+	}
+	if inserted > 0 {
+		if err := writeRouteIndex(ctx, tx, id, &base); err != nil {
+			return err
+		}
 	}
 	arp, err := writeTable(ctx, tx, d, swtele.DimARP, d.L3.ARP, l)
 	if err != nil {

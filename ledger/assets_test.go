@@ -15,7 +15,7 @@ func TestAssetHistoryUsesOnlyObservedDimensions(t *testing.T) {
 	t.Parallel()
 	at := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
 	d := swtele.New(device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
-	for _, dim := range []evidence.Dimension{swtele.DimSystem, swtele.DimOpticsInv} {
+	for _, dim := range []evidence.Dimension{swtele.DimSystem, swtele.DimVersion, swtele.DimOpticsInv} {
 		d.Observe(dim, evidence.StatusComplete)
 		d.Collect(dim, at)
 	}

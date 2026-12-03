@@ -83,7 +83,7 @@ var ifRules = []lineRule{
 			i.Addresses = append(i.Addresses, swtele.IfAddr{Prefix: p, Primary: !strings.EqualFold(m[2], "Sub")})
 		}
 	}},
-	{regexp.MustCompile(`^Media type is ([^,]+?)(?:, [Pp]ort hardware type is (.+))?$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
+	{regexp.MustCompile(`^Media type is ([^,]+?)(?:, (?:[Pp]ort hardware type is (.+)|promiscuous mode:? (?:not )?set))?$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
 		media(i, m[1], m[2])
 	}},
 	{regexp.MustCompile(`^Port hardware type is (.+)$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
@@ -134,20 +134,17 @@ var ifRules = []lineRule{
 			i.Flap.LastDown = t
 		}
 	}},
+	{regexp.MustCompile(`^Last (\d+) seconds? (input|output) rate [\d.]+ bytes/sec, (\d+(?:\.\d+)?) bits/sec, (\d+(?:\.\d+)?) packets/sec$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
+		setRates(i, m[1], m[2], clidoc.Float(m[3]), clidoc.Float(m[4]))
+	}},
 	{regexp.MustCompile(`^Last (\d+) seconds? (input|output):\s+(\d+) packets/sec (\d+) bytes/sec (?:-|[\d.]+)%$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
-		win, _ := strconv.Atoi(m[1])
-		i.Rates.Window = time.Duration(win) * time.Second
 		pps, bps := clidoc.Float(m[3]), clidoc.Float(m[4])
 		if bps.OK {
 			bps.V *= 8
 		}
-		if m[2] == "input" {
-			i.Rates.InPps, i.Rates.InBps = pps, bps
-		} else {
-			i.Rates.OutPps, i.Rates.OutBps = pps, bps
-		}
+		setRates(i, m[1], m[2], bps, pps)
 	}},
-	{regexp.MustCompile(`^(Input|Output) \((total|normal)\):\s+(.*)$`), func(m []string, i *swtele.Interface, b *ifBlock) {
+	{regexp.MustCompile(`^(Input|Output)\s+\((total|normal)\):\s+(.*)$`), func(m []string, i *swtele.Interface, b *ifBlock) {
 		b.section = strings.ToLower(m[1])
 		if m[2] == "normal" {
 			b.section += "_normal"
@@ -158,6 +155,16 @@ var ifRules = []lineRule{
 		b.section = strings.ToLower(m[1]) + "_errors"
 		b.counters(i, m[2])
 	}},
+}
+
+func setRates(i *swtele.Interface, window, direction string, bps, pps swtele.Opt[float64]) {
+	win, _ := strconv.Atoi(window)
+	i.Rates.Window = time.Duration(win) * time.Second
+	if direction == "input" {
+		i.Rates.InPps, i.Rates.InBps = pps, bps
+	} else {
+		i.Rates.OutPps, i.Rates.OutBps = pps, bps
+	}
 }
 
 // counterItem is one "<n> <label>" pair of a counter line.

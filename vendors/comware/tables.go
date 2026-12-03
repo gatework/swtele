@@ -278,6 +278,12 @@ func decodeFlapProtection(doc *clidoc.Doc, st *state) {
 }
 
 func decodeSTPDown(doc *clidoc.Doc, st *state) {
+	for _, l := range doc.Lines {
+		if strings.EqualFold(strings.TrimSpace(l.Text), "STP is not configured.") {
+			st.dev.L2.STP.Enabled = swtele.Some(false)
+			doc.Mark(l)
+		}
+	}
 	t, _, ok := doc.FindTable(0, blank, clidoc.Header{"Down Port", "Reason"})
 	if !ok {
 		return
@@ -393,8 +399,12 @@ func decodeOSPF(doc *clidoc.Doc, st *state) {
 	process, area := "", ""
 	doc.MarkMatching(ospfLegend)
 	for _, l := range doc.Lines {
+		if strings.TrimSpace(l.Text) == "OSPF is not configured." {
+			st.dev.L3.PeerTables = append(st.dev.L3.PeerTables, swtele.PeerTable{Proto: swtele.ProtoOSPF, Family: "ipv4"})
+			continue
+		}
 		if m := ospfProcess.FindStringSubmatch(l.Text); m != nil {
-			process = m[1]
+			process, area = m[1], ""
 			doc.Mark(l)
 			continue
 		}
@@ -413,25 +423,25 @@ func decodeOSPF(doc *clidoc.Doc, st *state) {
 		state := strings.ReplaceAll(m[5], " ", "")
 		p := swtele.Peer{Proto: swtele.ProtoOSPF, Process: process, Area: area, RouterID: m[1], State: state, Interface: longName(m[6])}
 		p.Address, _ = netip.ParseAddr(m[2])
-		p.Established = ospfUp(state)
+		rid, _ := netip.ParseAddr(p.RouterID)
+		if !rid.Is4() || !p.Address.Is4() {
+			continue
+		}
+		p.Established = clidoc.OSPFEstablished(state)
 		st.dev.L3.Peers = append(st.dev.L3.Peers, p)
 		doc.Mark(l)
 	}
 }
 
-// ospfUp accepts Full, and 2-Way between two DROthers.
-func ospfUp(state string) bool {
-	s := strings.ToLower(state)
-	return strings.HasPrefix(s, "full") || s == "2-way/drother"
-}
-
 var (
+	bgpTotal  = regexp.MustCompile(`^\s*Total number of peers\s*:\s*(\d+)(?:\s+Peers in established state\s*:\s*(\d+))?\s*$`)
 	bgpHeader = regexp.MustCompile(`^\s*\*?\s*Peer\s+AS\s+MsgRcvd\s+MsgSent\s+OutQ\s+PrefRcv\s+Up/Down\s+State`)
 	bgpRow    = regexp.MustCompile(`^\s*\*?\s*(\S+)\s+(\d+(?:\.\d+)?)\s+\d+\s+\d+\s+\d+\s+(\d+)\s+(\S+)\s+(\S+)\s*$`)
-	bgpInfo   = regexp.MustCompile(`^\s*(?:BGP local router ID|Local AS number|Total number of peers|\* - Dynamically created peer|\^ - Peer created|Peers in established state)`)
+	bgpInfo   = regexp.MustCompile(`^\s*(?:BGP local router ID|Local AS number|\* - Dynamically created peer|\^ - Peer created|Peers in established state)`)
 )
 
 func decodeBGP(doc *clidoc.Doc, st *state) {
+	total, established := 0, 0
 	doc.MarkMatching(bgpInfo)
 	doc.MarkMatching(bgpHeader)
 	for _, l := range doc.Lines {
@@ -447,9 +457,28 @@ func decodeBGP(doc *clidoc.Doc, st *state) {
 		p.Prefixes = clidoc.Int(m[3])
 		p.Up = bgpUptime(m[4])
 		p.Established = strings.EqualFold(m[5], "Established")
+		total++
+		if p.Established {
+			established++
+		}
 		st.dev.L3.Peers = append(st.dev.L3.Peers, p)
 		doc.Mark(l)
 	}
+	hasTotal := false
+	for _, line := range doc.Lines {
+		if m := bgpTotal.FindStringSubmatch(line.Text); m != nil {
+			hasTotal = true
+			doc.Mark(line)
+			if clidoc.Int(m[1]).Or(-1) != total || m[2] != "" && clidoc.Int(m[2]).Or(-1) != established {
+				doc.Issue(clidoc.IssueMismatch, &line)
+			}
+		}
+	}
+	if total == 0 && !hasTotal {
+		doc.Issue(clidoc.IssueEmptyBody, nil)
+	}
+	doc.CheckCount("Peers in established state", established)
+	st.dev.L3.PeerTables = append(st.dev.L3.PeerTables, swtele.PeerTable{Proto: swtele.ProtoBGP, Family: "ipv4"})
 }
 
 // bgpUptime parses "0568h44m"; "****h00m" overflows at 9999 hours and is

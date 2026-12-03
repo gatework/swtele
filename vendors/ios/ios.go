@@ -37,20 +37,74 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep("show processes memory sorted", decodeMemory, swtele.DimMemory),
 	clidoc.NewStep("show environment all", decodeEnvironment, swtele.DimEnvironment),
 	clidoc.NewStep("show ip ospf neighbor", decodeOSPF, swtele.DimOSPF),
-	clidoc.NewStep("show ip bgp summary", decodeBGP, swtele.DimBGP),
+	clidoc.NewStep("show ip bgp summary", decodeBGP("ipv4"), swtele.DimBGP),
+	clidoc.NewStep("show bgp ipv6 unicast summary", decodeBGP("ipv6"), swtele.DimBGP),
+	clidoc.NewStep("show ipv6 route", decodeIPv6Routes, swtele.DimForwarding),
+	clidoc.NewPrefixStep("show ipv6 route vrf ", decodeIPv6Routes, swtele.DimForwarding),
+	clidoc.NewStep("show ip route", decodeRoutes, swtele.DimForwarding),
+	{Command: "show ip route DEST", Dims: []evidence.Dimension{swtele.DimRouteLookups}, Decode: decodePointRIB, RouteLookup: pointRIB},
+	{Command: "show ip cef DEST", Dims: []evidence.Dimension{swtele.DimRouteLookups}, Decode: decodePointCEF, RouteLookup: pointCEF},
+	clidoc.NewPrefixStep("show ip route vrf ", decodeRoutes, swtele.DimForwarding),
 	clidoc.NewStep("show ip arp", decodeARP, swtele.DimARP),
 	clidoc.NewStep("show mac address-table", decodeMAC, swtele.DimMAC),
 	clidoc.NewPrefixStep("show logging", decodeLog, swtele.DimLogs).WithEmptyBody(),
 	clidoc.NewStep("show lldp neighbors detail", decodeLLDP, swtele.DimNeighbors),
 	clidoc.NewStep("show cdp neighbors detail", decodeCDP, swtele.DimNeighbors),
+	clidoc.NewStep("show clock detail", decodeClock, swtele.DimClock),
+	clidoc.NewStep("show ntp status", decodeNTP, swtele.DimNTP),
+	clidoc.NewStep("show ntp associations", decodeNTPAssociations, swtele.DimNTP),
+	clidoc.NewStep("show ip route summary", decodeRouteSummary, swtele.DimRouteSummary),
+	clidoc.NewStep("show ipv6 route summary", decodeRouteSummary, swtele.DimRouteSummary),
+	clidoc.NewStep("show vrf", decodeVRFs, swtele.DimVRFs),
+	clidoc.NewStep("show ip route 0.0.0.0 0.0.0.0", decodeDefaultPrefix, swtele.DimRoutePrefixes),
 }
 
-var versionLines = regexp.MustCompile(`(?i)^\s*(?:Cisco IOS(?:.XE)? Software|.+ uptime is |cisco \S+ .*processor|Processor board ID |Copyright |Compiled |System (?:image file|returned to ROM)|Configuration register is )`)
+var (
+	iosRelease    = regexp.MustCompile(`(?i)^(?:Cisco IOS([ -]XE)? Software\b|IOS \(tm\)).*?,\s*Version\s+([^,\s]+)`)
+	chassisUptime = regexp.MustCompile(`^(\S+) uptime is (.+)$`)
+)
+
+var versionLines = regexp.MustCompile(`(?i)^\s*(?:Cisco IOS(?:.XE)? Software|.+ uptime is |cisco \S+ .*processor|Processor board ID ` +
+	`|Copyright |Compiled |System (?:image file|returned to ROM)|Configuration register is )`)
+
+var versionNotice = regexp.MustCompile(`(?i)^\s*(?:Technical Support:|All rights reserved\b|licensed under the GNU\b` +
+	`|Software code licensed under\b|with ABSOLUTELY NO WARRANTY\b|GPL code under the\b` +
+	`|documentation or "License Notice"|or the applicable URL\b|software\.$` +
+	`|This product contains cryptographic\b|States and local country\b|use\. Delivery of Cisco\b` +
+	`|third-party authority to\b|Importers, exporters, distributors\b|compliance with U\.S\.` +
+	`|agree to comply with\b|to comply with U\.S\.|A summary of U\.S\.` +
+	`|https?://(?:www\.)?cisco\.com/|If you require further\b|export@cisco\.com)`)
+var versionInventory = regexp.MustCompile(`(?i)^\s*(?:ROM:|BOOTLDR:|Uptime for this control processor is\b|System restarted at\b` +
+	`|Last reload reason:|Technology Package License Information:` +
+	`|Technology-package\s+Technology-package|Current\s+Type\s+Next reboot` +
+	`|(?:[\w-]+\s+)+(?:Smart License|Subscription Smart License)\b` +
+	`|(?:Next reload )?(?:AIR )?license Level:|Smart Licensing Status:|-{4,}` +
+	`|\d+\s+(?:\S+\s+){0,3}Ethernet interfaces?\b|\d+\s*K bytes of\b|Base Ethernet MAC Address\s*:` +
+	`|Motherboard (?:Assembly|Revision|Serial) Number\s*:|Model Revision Number\s*:` +
+	`|System Serial Number\s*:|Switch \d+\s*$)`)
+
+// RecognizesVersion reports whether a trimmed line is an IOS or IOS-XE software banner.
+func RecognizesVersion(line string) bool { return iosRelease.MatchString(line) }
 
 func decodeVersion(doc *clidoc.Doc, st *state) {
 	doc.MarkMatching(versionLines)
+	doc.MarkMatching(versionNotice)
+	doc.MarkMatching(versionInventory)
 	facts := doc.VersionFacts("cisco_ios")
+	// ROM and component banners can also contain "Software, Version".
+	facts.Version, facts.Hostname, facts.Uptime = "", "", ""
 	for _, line := range doc.Lines {
+		text := strings.TrimSpace(line.Text)
+		if m := iosRelease.FindStringSubmatch(text); m != nil {
+			if facts.Version == "" || m[1] != "" {
+				facts.Version = m[2]
+			}
+			doc.Mark(line)
+		}
+		if m := chassisUptime.FindStringSubmatch(text); m != nil && facts.Uptime == "" {
+			facts.Hostname, facts.Uptime = m[1], m[2]
+			doc.Mark(line)
+		}
 		label, value, ok := clidoc.Label(line.Text)
 		if ok && strings.EqualFold(label, "Model Number") && value != "" {
 			facts.Model = value
@@ -68,10 +122,7 @@ type Options struct {
 
 // Decode builds the device model from the outputs of one capture.
 func Decode(ctx context.Context, id device.Device, c capture.Capture, o Options) (*swtele.Device, error) {
-	loc := o.Location
-	if loc == nil {
-		loc = time.UTC
-	}
+	loc := clidoc.DeviceLocation(o.Location)
 	dev := swtele.New(id, c.RecordedAt())
 	newState := func(d *swtele.Device) *state { return &state{dev: d, loc: loc} }
 	if err := clidoc.Run(ctx, dev, c, steps, newState, o.OnOutput); err != nil {

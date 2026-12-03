@@ -155,7 +155,7 @@ func peerKey(p swtele.Peer) string {
 
 func peerFinding(t *Target, p swtele.Peer, title, detail string) assess.Finding {
 	subject := deviceSubject(t.Device).Child(string(p.Proto), p.Address.String())
-	return finding(t, subject, title, detail, field("vrf", p.VRF), field("family", p.Family), field("router_id", p.RouterID))
+	return finding(t, subject, title, detail, field("vrf", p.VRF), field("family", p.Family), field("router_id", p.RouterID), field("process", p.Process))
 }
 
 func peerDown(in assess.Input[*Target]) []assess.Finding {
@@ -197,7 +197,7 @@ func peerLost(in assess.Input[*Target]) []assess.Finding {
 		if !t.complete(t.Device, dim) || !t.Prev.Coverage.Complete(dim) || t.Device.SampleInterval(t.Prev, dim) == 0 {
 			continue
 		}
-		if !now[peerKey(p)] {
+		if !now[peerKey(p)] && t.Device.L3.ObservedPeerTable(p) {
 			out = append(out, peerFinding(t, p, "路由邻居消失", fmt.Sprintf("上次存在的 %s 邻居 %s 本次未出现", p.Proto, p.Address)))
 		}
 	}

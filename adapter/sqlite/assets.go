@@ -212,6 +212,9 @@ func storedAssets(ctx context.Context, tx *sql.Tx, batch string, sel device.Sele
 		if err := json.Unmarshal(b, &item); err != nil {
 			return nil, fmt.Errorf("sqlite: decode observation: %w", err)
 		}
+		if !item.VersionCoverage.Usable() {
+			item.Version = ""
+		}
 		if sel.Match(item.Device) {
 			out = append(out, item)
 		}

@@ -325,6 +325,9 @@ func (a *App) decodeRefresh(ctx context.Context, parent *swtele.Device, base, fr
 	}
 	c := onlineInput(base, fresh)
 	full := a.decodeCapture(ctx, c, req.Configs, parent)
+	if full.err == nil {
+		retainForwarding(full.dev, parent, r.dev, rc)
+	}
 	if full.err == nil && rc != nil {
 		var previous map[evidence.Dimension]cache.DimensionReceipt
 		if parent != nil && !base.Empty() {

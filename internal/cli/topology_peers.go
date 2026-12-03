@@ -44,7 +44,7 @@ func (a *app) portTopologySession(cmd *cobra.Command, args []string, previous bo
 		if len(targets) == 0 {
 			break
 		}
-		peers, receipts, readErr := s.r.ReadRuntime(cmd.Context(), targets, dimsTopology, cache.ModeOffline, a.env.Now)
+		peers, receipts, readErr := s.r.ReadRuntime(cmd.Context(), targets, dimsTopology, cache.ModeOffline, a.env.Now, "")
 		if cmd.Context().Err() != nil {
 			return nil, cmd.Context().Err()
 		}
@@ -57,8 +57,8 @@ func (a *app) portTopologySession(cmd *cobra.Command, args []string, previous bo
 	}
 	if len(all) > len(s.devs) {
 		v := *s.v
-		v.Ledger = ledger.New(v.Ledger.Batch, v.Ledger.At, all)
-		s.setView(v.ForDevices(all, inventory))
+		v.Ledger, v.Graph = runtimeTopology(v.Ledger.Batch, v.Ledger.At, all, inventory)
+		s.setView(&v)
 	}
 	return s, nil
 }

@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/set"
 )
 
@@ -29,6 +30,15 @@ type PortConfig struct {
 	// BPDUProtection is per-port BPDU guard.
 	BPDUProtection Opt[bool] `json:"bpdu_protection,omitzero"`
 	VPC            string    `json:"vpc,omitempty"`
+}
+
+// ConfigurationBackup binds a private, content-addressed running configuration
+// to the inventory identity and the completion time of its guarded read.
+type ConfigurationBackup struct {
+	At        time.Time       `json:"observed_at"`
+	Digest    evidence.Digest `json:"sha256"`
+	DeviceKey string          `json:"device_key"`
+	Procedure evidence.Digest `json:"procedure_sha256"`
 }
 
 // DeviceConfig is the configured intent of a device.

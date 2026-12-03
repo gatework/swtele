@@ -142,7 +142,7 @@ func decodeOSPF(doc *clidoc.Doc, st *state) {
 			m := ospfRow.FindStringSubmatch(l.Text)
 			p := swtele.Peer{Proto: swtele.ProtoOSPF, RouterID: m[2], State: m[4], VRF: m[3]}
 			p.Address, _ = netip.ParseAddr(m[1])
-			p.Established = strings.EqualFold(p.State, "full")
+			p.Established = clidoc.OSPFEstablished(p.State)
 			st.dev.L3.Peers = append(st.dev.L3.Peers, p)
 		default:
 			continue

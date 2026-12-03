@@ -75,7 +75,7 @@ func Run(ctx context.Context, args []string, env Env) int {
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return fmt.Errorf("%w: %w", ncli.ErrUsage, err) })
 	ncli.ApplySections(root,
 		ncli.Section{ID: "data", Title: "证据与采集", Commands: []string{"cache", "snapshot", "ledger", "collect", "watch"}},
-		ncli.Section{ID: "network", Title: "网络与设备", Commands: []string{"inventory", "network", "assets", "devices", "device", "port", "locate", "history", "endpoints", "discover", "path", "topology"}},
+		ncli.Section{ID: "network", Title: "网络与设备", Commands: []string{"inventory", "network", "assets", "devices", "device", "port", "locate", "history", "endpoints", "discover", "path", "route", "topology"}},
 		ncli.Section{ID: "inspection", Title: "运行检查", Commands: []string{"capacity", "errors", "flap", "health", "optics", "report", "risk", "trend"}},
 		ncli.Section{ID: "settings", Title: "工具设置", Commands: []string{"settings"}},
 	)
@@ -142,7 +142,8 @@ func (a *app) root() *cobra.Command {
 			return nil
 		}
 		sp := a.refresh[cmd]
-		if cmd.Name() == "collect" || cmd.Name() == "watch" || sp != nil && (sp.live || sp.collect) {
+		dryRun, _ := cmd.Flags().GetBool("dry-run")
+		if cmd.Name() == "collect" && (!dryRun || a.batch != "") || cmd.Name() == "watch" || sp != nil && (sp.live || sp.collect) {
 			return invalid("在线采集与 --offline 或 --batch 冲突")
 		}
 		return nil
@@ -162,7 +163,7 @@ func (a *app) root() *cobra.Command {
 	root.AddCommand(a.cacheCommand(cachecmd.Command), a.cacheCommand(cachecmd.Snapshots), ledger, a.inventoryCmd(), a.networkCmd(),
 		rf(a.devicesCmd(), dimsAll, nil), rf(a.deviceCmd(), dimsAll, nil),
 		rf(a.portCmd(), dimsPorts, nil), rf(a.errorsCmd(), dimsErrors, nil), rf(a.opticsCmd(), dimsOptics, nil),
-		rf(a.locateCmd(), dimsLocate, endpointDevices), rf(a.endpointsCmd(), dimsLocate, nil), rf(a.pathCmd(), dimsPath, endpointDevices),
+		rf(a.routeCmd(), dimsRoute, nil), rf(a.locateCmd(), dimsLocate, endpointDevices), rf(a.endpointsCmd(), dimsLocate, nil), rf(a.pathCmd(), dimsPath, endpointDevices),
 		rf(a.topologyCmd(), dimsTopology, neighbors), rf(a.discoverCmd(), dimsTopology, nil),
 		rf(a.riskCmd(), dimsAll, nil), rf(a.reportCmd(), dimsAll, nil), a.historyCmd(), selectable(a.trendCmd()), selectable(a.collectCmd()), selectable(a.watchCmd()),
 		rf(a.capacityCmd(), dimsCapacity, nil), a.assetsCmd(),
@@ -242,7 +243,7 @@ func (a *app) openResources(ctx context.Context, opts bootstrap.Settings) (*boot
 func friendly(err error) error {
 	switch {
 	case errors.Is(err, ledger.ErrNoBatch):
-		return errors.New("还没有台账批次，请先运行 swtele ledger build --snapshot ID")
+		return errors.New("还没有台账批次，请先运行 bin/swtele collect；已有快照可用 swtele ledger build --snapshot ID 导入")
 	case errors.Is(err, workflow.ErrNoDevice):
 		return fmt.Errorf("台账中找不到设备：%s", strings.TrimPrefix(err.Error(), "workflow: no such device: "))
 	}

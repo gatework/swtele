@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -87,21 +88,16 @@ func newCollector(cfg Config, credentials credentialSource, devices *device.Inve
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrCollect, err)
 	}
-	// Publication owns raw, the replay input of the committed ledger. A
-	// failed publication must never replace it with a rolling snapshot.
-	if snapshots == nil {
-
-		snapshots, err = nsnap.Open(filepath.Join(data, "runtime"))
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrCollect, err)
-		}
-	}
 	liveDialer := sync.OnceValues(func() (ops.Dialer, error) {
 		env, err := credentials()
 		if err != nil {
 			return nil, err
 		}
-		d, err := ncbootstrap.SSH(ssh.Options{KnownHosts: cfg.SSH.KnownHosts, HostKeys: ssh.Policy(cfg.SSH.HostKeyPolicy), Jump: cfg.SSH.Jump, Legacy: cfg.SSH.Legacy, Timeout: duration(cfg.SSH.LoginTimeout, 30*time.Second)}, cfg.SSH.ConnectRetries, connector.Options{Credentials: credentials,
+		registry, err := collectionDrivers()
+		if err != nil {
+			return nil, err
+		}
+		d, err := ncbootstrap.SSH(ssh.Options{KnownHosts: cfg.SSH.KnownHosts, HostKeys: ssh.Policy(cfg.SSH.HostKeyPolicy), Jump: cfg.SSH.Jump, Legacy: cfg.SSH.Legacy, Timeout: duration(cfg.SSH.LoginTimeout, 30*time.Second)}, cfg.SSH.ConnectRetries, connector.Options{Credentials: credentials, Registry: registry,
 			Port: cfg.SSH.Port, Timeout: duration(cfg.SSH.CommandTimeout, 5*time.Minute),
 		}, env)
 		if err != nil {
@@ -128,6 +124,7 @@ func (c *collector) Open(ctx context.Context, d device.Device, fn func(context.C
 	if err != nil {
 		return err, nil
 	}
+	d.Platform = strings.ToLower(strings.TrimSpace(d.Platform))
 	return dialer.Open(ctx, d, fn)
 }
 
@@ -144,28 +141,33 @@ func (c *collector) Collect(ctx context.Context, selection device.Selector, pare
 	if len(targets) == 0 {
 		return workflow.CollectResult{}, workflow.ErrNoCaptures
 	}
-	return c.collect(ctx, targets, nil, events)
+	if events.StartedAt.IsZero() {
+		events.StartedAt = time.Now().UTC()
+	}
+	if events.Prepare != nil {
+		if err := events.Prepare(ctx, targets); err != nil {
+			return workflow.CollectResult{Devices: len(targets)}, err
+		}
+	}
+	return c.full(ctx, targets, events)
 }
 
 // collectionInventory keeps an immutable iteration view for matching observed
 // aliases. Exact refresh requests use the validated inventory's address index.
 type collectionInventory struct {
 	*device.Inventory
-	supported []device.Device
+	all []device.Device
 }
 
 func collectible(inv *device.Inventory) collectionInventory {
-	devices := slices.DeleteFunc(inv.All(), func(d device.Device) bool {
-		return !vendors.HasProfile(d.Platform)
-	})
-	return collectionInventory{Inventory: inv, supported: devices}
+	return collectionInventory{Inventory: inv, all: inv.All()}
 }
 
-// Targets returns the inventory devices of a supported platform matching
+// Targets returns the complete inventory membership matching
 // the selectors (all when none).
 func (c *collector) Targets(selection device.Selector, parent *ledger.Ledger) ([]device.Device, error) {
 	var out []device.Device
-	for _, d := range c.inv.supported {
+	for _, d := range c.inv.all {
 		if !selection.MayMatchAddress(d.Mgmt) {
 			continue
 		}
@@ -252,7 +254,7 @@ func (c *collector) collect(ctx context.Context, targets []device.Device, dims [
 	var mu sync.Mutex
 	current := make(map[netip.Addr]capture.Capture, len(ready))
 	rep, err := ops.Collect(ctx, ops.CollectRequest{
-		Devices: ready, Dimensions: dims, Probes: c, Dialer: c, Events: collectionEvents(events, len(ready)),
+		Devices: ready, Dimensions: dims, Probes: c, Dialer: c, RequireIdentity: true, Events: collectionEvents(events, len(ready)),
 		OnReceipt: func(rc cache.Receipt) {
 			// The rolling cache was updated; the ledger has its own commit point.
 			rc.Stored = false

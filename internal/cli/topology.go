@@ -40,7 +40,7 @@ func (a *app) topologyCmd() *cobra.Command {
 			devs := expand(s, hops)
 			all := s.q.Links(devs)
 			rows := query.Filter(all, pred)
-			t := &report.Table{Columns: []string{"本端", "端口", "对端", "对端端口", "状态", "速率", "不一致"}}
+			t := &report.Table{Columns: []string{"本端", "端口", "对端", "对端端口", "状态", "速率", "不一致", "本端发现协议", "对端发现协议"}}
 			stats := map[topology.State]int{}
 			for _, r := range rows {
 				stats[r.Link.State]++
@@ -52,7 +52,8 @@ func (a *app) topologyCmd() *cobra.Command {
 				for _, m := range query.Mismatches(r) {
 					diff = append(diff, mismatchNames[m])
 				}
-				t.Add(r.Link.A.Device.Name(), r.Link.A.Port, peerName(r.Link.B), dash(r.Link.B.Port), linkText[r.Link.State], sp, dash(strings.Join(diff, "、")))
+				t.Add(r.Link.A.Device.Name(), r.Link.A.Port, peerName(r.Link.B), dash(r.Link.B.Port), linkText[r.Link.State], sp, dash(strings.Join(diff, "、")),
+					dash(strings.Join(r.Link.Neighbor.ObservedProtocols(), "/")), dash(strings.Join(r.Link.Reversed().Neighbor.ObservedProtocols(), "/")))
 			}
 			if format := a.outputFormat(o.format); format == "dot" || format == "mermaid" {
 				shown, err := selectedRows(&o, t, rows)
@@ -76,7 +77,7 @@ func (a *app) topologyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&mismatch, "mismatch", "", flagMismatch)
 	cmd.Flags().BoolVar(&anyMismatch, "any-mismatch", false, flagAnyMismatch)
 	o.add(cmd, 300, "dot", "mermaid")
-	cmd.AddCommand(a.objectCmd("node", "手工节点"), a.objectCmd("link", "手工链路"), a.refreshable(a.topologyMapCmd(), dimsTopology, neighbors))
+	cmd.AddCommand(a.routingPeersCmd(), a.objectCmd("node", "手工节点"), a.objectCmd("link", "手工链路"), a.refreshable(a.topologyMapCmd(), dimsTopology, neighbors))
 	return cmd
 }
 
@@ -262,15 +263,18 @@ func inventoryYAML(cs []topology.Candidate) string {
 }
 
 type linkSummary struct {
-	From       portEnd            `json:"from"`
-	To         portEnd            `json:"to"`
-	State      topology.State     `json:"state"`
-	Speed      swtele.Opt[uint64] `json:"speed_bps"`
-	Mismatches []string           `json:"mismatches,omitempty"`
+	From          portEnd            `json:"from"`
+	To            portEnd            `json:"to"`
+	State         topology.State     `json:"state"`
+	Speed         swtele.Opt[uint64] `json:"speed_bps"`
+	FromProtocols []string           `json:"from_protocols,omitempty"`
+	ToProtocols   []string           `json:"to_protocols,omitempty"`
+	Mismatches    []string           `json:"mismatches,omitempty"`
 }
 
 func summarizeLink(r query.LinkRow) linkSummary {
 	s := linkSummary{From: observedEnd(r.Link.A), To: observedEnd(r.Link.B), State: r.Link.State, Mismatches: query.Mismatches(r)}
+	s.FromProtocols, s.ToProtocols = r.Link.Neighbor.ObservedProtocols(), r.Link.Reversed().Neighbor.ObservedProtocols()
 	if r.Local != nil {
 		s.Speed = r.Local.Speed
 	}

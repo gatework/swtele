@@ -23,7 +23,7 @@ const (
 )
 
 // rejections are the bodies CLIs print for a command they refuse.
-var rejections = regexp.MustCompile(`^\s*(?:% ?(?:Unrecognized command|Invalid (?:input|command)|Incomplete command|Too many parameters|Wrong parameter|Ambiguous command)|\^-+unrecognized keyword|Error: unknown command|Unknown command)`)
+var rejections = regexp.MustCompile(`^\s*(?:% ?(?:Unrecognized command|Invalid (?:input|command)|Incomplete command|Too many parameters|Wrong parameter|Ambiguous command)|\^-+unrecognized keyword|Error: unknown command|Unknown command|Invalid syntax\.?\s*$|Invalid command[.!]?\s*$)`)
 
 // menuPrompt matches the menu prompts of Alteon, which change with the
 // menu: ">> Standalone ADC - Information#", ">> Port 1 Statistics#".
@@ -156,7 +156,12 @@ func (d *Doc) Issue(code string, l *parse.Line, fields ...evidence.Field) {
 // CheckCount consumes a labelled total and compares it with decoded records.
 // A present zero is evidence, even when the body contained some records.
 func (d *Doc) CheckCount(label string, actual int) {
-	for _, line := range d.Lines {
+	d.CheckSectionCount(d.Lines, label, actual)
+}
+
+// CheckSectionCount compares a total with rows in the same process or VRF.
+func (d *Doc) CheckSectionCount(lines []parse.Line, label string, actual int) {
+	for _, line := range lines {
 		key, value, ok := Label(line.Text)
 		if !ok || !strings.EqualFold(key, label) {
 			continue

@@ -14,6 +14,7 @@ import (
 	"github.com/gatework/expect/record"
 	"github.com/gatework/netops/assess"
 	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/credential"
@@ -34,25 +35,30 @@ import (
 // fakeDialer answers every command with a canned Comware output, or its
 // own answer when it has one.
 type fakeDialer struct {
-	asked    []string
-	opened   []netip.Addr
-	own      map[string]string
-	offline  map[netip.Addr]bool
-	recorded *capture.Prompts
-	stopAt   string
-	at       time.Time
+	failOpen    int
+	configReads int
+	configText  string
+	configErr   error
+	asked       []string
+	opened      []netip.Addr
+	own         map[string]string
+	offline     map[netip.Addr]bool
+	recorded    *capture.Prompts
+	stopAt      string
+	at          time.Time
 }
 
 type fakeSession struct{ d *fakeDialer }
 
 var answers = map[string]string{
+	"display version":         "H3C Comware Software, Version 7.1, Release R1\nH3C LAB uptime is 3 hours\n",
 	"display interface brief": "Brief information on interfaces in bridge mode:\nInterface            Link Speed   Duplex Type PVID Description\nGE1/0/1              UP   1G(a)   F(a)   A    10   pc\n",
 	"display cpu-usage":       "Slot 1 CPU 0 CPU usage:\n      5% in last 5 seconds\n      4% in last 1 minute\n      3% in last 5 minutes\n",
 }
 
 func (f *fakeDialer) Open(ctx context.Context, d device.Device, fn func(context.Context, ops.Session) error) (error, error) {
 	f.opened = append(f.opened, d.Mgmt)
-	if f.offline[d.Mgmt] {
+	if f.offline[d.Mgmt] || f.failOpen == len(f.opened) {
 		return errors.New("device unavailable"), nil
 	}
 	return fn(ctx, fakeSession{f}), nil
@@ -82,6 +88,20 @@ func (s fakeSession) Collect(_ context.Context, cmds []string) (capture.Capture,
 	}
 	return c, nil
 }
+func (s fakeSession) ConfigCapture(ctx context.Context) (string, capture.Capture, error) {
+	s.d.configReads++
+	read, at := s.d.configText, s.d.at
+	if read == "" {
+		read = "sysname sw1\nreturn"
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	command := "display current-configuration"
+	raw := capture.Capture{Prompt: "<sw1>", Outputs: []capture.Output{{Command: command, Raw: command + "\n" + read + "\n<sw1>", Prompt: "<sw1>", RecordedAt: at}}}
+	return read, raw, s.d.configErr
+}
+
 func (fakeSession) Write(context.Context, change.Command) error { return nil }
 func (fakeSession) Save(context.Context) error                  { return nil }
 func (fakeSession) CanCheckpoint() bool                         { return false }
@@ -120,18 +140,18 @@ func TestCollect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cr.Devices != 1 || cr.Collected != 1 || ir.Decoded != 1 {
+	if cr.Devices != 2 || cr.Collected != 1 || ir.Decoded != 1 || fd.configReads != 1 || !slices.Equal(cr.Unsupported, []string{fw.Mgmt.String()}) {
 		t.Fatalf("collect %+v import %+v", cr, ir)
 	}
-	if want := len(vendors.Profile("h3c", false)); len(fd.asked) != want {
-		t.Errorf("asked %d commands, want the %d of the profile", len(fd.asked), want)
+	if want := vendors.Profile("h3c", false); !slices.Equal(fd.asked, want) {
+		t.Errorf("unexpected default command order: %v", fd.asked)
 	}
 	v, err := app.Open(t.Context(), "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	d := v.Ledger.Device("sw1")
-	if d == nil || d.Interfaces.Get("GE1/0/1") == nil || d.System.CPU[0].Min5.V != 3 || d.Identity.Platform != "h3c" {
+	if d == nil || d.RunningVersion() != "7.1 R1" || d.System.Uptime.Or(0) != 3*time.Hour || d.Interfaces.Get("GE1/0/1") == nil || d.System.CPU[0].Min5.V != 3 || d.Identity.Platform != "h3c" {
 		t.Fatalf("ledger device %+v", d)
 	}
 }
@@ -274,7 +294,7 @@ func TestRefresh(t *testing.T) {
 
 func TestCollectorParsesRecordingSettingsOnlyForLiveWork(t *testing.T) {
 	env := map[string]string{"EXPECT_RECORD": "invalid"}
-	c, err := newCollector(Config{}, func() (map[string]string, error) { return env, nil }, nil, t.TempDir(), nil, false)
+	c, err := newCollector(Config{}, func() (map[string]string, error) { return env, nil }, nil, t.TempDir(), testSnapshots(t), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,8 +326,8 @@ func TestSharedRuntimeKeepsRoundEvidenceSeparate(t *testing.T) {
 	inv := f.c.inv.Inventory
 	fleet := nsnap.NewFleet(t.TempDir(), inv)
 	f.c.snapshots = fleet
-	d := f.c.inv.supported[0]
-	old := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "display version", Raw: "old", RecordedAt: time.Now().Add(-time.Hour)}}}
+	d := f.c.inv.all[0]
+	old := capture.Capture{Host: d.Mgmt, DeviceKey: cache.DeviceKey(d, d.Labels["view"]), Outputs: []capture.Output{{Command: "display version", Raw: "old", RecordedAt: time.Now().Add(-time.Hour)}}}
 	if _, err := fleet.Merge(t.Context(), old); err != nil {
 		t.Fatal(err)
 	}

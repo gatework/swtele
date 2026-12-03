@@ -32,7 +32,7 @@ func TestHistoryArchiveCommands(t *testing.T) {
 		at := at.Add(time.Duration(i) * time.Hour)
 		d := counterSwitch(at, uint64(i))
 		d.System.Version = []string{"old", "new"}[i]
-		for _, dim := range []evidence.Dimension{swtele.DimSystem, swtele.DimARP, swtele.DimMAC} {
+		for _, dim := range []evidence.Dimension{swtele.DimSystem, swtele.DimVersion, swtele.DimARP, swtele.DimMAC} {
 			d.Collect(dim, at)
 			d.Observe(dim, evidence.StatusComplete)
 		}

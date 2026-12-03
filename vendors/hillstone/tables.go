@@ -15,25 +15,25 @@ import (
 
 var (
 	verProduct = regexp.MustCompile(`^Product name: (\S+)\s+S/N: (\S+)`)
-	verVersion = regexp.MustCompile(`StoneOS software, Version (\S+)`)
+	verVersion = regexp.MustCompile(`^(?:Hillstone Networks )?StoneOS software, Version (\S+)`)
 	verBoot    = regexp.MustCompile(`^Boot file is (\S+)`)
 	verUptime  = regexp.MustCompile(`^Uptime is (.+)$`)
-	verInfo    = regexp.MustCompile(`(?i)^\s*(?:Copyright\b|Built by \S+ \d{4}/\d{1,2}/\d{1,2}\b|System language is\b|[\w-]+ (?:feature|magic|engine version)\s*:|[\w-]+ signature engine\b)`)
+	verInfo    = regexp.MustCompile(`(?i)^\s*(?:Copyright\b|Built by \S+ \d{4}/\d{1,2}/\d{1,2}\b|System language is\b|[\w-]+(?: file engine)? (?:feature|magic|engine version)\s*:|[\w-]+ signature engine\b)`)
 )
+
+// RecognizesVersion reports whether a trimmed line is the StoneOS software banner.
+func RecognizesVersion(line string) bool { return verVersion.MatchString(line) }
 
 func decodeVersion(doc *clidoc.Doc, st *state) {
 	var f facts.Facts
 	for _, l := range doc.Lines {
-		switch text := l.Text; {
+		switch text := strings.TrimSpace(l.Text); {
 		case verProduct.MatchString(text):
 			m := verProduct.FindStringSubmatch(text)
 			f.Model, f.Serial = m[1], m[2]
-		case verBoot.MatchString(text):
-			f.Version = verBoot.FindStringSubmatch(text)[1]
+		case verBoot.MatchString(text): // The boot image identifies a file, not the running release.
 		case verVersion.MatchString(text):
-			if f.Version == "" {
-				f.Version = verVersion.FindStringSubmatch(text)[1]
-			}
+			f.Version = verVersion.FindStringSubmatch(text)[1]
 		case verUptime.MatchString(text):
 			f.Uptime = verUptime.FindStringSubmatch(text)[1]
 		case verInfo.MatchString(text):
@@ -252,14 +252,33 @@ func decodeMAC(doc *clidoc.Doc, st *state) {
 	}
 }
 
-var vrRow = regexp.MustCompile(`^(?:Total VR count:|\s*Name\s+Zone-count|\s*\S+\s+\d+\s+\d+\s*$)`)
-
-// decodeVRouter only accounts for the virtual router list.
-func decodeVRouter(doc *clidoc.Doc, _ *state) {
+func decodeVRouter(doc *clidoc.Doc, st *state) {
+	header := false
+	count := 0
 	for _, l := range doc.Lines {
-		if blank(l.Text) || clidoc.Rule(l.Text) || vrRow.MatchString(l.Text) {
-			doc.Mark(l)
+		f := strings.Fields(l.Text)
+		s := strings.TrimSpace(l.Text)
+		switch {
+		case strings.Join(f, " ") == "Name Zone-count VR_ID":
+			header = true
+		case clidoc.Rule(s):
+		case strings.HasPrefix(s, "Total VR count:"):
+			continue
+		case header && len(f) == 3:
+			id := clidoc.Int(f[2])
+			if !id.OK || id.V < 0 || !clidoc.Uint(f[1]).OK {
+				continue
+			}
+			st.dev.L3.VRFs = append(st.dev.L3.VRFs, swtele.VRF{Name: f[0], ID: id})
+			count++
+		default:
+			continue
 		}
+		doc.Mark(l)
+	}
+	doc.CheckCount("Total VR count", count)
+	if !header {
+		doc.Issue(clidoc.IssueValue, nil)
 	}
 }
 
@@ -278,7 +297,7 @@ func decodeOSPF(doc *clidoc.Doc, st *state) {
 			m := ospfRow.FindStringSubmatch(l.Text)
 			p := swtele.Peer{Proto: swtele.ProtoOSPF, RouterID: m[1], State: strings.ReplaceAll(m[3], " ", ""), Interface: m[6]}
 			p.Address, _ = netip.ParseAddr(m[5])
-			p.Established = strings.HasPrefix(strings.ToLower(p.State), "full")
+			p.Established = clidoc.OSPFEstablished(p.State)
 			st.dev.L3.Peers = append(st.dev.L3.Peers, p)
 		default:
 			continue

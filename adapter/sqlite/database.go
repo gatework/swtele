@@ -132,7 +132,9 @@ func readView(ctx context.Context, dir string, noWAL bool, query func(*sql.DB) e
 		return fmt.Errorf("sqlite: register read-only view: %w", err)
 	}
 	defer func() { err = errors.Join(err, view.Close()) }()
-	dsn := "file:" + databaseName + "?vfs=" + url.QueryEscape(name) + "&_pragma=locking_mode(EXCLUSIVE)&_pragma=query_only(ON)"
+	// Large historical joins may need temporary B-trees. The read-only VFS
+	// cannot create their backing files, so keep each connection's scratch in memory.
+	dsn := "file:" + databaseName + "?vfs=" + url.QueryEscape(name) + "&_pragma=locking_mode(EXCLUSIVE)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)"
 	// A closed WAL-mode database has no log. Permit only this generation to open without
 	// a journal file. A WAL appearing during the query invalidates and retries the result.
 	if noWAL {

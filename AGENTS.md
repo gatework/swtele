@@ -53,4 +53,4 @@
 - 私有语料：`make corpus SWTELE_CORPUS=~/Documents/Snapshots/devices`。会检查六个厂商的每条命令都完整解析、无未识别行，并跑一遍拓扑与定位；只输出聚合计数。用 `SWTELE_VENDOR=<名称>` 可单独查看某个二期厂商。
 - 用 CLI 做验证时，一律使用临时的 HOME（例如 scratchpad 下的目录）。HOME 为空时程序会拒绝运行。
 - 模糊测试：`make fuzz`。
-- 在线采集（collect/watch）已用假 Dialer 测通，但未经实机验证。新增的采集命令须实机验证后才能进入默认采集清单（`vendors/profile.go`）。
+- collect/watch 的在线路径用假 Dialer 验证。新增命令须通过实机验证后才能加入默认清单。在 `../net-connector/vendors/<厂商>` 的驱动中声明命令，再从 swtele 运行 `go generate ./vendors` 更新清单。

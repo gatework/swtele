@@ -60,7 +60,7 @@ func TestAccountEveryOutput(t *testing.T) {
 	c := capture.Capture{Outputs: []capture.Output{
 		{Command: prefix + "1", Raw: "new layout"},
 		{Command: "show version", Raw: "StoneOS software, Version 5.0"},
-		{Command: "show version", Raw: "StoneOS software, Version 6.0"},
+		{Command: "show version", Raw: "StoneOS software, Version 6.0\nUptime is 0 seconds"},
 		{Command: "unexpected input", Raw: "% Invalid input"},
 		{Command: "another unexpected command", Raw: "apparently valid data"},
 	}}
@@ -153,7 +153,7 @@ func TestLastRepeatedAnswerOwnsVersion(t *testing.T) {
 	t.Parallel()
 	const cmd = "show version"
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	good := capture.Output{Command: cmd, Raw: "StoneOS software, Version 6.0"}
+	good := capture.Output{Command: cmd, Raw: "StoneOS software, Version 6.0\nUptime is 0 seconds"}
 	refused := capture.Output{Command: cmd, Failure: failure.CodeRejected}
 	for _, tc := range []struct {
 		outs    []capture.Output
@@ -197,21 +197,25 @@ func TestVersionEvidence(t *testing.T) {
 		{vendors.Comware, "display version", "H3C Comware Software, Version 7.1.070, Release 6126P20\nSW-TEST uptime is 2 days", "7.1.070 6126P20", "SW-TEST", "", ""},
 		{vendors.NXOS, "show version", "  NXOS: version 10.4(1) [build]\n  cisco Nexus9000 TEST (Supervisor)\nDevice name: leaf\nProcessor Board ID TEST01\nKernel uptime is 2 days", "10.4(1)", "Nexus9000 TEST", "TEST01", "leaf"},
 		{vendors.Hillstone, "show version", "StoneOS software, Version 5.5", "5.5", "", "", ""},
-		{vendors.Hillstone, "show version", "Boot file is test.img\nBuilt by builder 2025/10/30 15:00\nStoneOS software, Version 5.5\nProduct name: SG-TEST S/N: TEST01\nUptime is 2 days", "test.img", "SG-TEST", "TEST01", ""},
+		{vendors.Hillstone, "show version", "Boot file is test.img\nBuilt by builder 2025/10/30 15:00\nStoneOS software, Version 5.5\nProduct name: SG-TEST S/N: TEST01\nUptime is 2 days", "5.5", "SG-TEST", "TEST01", ""},
 		{vendors.IOS, "show version", "Cisco IOS Software, Version 15.2(4), RELEASE SOFTWARE\nleaf uptime is 2 days\ncisco SW-TEST (MIPS) processor\nProcessor board ID TEST01", "15.2(4)", "SW-TEST", "TEST01", "leaf"},
 	} {
 		t.Run(tc.platform+"/"+tc.version, func(t *testing.T) {
 			t.Parallel()
 			dims := []evidence.Dimension{swtele.DimSystem}
-			if slices.Contains(vendors.CommandsFor(tc.platform, dims, false), tc.command) ||
+			if !slices.Contains(vendors.CommandsFor(tc.platform, dims, false), tc.command) ||
 				!slices.Contains(vendors.CommandsFor(tc.platform, dims, true), tc.command) {
-				t.Errorf("%s should feed system only when extras are enabled", tc.command)
+				t.Errorf("%s should feed system by default", tc.command)
+			}
+			baseline := evidence.StatusComplete
+			if !strings.Contains(strings.ToLower(tc.body), "uptime is") {
+				baseline = evidence.StatusPartial
 			}
 			for _, sample := range []struct {
 				body string
 				want evidence.Status
 			}{
-				{tc.body, evidence.StatusComplete},
+				{tc.body, baseline},
 				{tc.body + "\n" + garbage, evidence.StatusPartial},
 				{garbage, evidence.StatusFailed},
 				{" \n\t", evidence.StatusFailed},
@@ -359,7 +363,8 @@ func TestCDPRequiresUniqueRemote(t *testing.T) {
 		} {
 			d := decode(t, platform, "core#", out("core#", "show lldp neighbors detail", tc.lldp+"\n"),
 				out("core#", "show cdp neighbors detail", tc.cdp+"\n"))
-			if got := len(d.Neighbors); got != tc.want || (d.Neighbors[0].Platform != "") != (tc.want == 1) {
+			if got := len(d.Neighbors); got != tc.want || (d.Neighbors[0].Platform != "") != (tc.want == 1) ||
+				(len(d.Neighbors[0].ObservedProtocols()) == 2) != (tc.want == 1) {
 				t.Errorf("%s neighbors=%+v, want %d", platform, d.Neighbors, tc.want)
 			}
 		}
@@ -442,13 +447,29 @@ func TestPlatformContracts(t *testing.T) {
 func TestIOSVersion(t *testing.T) {
 	t.Parallel()
 	const cmd = "show version"
-	if slices.Contains(vendors.Profile("ios", false), cmd) || !slices.Contains(vendors.CommandsFor("ios", []evidence.Dimension{swtele.DimSystem}, true), cmd) {
-		t.Fatal("show version must be opt-in and feed system")
+	if !slices.Contains(vendors.Profile("ios", false), cmd) || !slices.Contains(vendors.CommandsFor("ios", []evidence.Dimension{swtele.DimSystem}, true), cmd) {
+		t.Fatal("show version must be a default system probe")
 	}
 	for _, banner := range []string{"Cisco IOS XE Software, Version 17.12.1", "Cisco IOS Software, Test Software (TEST), Version 17.12.1, RELEASE SOFTWARE"} {
 		d := decode(t, "ios", "core#", out("core#", cmd, banner+"\ncore uptime is 2 days\nProcessor board ID SYNTH1\nModel Number: Lab-1\n"))
 		if d.System.Version != "17.12.1" || d.System.Hostname != "core" || d.System.Serial != "SYNTH1" || d.System.Model != "Lab-1" || d.System.Uptime.Or(0) != 48*time.Hour {
 			t.Fatalf("invalid system facts: %+v", d.System)
+		}
+	}
+}
+
+func TestRouteOnlyPlatformDetection(t *testing.T) {
+	for _, tc := range []struct{ cmd, body, want string }{
+		{"show ip route", "Routing Table for Virtual Router <tenant>", vendors.Hillstone},
+		{"show ipv6 route", "IPv6 Routing Table - default - 0 entries", vendors.IOS},
+		{"show ip route", "Gateway of last resort is not set", vendors.IOS},
+		{"show ip route vrf all", `IP Route Table for VRF "default"`, vendors.NXOS},
+		{"show ip route vrf all", "% Invalid input", ""},
+		{"show ip route vrf all | include 192.0.2", "Gateway of last resort is not set", ""},
+	} {
+		c := capture.Capture{Outputs: []capture.Output{{Command: tc.cmd, Raw: tc.body}}}
+		if got, ok := vendors.Resolve("", c); ok != (tc.want != "") || got != tc.want {
+			t.Errorf("Resolve(%q) = %q, want %q", tc.cmd, got, tc.want)
 		}
 	}
 }

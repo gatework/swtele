@@ -1,11 +1,13 @@
 package ledger_test
 
 import (
+	"encoding/json"
 	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -40,5 +42,25 @@ func TestNeighborModelBelongsToItsLedger(t *testing.T) {
 	b.System.Model = "observed"
 	if got := ledger.New("", at, []*swtele.Device{a, b}).AddressOwner(b.Identity.Mgmt); got.System.Model != "observed" || got.System.ModelFrom == "neighbor" {
 		t.Fatal("runtime model superseded")
+	}
+}
+
+func TestOptionalReportedRouteColumnsPreserveHistoricalDigest(t *testing.T) {
+	t.Parallel()
+	const old = `[{"vrf":"","family":"ipv4","observed_at":"2026-01-02T03:04:05Z","coverage":"complete","entries":[{"prefix":"192.0.2.0/24","protocol":"connected","selected":true,"next_hops":[{"preference":0,"metric":0,"action":"connected","interface":"Vlan-interface8"}]}]}]`
+	var d swtele.Device
+	if err := json.Unmarshal([]byte(old), &d.L3.Forwarding); err != nil {
+		t.Fatal(err)
+	}
+	want := evidence.DigestString(old)
+	digest, err := ledger.ForwardingDigest(&d)
+	if err != nil || digest != want {
+		t.Fatalf("historical route digest %s, want %s: %v", digest, want, err)
+	}
+	h := &d.L3.Forwarding[0].Entries[0].NextHops[0]
+	h.Reported = swtele.ReportedRouteFields{Protocol: "Direct", NextHop: "192.0.2.1", Interface: "Vlan8"}
+	withColumns, err := ledger.ForwardingDigest(&d)
+	if err != nil || withColumns == want {
+		t.Fatalf("reported columns missing from new digest: %v", err)
 	}
 }

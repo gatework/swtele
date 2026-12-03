@@ -18,13 +18,14 @@ func TestInterruptedCommandPlanSurvivesRefreshAndReplay(t *testing.T) {
 	f := newOnlineFixture(t)
 	ctx := t.Context()
 	f.app.Retain = 1
-	h := f.c.inv.supported[0].Mgmt
+	h := f.c.inv.all[0].Mgmt
 	sel, err := device.ParseSelector(h.String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	at := time.Now().UTC().Add(-20 * time.Minute)
 	f.dial.stopAt, f.dial.at = "display link-aggregation verbose", at
+	f.dial.failOpen = 2 // The follow-up session is also unavailable.
 	f.dial.own = map[string]string{
 		"display interface":            "GigabitEthernet1/0/1\nCurrent state: UP\n",
 		"display interface brief down": "Interface            Link Cause\n",
@@ -79,7 +80,7 @@ func TestInterruptedCommandPlanSurvivesRefreshAndReplay(t *testing.T) {
 		t.Fatalf("strict live query accepted an incomplete command plan: %v", err)
 	}
 	f.dial.stopAt, f.dial.at = "", at.Add(time.Minute)
-	for _, id := range f.c.inv.supported[:2] {
+	for _, id := range f.c.inv.all[:2] {
 		// Both a selective refresh of the affected device and an unrelated
 		// host's publication must leave the original partial observation intact.
 		res, _, err := f.app.Refresh(ctx, v, workflow.RefreshRequest{
@@ -126,7 +127,7 @@ func TestInterruptedCommandPlanSurvivesRefreshAndReplay(t *testing.T) {
 func TestSharedCommandKeepsCurrentAndStoredEvidenceSeparate(t *testing.T) {
 	t.Parallel()
 	f := newOnlineFixture(t)
-	h := f.c.inv.supported[0].Mgmt.String()
+	h := f.c.inv.all[0].Mgmt.String()
 	old := f.parent.Ledger.Device(h)
 	at := time.Now().UTC().Add(-time.Minute)
 	f.dial.at = at

@@ -35,6 +35,20 @@ var ErrNoBatch = errors.New("ledger: no batch")
 // ErrRebuildRequired identifies a ledger that predates the indexed evidence contract.
 var ErrRebuildRequired = errors.New("ledger: incompatible batch; rebuild with ledger build --snapshot ID")
 
+// CollectionSource is the outcome of an inventory sync or external evidence source
+// within this publication. Hosts contains the intersection requested from a producer.
+type CollectionSource struct {
+	Baseline     string            `json:"from_batch,omitempty"`
+	HostFailures map[string]string `json:"host_failures,omitempty"`
+	Name         string            `json:"name"`
+	Kind         string            `json:"kind"`
+	Status       string            `json:"status"`
+	Reason       string            `json:"reason,omitempty"`
+	Batch        string            `json:"batch,omitempty"`
+	Hosts        []string          `json:"hosts,omitempty"`
+	Failed       []string          `json:"failed_hosts,omitempty"`
+}
+
 // Manifest describes one stored batch.
 type Manifest struct {
 	// External holds the staged observation sidecar until the file store publishes it.
@@ -44,12 +58,13 @@ type Manifest struct {
 	AssessPolicy   json.RawMessage `json:"assess_policy,omitempty"`
 	ExternalDigest evidence.Digest `json:"external_sha256,omitempty"`
 	// ExternalSources maps each named source to the digest of its indexed snapshot.
-	ExternalSources map[string]evidence.Digest `json:"external_sources,omitempty"`
-	ObservationSkew time.Duration              `json:"observation_skew_ns,omitempty"`
-	Schema          int                        `json:"schema"`
-	Batch           string                     `json:"batch"`
-	At              time.Time                  `json:"at"`
-	Source          string                     `json:"source,omitempty"`
+	ExternalSources   map[string]evidence.Digest `json:"external_sources,omitempty"`
+	CollectionSources []CollectionSource         `json:"collection_sources,omitempty"`
+	ObservationSkew   time.Duration              `json:"observation_skew_ns,omitempty"`
+	Schema            int                        `json:"schema"`
+	Batch             string                     `json:"batch"`
+	At                time.Time                  `json:"at"`
+	Source            string                     `json:"source,omitempty"`
 	// Totals summarize the fleet represented by the device index.
 	Totals Totals `json:"summary"`
 	// Parent is the batch a refresh derived this one from, and Refreshed
@@ -119,9 +134,26 @@ func New(batch string, at time.Time, devices []*swtele.Device) *Ledger {
 	return newLedger(batch, at, devices, nil, nil)
 }
 
+// NewWithInventory indexes a runtime observation once, using the inventory
+// to recognize managed neighbors outside the observed devices.
+func NewWithInventory(batch string, at time.Time, devices []*swtele.Device, inventory []device.Device) *Ledger {
+	l := indexIdentities(batch, at, devices)
+	ids := l.identities.withInventory(inventory)
+	l.scope = &ids
+	l.indexObservations(nil)
+	return l
+}
+
 func newLedger(batch string, at time.Time, devices []*swtele.Device, scope *neighborIdentities, index map[string]DeviceIndex) *Ledger {
+	l := indexIdentities(batch, at, devices)
+	l.scope = scope
+	l.indexObservations(index)
+	return l
+}
+
+func indexIdentities(batch string, at time.Time, devices []*swtele.Device) *Ledger {
 	l := &Ledger{
-		Batch: batch, At: at, devices: slices.Clone(devices), scope: scope,
+		Batch: batch, At: at, devices: slices.Clone(devices),
 		byMgmt: map[netip.Addr]*swtele.Device{}, identities: newNeighborIdentities(),
 		arp: map[netip.Addr][]ARPRef{}, arpMAC: map[swtele.MAC][]ARPRef{}, macs: map[swtele.MAC][]MACRef{}, ports: map[portKey]int{},
 		router: map[*swtele.Device]bool{}, gateway: map[*swtele.Device]bool{},
@@ -130,11 +162,6 @@ func newLedger(batch string, at time.Time, devices []*swtele.Device, scope *neig
 	for _, d := range l.devices {
 		l.indexIdentity(d)
 	}
-	l.enrichModels(index)
-	for _, d := range l.devices {
-		l.indexTables(d)
-	}
-	l.findRouters()
 	return l
 }
 
@@ -424,6 +451,14 @@ func (l *Ledger) neighborModels() map[*swtele.Device]string {
 		}
 	}
 	return models
+}
+
+func (l *Ledger) indexObservations(index map[string]DeviceIndex) {
+	l.enrichModels(index)
+	for _, d := range l.devices {
+		l.indexTables(d)
+	}
+	l.findRouters()
 }
 
 func (l *Ledger) indexIdentity(d *swtele.Device) {

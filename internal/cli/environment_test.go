@@ -53,7 +53,7 @@ func runDocument(t *testing.T, home string, want int, args ...string) queryDocum
 func versionSnapshot(t *testing.T, dir, address, release string, at time.Time) {
 	t.Helper()
 	c := capture.Capture{Host: netip.MustParseAddr(address), Prompt: "<leaf>", Outputs: []capture.Output{
-		{Command: "display version", Raw: "H3C Comware Software, Version 7, Release " + release, RecordedAt: at},
+		{Command: "display version", Raw: "H3C Comware Software, Version 7, Release " + release + "\nH3C LAB uptime is 1 day 12 seconds", RecordedAt: at},
 		{Command: "display interface brief", Raw: "Brief information on interfaces in bridge mode:\n", RecordedAt: at},
 	}}
 	if err := nsnap.WriteDir(t.Context(), filepath.Join(dir, address), c); err != nil {
@@ -123,34 +123,21 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 	versionSnapshot(t, snapshots, "192.0.2.2", "EXCLUDED", at)
 	run(0, "cache", "import", snapshots, "--select", "site=lab", "--exclude", "id=b")
 	latest := filepath.Join((nboot.Env{Home: home, App: "swtele"}).ToolDir("test"), "ledger", "LATEST")
-	for _, offline := range []bool{false, true} {
-		args := []string{"assets", "software", "site=lab", "--select", "id=a"}
-		mode, source := "auto", cache.SourceReused
-		if offline {
-			args, mode, source = append(args, "--offline"), "offline", cache.SourceStored
-		}
-		doc := run(0, args...)
-		fr := doc.Freshness
-		if fr.Mode != mode || fr.Environment != "test" || fr.Batch != "" || len(fr.Devices) != 1 ||
-			fr.Devices[0].Receipt.Source != source || !fr.Devices[0].Oldest.Equal(at) || !strings.Contains(string(doc.Result), "7 CACHE") {
-			t.Fatalf("%s: wrong selected observation or provenance", mode)
-		}
+	cold := run(1, "assets", "software", "--select", "id=a")
+	if cold.Freshness.Batch != "" || len(cold.Freshness.Devices) != 0 {
+		t.Fatal("ordinary first read consulted unpublished device data")
+	}
+	stored := run(0, "assets", "software", "site=lab", "--select", "id=a", "--offline")
+	fr := stored.Freshness
+	if fr.Mode != "offline" || fr.Environment != "test" || len(fr.Devices) != 1 ||
+		fr.Devices[0].Receipt.Source != cache.SourceStored || !fr.Devices[0].Oldest.Equal(at) || !strings.Contains(string(stored.Result), "7 CACHE") {
+		t.Fatal("offline cache fallback lost observation provenance")
 	}
 	for _, args := range [][]string{{"device"}, {"locate", "192.0.2.90"}, {"path", "192.0.2.90", "192.0.2.91"}, {"report"}, {"topology"}, {"risk"}} {
 		doc := run(1, append(args, "--offline", "--select", "id=a")...)
 		if len(doc.Freshness.Devices) != 1 || doc.Freshness.Devices[0].Device.ID != "a" || doc.Freshness.Devices[0].Failure == "" || len(doc.Result) == 0 {
 			t.Fatalf("%s: selection/freshness missing", args[0])
 		}
-	}
-	// Authorize version collection so the cold member reports its real credential error.
-	if err := os.WriteFile(filepath.Join(home, ".gatework", "swtele.yml"), []byte("environment: test\nextra_commands: true\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	mixed := run(1, "assets", "software", "--select", "id=a", "--select", "id=b")
-	fs := mixed.Freshness.Devices
-	if len(fs) != 2 || fs[0].Failure != "" || fs[1].Failure != failure.CodeNoCreds ||
-		!strings.Contains(string(mixed.Result), "7 CACHE") || strings.Contains(string(mixed.Result), "leaf-b") {
-		t.Fatal("mixed auto read lost its successful device or the unavailable device's failure")
 	}
 	if _, err := os.Stat(latest); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("ordinary reads created a ledger batch")
@@ -208,9 +195,9 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 		t.Fatal("pinned read did not use the historical identity and observation")
 	}
 	checkFrozenCollection(t, home, batch, runtimeID)
-	current := run(0, "assets", "software", "id=a", "--select", "site=renamed")
-	if !strings.Contains(string(current.Result), "7 CACHE") || strings.Contains(string(current.Result), "7 HISTORY") {
-		t.Fatal("auto read used a historical row")
+	current := run(0, "assets", "software", "id=a", "--select", "site=lab")
+	if current.Freshness.Batch != batch || !strings.Contains(string(current.Result), "7 HISTORY") {
+		t.Fatal("ordinary read did not use the latest publication")
 	}
 	run(1, "assets", "software", "id=b", "--select", "id=a", "--live")
 	live := run(1, "assets", "software", "--select", "id=a", "--live")
@@ -254,7 +241,7 @@ func TestUnsupportedConfigurationKeepsRuntime(t *testing.T) {
 	writeEnvironment(t, home, "devices:\n  - {id: edge, platform: hillstone, mgmt: 192.0.2.1}\n")
 	host := netip.MustParseAddr("192.0.2.1")
 	c := capture.Capture{Host: host, Prompt: "edge#", Outputs: []capture.Output{
-		{Command: "show version", Raw: "StoneOS software, Version 5.5", RecordedAt: time.Now().UTC()},
+		{Command: "show version", Raw: "StoneOS software, Version 5.5\nUptime is 1 day", RecordedAt: time.Now().UTC()},
 	}}
 	if err := nsnap.WriteDir(t.Context(), filepath.Join(runtime, host.String()), c); err != nil {
 		t.Fatal(err)
@@ -384,4 +371,18 @@ func TestLedgerBuildFreezesForwarding(t *testing.T) {
 		t.Fatal(err)
 	}
 	runDocument(t, home, 1, "device", "192.0.2.1", "--batch", batch, "--offline")
+}
+
+func TestSoftwareDetailOfflineCacheMiss(t *testing.T) {
+	t.Parallel()
+	var rows []struct {
+		Version, Coverage string
+		Uptime            json.RawMessage `json:"uptime_seconds"`
+	}
+	home := t.TempDir()
+	writeEnvironment(t, home, "devices:\n  - {id: lab, mgmt: 192.0.2.3, platform: h3c}\n")
+	doc := runDocument(t, home, 1, "assets", "software", "--detail", "--offline")
+	if err := json.Unmarshal(doc.Result, &rows); err != nil || len(rows) != 1 || rows[0].Coverage != "not_requested" || rows[0].Version != "" || string(rows[0].Uptime) != "null" {
+		t.Fatalf("empty offline cache: %+v, %v", rows, err)
+	}
 }

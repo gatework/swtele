@@ -87,7 +87,12 @@ func (a *app) collectionStatus(cmd *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	l, m, err := r.App.Ledgers.LoadSelected(ctx, a.batch, ledger.Selection{Selectors: []device.Selector{sel}})
+	v, err := r.App.OpenSelected(ctx, a.batch, true, ledger.Selection{Selectors: []device.Selector{sel}})
+	var l *ledger.Ledger
+	var m ledger.Manifest
+	if v != nil {
+		l, m = v.Ledger, v.Manifest
+	}
 	if err != nil && (a.batch != "" || !errors.Is(err, ledger.ErrNoBatch)) {
 		return friendly(err)
 	}
@@ -100,12 +105,14 @@ func (a *app) collectionStatus(cmd *cobra.Command) error {
 		mergeAttempts(known, attempts, r, sel, m.At)
 	}
 	result := struct {
-		Batch    string             `json:"batch,omitempty"`
-		Snapshot string             `json:"snapshot_id,omitempty"`
-		Devices  []deviceCollection `json:"devices"`
-	}{m.Batch, m.SnapshotID, []deviceCollection{}}
+		Batch     string                    `json:"batch,omitempty"`
+		Snapshot  string                    `json:"snapshot_id,omitempty"`
+		Devices   []deviceCollection        `json:"devices"`
+		Sources   []ledger.CollectionSource `json:"sources,omitempty"`
+		Readiness []queryPreparation        `json:"readiness,omitempty"`
+	}{m.Batch, m.SnapshotID, []deviceCollection{}, selectedSources(m.CollectionSources, known, sel), a.collectionReadiness(v, r, sel)}
 	t := term.NewTable("设备", "最近尝试", "台账观测", "完整维度", "已采维度", "失败维度", "结果")
-	incomplete := len(known) == 0
+	incomplete := len(known) == 0 || sourceGaps(result.Sources) != nil
 	for _, h := range slices.SortedFunc(maps.Keys(known), netip.Addr.Compare) {
 		row := known[h]
 		reason := cmp.Or(string(row.AttemptFailure), string(row.Receipt.Failure), row.Gap)
@@ -126,6 +133,8 @@ func (a *app) collectionStatus(cmd *cobra.Command) error {
 		err = a.invocation.WriteResult(result, nil)
 	} else {
 		_, err = t.Render(cmd.OutOrStdout(), 0)
+		writeSources(cmd.OutOrStdout(), result.Sources)
+		writeReadiness(cmd.OutOrStdout(), result.Readiness)
 	}
 	if err != nil {
 		return err
@@ -134,6 +143,35 @@ func (a *app) collectionStatus(cmd *cobra.Command) error {
 		return fmt.Errorf("%w: 部分设备缺少完整的本次观测", ncli.ErrNoData)
 	}
 	return nil
+}
+
+func selectedSources(sources []ledger.CollectionSource, devices map[netip.Addr]deviceCollection, sel device.Selector) []ledger.CollectionSource {
+	if sel.Empty() {
+		return sources
+	}
+	out := slices.Clone(sources)
+	excluded := func(host string) bool {
+		h, err := netip.ParseAddr(host)
+		_, keep := devices[h]
+		return err != nil || !keep
+	}
+	for i, src := range out {
+		if len(src.Hosts) == 0 {
+			continue
+		}
+		src.Hosts = slices.DeleteFunc(slices.Clone(src.Hosts), excluded)
+		src.Failed = slices.DeleteFunc(slices.Clone(src.Failed), excluded)
+		src.HostFailures = maps.Clone(src.HostFailures)
+		maps.DeleteFunc(src.HostFailures, func(host, _ string) bool { return excluded(host) })
+		switch {
+		case len(src.Hosts) == 0:
+			src.Status, src.Reason = "not_applicable", "outside_selection"
+		case len(sources[i].Failed) > 0 && len(src.Failed) == 0 && src.Status == "partial":
+			src.Status, src.Reason = "complete", ""
+		}
+		out[i] = src
+	}
+	return out
 }
 
 func mergeAttempts(known map[netip.Addr]deviceCollection, attempts map[netip.Addr]cache.Status, r *bootstrap.Resources, sel device.Selector, published time.Time) {

@@ -221,22 +221,7 @@ func addRouteRows(t *report.Table, routes []path.RouteBranch, detail bool) {
 	for i, branch := range routes {
 		label := fmt.Sprintf("三层 %d", i+1)
 		for j, step := range branch.Steps {
-			var action string
-			switch step.Action {
-			case "via":
-				action = "下一跳 " + step.Address.String()
-			case "recursive":
-				action = "递归查询 " + step.Address.String()
-			case "lookup":
-				action = "继续查 VRF " + step.NextHop.VRF
-			case "local":
-				action = "本地接收"
-			case "connected":
-				action = "直连"
-			case "discard":
-				action = "丢弃"
-			}
-			rule := fmt.Sprintf("%s 查 %s，匹配 %s，%s", step.VRF, step.Lookup, step.Prefix, action)
+			rule := fmt.Sprintf("%s 查 %s，匹配 %s，%s", step.VRF, step.Lookup, step.Prefix, routeDecision(step.NextHop))
 			if detail {
 				rule += fmt.Sprintf("（%s %s %s）", strings.ToUpper(step.Source), step.Protocol, step.ObservedAt.Format(time.RFC3339))
 			}

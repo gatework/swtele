@@ -32,7 +32,7 @@ func TestObservationSettings(t *testing.T) {
 	t.Parallel()
 	for _, body := range []string{
 		"observation_skew: -1m",
-		"observation_sources: [{name: dc, kind: fabric}]",
+		"observation_sources: [{name: dc, kind: fabric, path: old, settings: new.yml}]",
 		"observation_sources: [{name: dc, kind: fabric, path: '  '}]",
 		"observation_sources: [{kind: wireless, path: wlan}]",
 		"observation_sources: [{name: a, kind: private-invalid, path: dc}]",

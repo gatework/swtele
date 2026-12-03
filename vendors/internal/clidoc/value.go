@@ -1,6 +1,7 @@
 package clidoc
 
 import (
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -115,72 +116,50 @@ func Speed(s string) swtele.Opt[uint64] {
 	return swtele.Opt[uint64]{}
 }
 
-var unitWords = []struct {
-	re   *regexp.Regexp
-	unit time.Duration
-}{
-	{regexp.MustCompile(`(\d+)\s*(?:years?|y)(?:[^a-z(]|$)`), 365 * 24 * time.Hour},
-	{regexp.MustCompile(`(\d+)\s*(?:weeks?|week\(s\)|w)(?:[^a-z(]|$)`), 7 * 24 * time.Hour},
-	{regexp.MustCompile(`(\d+)\s*(?:days?|day\(s\)|d)(?:[^a-z(]|$)`), 24 * time.Hour},
-	{regexp.MustCompile(`(\d+)\s*(?:hours?|hour\(s\)|h)(?:[^a-z(]|$)`), time.Hour},
-	{regexp.MustCompile(`(\d+)\s*(?:minutes?|minute\(s\)|mins?|m)(?:[^a-z(]|$)`), time.Minute},
-	{regexp.MustCompile(`(\d+)\s*(?:seconds?|second\(s\)|secs?|s)(?:[^a-z(]|$)`), time.Second},
-}
-
 var (
-	clockPattern = regexp.MustCompile(`^(?:(\d+)d)?(\d+):(\d{2}):(\d{2})$`)
-	compactUnits = regexp.MustCompile(`^(?:\d+[ywdhms])+$`)
-	compactPart  = regexp.MustCompile(`(\d+)([ywdhms])`)
+	clockPattern = regexp.MustCompile(`^(?:(\d+)(?:d|\s+days?,\s*))?(\d+):([0-5]\d):([0-5]\d)$`)
+	durationPart = regexp.MustCompile(`^(\d+)\s*(years?|weeks?|days?|hours?|minutes?|mins?|seconds?|secs?|[ywdhms])`)
 )
 
-// Duration parses the relative durations CLIs print: "161 weeks 5 days 7
-// hours 26 minutes", "426 days, 20 hours, 10 minutes, 25 seconds",
-// "13week(s) 1day(s)", "3y34w", "2d03h", "01:02:03", "1d02:03:04" and
-// "0568h44m". Unparsable text and nulls are absent.
+var durationUnits = map[byte]time.Duration{
+	'y': 365 * 24 * time.Hour, 'w': 7 * 24 * time.Hour, 'd': 24 * time.Hour,
+	'h': time.Hour, 'm': time.Minute, 's': time.Second,
+}
+
+// Duration parses whole durations in vendor word, compact and day-plus-clock forms.
+// An incomplete, negative or overflowing value cannot establish an uptime.
 func Duration(s string) swtele.Opt[time.Duration] {
-	s = strings.ToLower(strings.TrimSpace(s))
-	if Null(s) {
+	s = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "kernel uptime is ")
+	if s == "" {
 		return swtele.Opt[time.Duration]{}
 	}
-	if m := clockPattern.FindStringSubmatch(s); m != nil {
-		d := atoi(m[1])*24*3600 + atoi(m[2])*3600 + atoi(m[3])*60 + atoi(m[4])
-		return swtele.Some(time.Duration(d) * time.Second)
+	var total time.Duration
+	add := func(digits string, unit time.Duration) bool {
+		n, err := strconv.ParseInt(digits, 10, 64)
+		if err != nil || n > int64((math.MaxInt64-total)/unit) {
+			return false
+		}
+		total += time.Duration(n) * unit
+		return true
 	}
-	if compactUnits.MatchString(s) {
-		var total time.Duration
-		for _, m := range compactPart.FindAllStringSubmatch(s, -1) {
-			total += time.Duration(atoi(m[1])) * compactUnit(m[2])
+	if m := clockPattern.FindStringSubmatch(s); m != nil {
+		for i, unit := range []time.Duration{24 * time.Hour, time.Hour, time.Minute, time.Second} {
+			if m[i+1] != "" && !add(m[i+1], unit) {
+				return swtele.Opt[time.Duration]{}
+			}
 		}
 		return swtele.Some(total)
 	}
-	var total time.Duration
-	found := false
-	for _, u := range unitWords {
-		for _, m := range u.re.FindAllStringSubmatch(s, -1) {
-			total += time.Duration(atoi(m[1])) * u.unit
-			found = true
+	s = strings.ReplaceAll(s, "(s)", "s")
+	for s != "" {
+		m := durationPart.FindStringSubmatch(s)
+		if m == nil || !add(m[1], durationUnits[m[2][0]]) {
+			return swtele.Opt[time.Duration]{}
 		}
-	}
-	if !found {
-		return swtele.Opt[time.Duration]{}
+		s = strings.TrimLeft(s[len(m[0]):], ", \t")
+		s = strings.TrimPrefix(s, "and ")
 	}
 	return swtele.Some(total)
-}
-
-func compactUnit(u string) time.Duration {
-	switch u {
-	case "y":
-		return 365 * 24 * time.Hour
-	case "w":
-		return 7 * 24 * time.Hour
-	case "d":
-		return 24 * time.Hour
-	case "h":
-		return time.Hour
-	case "m":
-		return time.Minute
-	}
-	return time.Second
 }
 
 func atoi(s string) int {

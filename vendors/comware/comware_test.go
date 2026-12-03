@@ -309,3 +309,45 @@ func FuzzDecode(f *testing.F) {
 		}
 	})
 }
+
+func TestBGPPeerTotalsCheckEstablishedAndIdle(t *testing.T) {
+	t.Parallel()
+	const peers = "Total number of peers: 2   Peers in established state: 1\n" +
+		"192.0.2.1 64512 0 0 0 0 0001h00m Established\n" +
+		"192.0.2.2 64513 0 0 0 0 0000h01m Idle\n"
+	for _, tc := range []struct {
+		body string
+		want evidence.Status
+	}{
+		{peers, evidence.StatusComplete},
+		{strings.Replace(peers, "peers: 2", "peers: 3", 1), evidence.StatusPartial},
+		{strings.Replace(peers, "state: 1", "state: 0", 1), evidence.StatusPartial},
+	} {
+		c := capture.Capture{Outputs: []capture.Output{out("display bgp peer ipv4", tc.body)}}
+		d, err := comware.Decode(t.Context(), device.Device{}, c, comware.Options{})
+		if err != nil || d.Coverage.Status(swtele.DimBGP) != tc.want || len(d.L3.Peers) != 2 ||
+			!d.L3.Peers[0].Established || d.L3.Peers[1].Established {
+			t.Fatalf("BGP evidence %+v, %v", d, err)
+		}
+	}
+}
+
+func TestMemberInterfaceIRFAndDecimalRates(t *testing.T) {
+	t.Parallel()
+	d, err := comware.Decode(t.Context(), device.Device{Platform: "h3c"}, capture.Capture{Outputs: []capture.Output{
+		out("display irf", "Member ID  Role Priority CPU MAC Description\n *+1 Master 10 0200-0000-0001 --\nBridge MAC of the IRF: 0200-0000-0001\nTopo-domain ID : 4\n"),
+		out("display irf link", "Member ID   Member Interfaces   Status\n1 XGE1/0/3(ctrl&data) Up\n2 XGE2/0/7(ctrl&data) Down\n"),
+		out("display stp down-port", "STP is not configured.\n"),
+		out("display interface", "GigabitEthernet1/0/1\nMedia type is twisted pair, promiscuous mode: set\nLast 300 seconds input rate 2.50 bytes/sec, 20 bits/sec, 0.50 packets/sec\nInput  (total): 17 packets, 1200 bytes,\nInput  (normal): 12 packets, 900 bytes,\n"),
+	}}, comware.Options{})
+	if err != nil || len(d.Issues) != 0 {
+		t.Fatalf("decode: %v, %+v", err, d.Issues)
+	}
+	i := d.Interfaces.Get("GE1/0/1")
+	if i == nil || !i.Fiber.OK || i.Fiber.V || i.Rates.InBps.Or(0) != 20 || i.Rates.InPps.Or(0) != 0.5 || i.Counters.In.Packets.Or(0) != 17 {
+		t.Fatal("port rates, media or totals lost")
+	}
+	if d.Stack == nil || d.Stack.Domain != "4" || len(d.Stack.Members) != 1 || !d.Stack.Members[0].Self || len(d.Stack.Links) != 2 || d.Stack.Links[1].Member != 2 || d.Stack.Links[1].Port != 0 || !d.L2.STP.Enabled.OK || d.L2.STP.Enabled.V {
+		t.Fatal("stack membership or disabled STP lost")
+	}
+}

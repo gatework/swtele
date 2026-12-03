@@ -178,6 +178,11 @@ func CacheMembers(ctx context.Context, env nboot.Env, opts Settings) (*nboot.Env
 
 // PrepareWatch refreshes the effective inventory before freezing one scheduled collection.
 func (r *Resources) PrepareWatch(ctx context.Context, now time.Time) (syncErr, loadErr error) {
+	return r.PrepareInventory(ctx, now, false)
+}
+
+// PrepareInventory updates Netdisco and freezes the effective device inventory for a run.
+func (r *Resources) PrepareInventory(ctx context.Context, now time.Time, force bool) (syncErr, loadErr error) {
 	if r.Config.Netdisco != nil {
 		var last time.Time
 		syncErr = r.readInventory(ctx, func(st *store.Store) error {
@@ -185,7 +190,7 @@ func (r *Resources) PrepareWatch(ctx context.Context, now time.Time) (syncErr, l
 			last, err = st.LastSync(ctx, "netdisco")
 			return err
 		})
-		if syncErr == nil && (last.IsZero() || now.Sub(last) >= cmp.Or(r.Config.InventorySyncInterval, 24*time.Hour)) {
+		if syncErr == nil && (force || last.IsZero() || now.Sub(last) >= cmp.Or(r.Config.InventorySyncInterval, 24*time.Hour)) {
 			_, syncErr = r.SyncInventory(ctx)
 		}
 	}

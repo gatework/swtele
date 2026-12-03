@@ -257,6 +257,10 @@ func TestInventorySyncCommitsOnlyCompleteNetdiscoResponses(t *testing.T) {
 	if warning, err := r.PrepareWatch(t.Context(), now); warning != nil || err != nil || hits.Load() != requests {
 		t.Fatalf("fresh inventory resynchronized: %v, %v, requests %d", warning, err, hits.Load())
 	}
+	if warning, err := r.PrepareInventory(t.Context(), now, true); warning == nil || err != nil || hits.Load() <= requests {
+		t.Fatalf("manual collection did not attempt a fresh Netdisco sync: %v %v", warning, err)
+	}
+	requests = hits.Load()
 	if warning, err := r.PrepareWatch(t.Context(), now.Add(25*time.Hour)); warning == nil || err != nil || hits.Load() <= requests {
 		t.Fatalf("overdue failed sync: %v, %v, requests %d", warning, err, hits.Load())
 	}

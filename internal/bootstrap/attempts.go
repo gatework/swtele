@@ -13,8 +13,8 @@ import (
 // Attempts reads the selected current inventory's latest attempts. Historical batches never call it.
 func (r *Resources) Attempts(ctx context.Context, sel device.Selector) (map[netip.Addr]cache.Status, error) {
 	rows := map[netip.Addr]cache.Status{}
-	if r.Environment != nil && r.Inventory != nil {
-		fleet := snapshot.NewFleet(r.Environment.CacheDir, r.Inventory)
+	if r.Inventory != nil {
+		fleet := r.runtimeCache()
 		for _, id := range r.Inventory.Select(sel) {
 			if !SupportsTelemetry(id) {
 				continue
@@ -25,16 +25,11 @@ func (r *Resources) Attempts(ctx context.Context, sel device.Selector) (map[neti
 			}
 			rows[id.Mgmt] = st
 		}
+	}
+	if r.Environment != nil {
 		return rows, nil
 	}
-	if r.Inventory != nil {
-		for _, id := range r.Inventory.Select(sel) {
-			if SupportsTelemetry(id) {
-				rows[id.Mgmt] = cache.Status{}
-			}
-		}
-	}
-	// Standalone collectors write runtime. Older stores kept the receipt beside the raw input.
+	// Older standalone stores kept receipts in flat runtime or raw directories.
 	for _, area := range []string{"runtime", "raw"} {
 		root := filepath.Join(r.Data, area)
 		if err := r.readAttempts(ctx, root, sel, rows); err != nil {

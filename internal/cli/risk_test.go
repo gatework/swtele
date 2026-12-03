@@ -237,6 +237,10 @@ func TestRiskComparesBothLifecycleVerdicts(t *testing.T) {
 	for n, v := range []string{"2.0", "1.0", "1.0", "", "1.0", "2.0"} {
 		d := cpuSwitch(at.Add(time.Duration(n)*time.Hour), "192.0.2.1", "edge", 10)
 		d.System.Version = v
+		if v != "" {
+			d.Observe(swtele.DimVersion, evidence.StatusComplete)
+			d.Collect(swtele.DimVersion, d.Observed)
+		}
 		batches = append(batches, l.save(t, d))
 	}
 	for _, tc := range []struct {
@@ -276,7 +280,7 @@ func TestWatchAssessesPinnedParentAndLifecycleAfterPrune(t *testing.T) {
 	}
 	r.Lifecycle, r.App.Retain = &policy, 1
 	round := refreshInputs(t, at)
-	round.input.Outputs = []capture.Output{{Command: "display interface", RecordedAt: at.Add(time.Hour), Raw: "GigabitEthernet1/0/1\nCurrent state: UP\nLine protocol state: UP\n Input (total):  9000 packets, 900000 bytes\n Input:  100 input errors, 0 runts, 0 giants, 0 throttles\n 100 CRC, 0 frame, - overruns, 0 aborts\n"}}
+	round.input.Outputs = []capture.Output{{Command: "display version", Raw: "H3C Comware Software, Version 1.0\nH3C LAB uptime is 5 days", RecordedAt: at.Add(time.Hour)}, {Command: "display interface", RecordedAt: at.Add(time.Hour), Raw: "GigabitEthernet1/0/1\nCurrent state: UP\nLine protocol state: UP\n Input (total):  9000 packets, 900000 bytes\n Input:  100 input errors, 0 runts, 0 giants, 0 throttles\n 100 CRC, 0 frame, - overruns, 0 aborts\n"}}
 	r.App.Collector = round
 	var rules []string
 	bus, err := event.NewBus(event.Route{Name: "test", Sink: event.SinkFunc(func(_ context.Context, events []event.Event) error {
@@ -289,7 +293,7 @@ func TestWatchAssessesPinnedParentAndLifecycleAfterPrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := a.watchRun(t.Context(), r, bus, device.Selector{})
+	summary, err := a.watchRun(t.Context(), r, bus, device.Selector{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

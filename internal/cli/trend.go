@@ -56,6 +56,7 @@ func (a *app) trendCmd() *cobra.Command {
 			if err != nil {
 				return friendly(err)
 			}
+			a.requirePreviousSample(len(snaps) < 2 && (m.Counter() || sustained))
 			var pick func(string) bool
 			if port != "" {
 				k := swtele.InterfaceKey(port)

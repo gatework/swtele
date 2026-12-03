@@ -3,10 +3,12 @@
 swtele 是网络设备运行态台账。它解析 H3C Comware、Cisco NX-OS、Cisco IOS-XE、Hillstone StoneOS、Radware Alteon 和 PAN-OS 的运行态回显，为每台设备建立厂商无关的对象模型，并在全网台账上提供以下功能：
 
 - IP/MAC 定位到接入端口
-- LLDP/CDP 拓扑
+- IPv4/IPv6 地址和网段查询，关联命中路由、观测到的默认网关、设备及出口
+- LLDP/CDP 拓扑与 OSPF/BGP 邻居查询
 - 光模块质量（收光越限、余量、通道不均、链路衰耗）
 - 错包增长、端口抖动
 - CPU、内存、温度
+- 设备运行版本、在线时间、时钟与 NTP 状态
 - IRF/MAD、聚合、STP 与路由邻居的风险发现
 
 ## 安装
@@ -14,17 +16,27 @@ swtele 是网络设备运行态台账。它解析 H3C Comware、Cisco NX-OS、Ci
 使用 Go 1.26 或更高版本安装。
 
 ```sh
-go build ./cmd/swtele
+make build
 ```
 
 ## 使用
 
 ```
-swtele cache import DIR --environment lab     # 导入回显，记下快照 ID
+bin/swtele collect --dry-run                  # 预览本轮设备、命令和上游范围
+bin/swtele collect                            # 采集并发布台账，供下列查询使用
+bin/swtele assets software --detail           # 查看各设备版本、在线时间和证据状态
+bin/swtele cache status --collection           # 查看各查询的证据缺口
+swtele cache import DIR --environment lab     # 使用已有回显时，导入并记下快照 ID
 swtele ledger build --environment lab --snapshot ID
 swtele device SW01                            # 设备 360
 swtele port SW01 --port GE1/0/1                      # 端口台账（含光模块与口下终端）
 swtele locate 192.0.2.10 --why                # IP 定位
+swtele route 203.0.113.8                      # 查最长匹配、网关接口和各条转发路径，相同路由合并显示
+swtele route 203.0.113.0/24                   # 查网段的精确路由、直连或学习设备，以及观测到的默认网关
+swtele route 203.0.113.8 --select core-01     # 看指定设备的路由表，等价下一跳分行列出
+swtele route 203.0.113.8 --vrf blue --detail  # 查看该 VRF 内各设备的逐表明细
+swtele path 192.0.2.10 203.0.113.8            # 从源端点追踪到目的端点
+swtele topology peers --protocol bgp          # BGP 会话与有证据的对端链路
 swtele topology SW01                          # 互联拓扑
 swtele risk --severity high                   # 风险
 swtele report --format markdown               # 汇总报表
@@ -45,7 +57,7 @@ timezone: 8              # 设备时间未带时区时按 UTC+8 解释
 inventory: inventory.yml # netops 清单：按管理地址补设备名、平台、站点
 policy: policy.yml       # netops assess 策略：启停规则、调整阈值
 trunk_limit: 32          # 无邻居通告的 trunk 口学到多少 MAC 视为上联
-configs: ~/Documents/backups  # 配置备份目录（主机名-管理地址.txt），在线采集时叠加
+configs: ~/Documents/backups  # 可选的历史配置目录（主机名-管理地址.txt）
 history_days: 90         # 终端轨迹保留天数
 retention_batches: 30    # 保留的台账批次数
 ssh: {host_key_policy: strict, connect_retries: 1}
@@ -65,22 +77,28 @@ events_file: ~/.local/share/gatework/environments/campus/tools/swtele/events.jso
 
 `swtele settings show --json` 显示配置来源和路径。用 `swtele settings validate FILE` 检查 YAML 字段及类型。
 
-可以在 SWTele 设置文件中声明外部观测源。每个来源使用唯一名称，路径相对于该设置文件，指向 Fabric 或 Wireless 导出的命令回显目录。
+普通 `bin/swtele collect` 使用各平台的只读运行命令和配置读取流程。配置了 Netdisco 时，先同步清单，再应用设备选择器。已登记的 Fabric 交换机和 Wireless 控制器由各自工具执行完整采集，范围取其成员清单与本次所选设备的交集。支持自动发现同一环境或同目录的工具配置。独立安装时可指定对应的 Go 可执行文件和配置文件。
 
 ```yaml
 observation_sources:
-  - {name: dc-east, kind: fabric, path: exports/fabric/latest}
-  - {name: campus-wlan, kind: wireless, path: exports/wireless/latest}
+  - {name: dc-east, kind: fabric, settings: fabric.yml, executable: /opt/gatework/bin/fabric}
+  - {name: campus-wlan, kind: wireless, settings: wireless.yml}
 observation_skew: 30m
 ```
 
-每次发布台账时，SWTele 解析各来源当时的目录，保留命令的采样时间、覆盖状态和来源名称，将观测写入该批次的 `external.json`。批次清单保存文件摘要及逐源摘要。`observation_skew` 控制关联不同采样时间的证据时允许的最大间隔，默认 30 分钟。用 `swtele ledger evpn --batch ID` 查看该批的 Fabric 记录，用 `swtele path access 192.0.2.10 --batch ID` 查看接入证据。`swtele ledger backfill` 可从保留的批次恢复历史索引，即使导出目录已轮换。
+已有导出目录可以通过 `{name: dc-east, kind: fabric, path: exports/fabric/latest}` 读取。外部证据随台账冻结，并保留逐源摘要、原始采样时间和覆盖状态。`observation_skew` 给出跨来源关联的最大时间差，默认 30 分钟。使用 `swtele ledger evpn --batch ID` 和 `swtele path access 192.0.2.10 --batch ID` 可复查同一批次。`swtele ledger backfill` 可从保留的批次恢复历史索引。
+
+`collect.backed_up` 统计本轮已核验并保存的设备配置数，`import.configured` 统计已解析为配置意图的设备数。
+
+采集时如有设备或来源失败，命令会发布已取得的设备观测并返回非零退出码。`collect --json --quiet` 和 `cache status --collection --json` 的 `.result.readiness` 按业务命令列出可用、部分、缺失和待第二次采样的设备数。`.result.sources` 列出上游采集范围与结果。
 
 `swtele settings import FILE --dry-run` 预览默认位置；去掉 `--dry-run` 后，命令在 `~/.gatework/swtele.yml` 建立指向源文件的符号链接。源文件须保留在原处，重复导入同一文件可直接成功，替换已有配置需要 `--replace`。
 
 ### 环境查询与历史批次
 
-`--environment lab` 使用该环境的当前设备清单和共享运行缓存。首次查询即可按清单选择目标。省略选择器时，查询覆盖清单中受支持的平台。普通查询按命令所需的维度和设备平台读取证据，完整且在环境 `runtime_ttl` 内的缓存可直接复用。需要采集时才读取凭据。以下命令可分别用于导入已有回显、离线分析和实时核验。
+设备、端口、路由、拓扑、健康和软件资产等普通查询读取当前环境最近发布的台账。首次使用时运行 `bin/swtele collect`。使用选择器可限定查询范围，使用 `--batch ID` 可固定批次。
+
+`--environment lab` 选择环境所属的清单、缓存和台账。以下命令可分别用于导入已有回显、离线分析和实时核验。
 
 ```sh
 swtele cache import DIR --environment lab --select site=campus
@@ -89,15 +107,26 @@ swtele optics --environment lab --live --select id=leaf --json
 swtele locate 192.0.2.10 --environment lab --select role=access
 ```
 
-`--offline` 仅使用本地回显，可查看过期或部分覆盖的观测。`--live` 要求所选设备在本轮完整提供查询所需的平台维度。多台设备中有失败时，命令输出成功项并以非零状态退出。`--select` 可重复，同一组内任一子句命中即可。设备位置参数与标志同时使用时取交集。`locate` 和 `path` 的位置参数是端点。`risk`、`flap` 和 `health` 的 `--exclude-rule` 按规则前缀过滤发现。`--exclude` 按选择条件排除设备。
+`--offline` 只读取本地证据。环境尚无台账时，可用于查看已导入的命令缓存。`--live` 要求所选设备在本轮完整提供查询所需的平台维度。多台设备中有失败时，命令输出成功项并以非零状态退出。`--select` 可重复，同一组内任一子句命中即可。设备位置参数与标志同时使用时取交集。`locate` 和 `path` 的位置参数是端点。`risk`、`flap` 和 `health` 的 `--exclude-rule` 按规则前缀过滤发现。`--exclude` 按选择条件排除设备。
 
 查询加 `--collect` 会按清单中的管理地址采集所需维度，可从空台账开始。配合 `--max-age 10m` 时，仅复用覆盖完整且仍在时限内的观测。例如 `swtele health --collect --select site=hq --exclude 'hostname=LAB-*'`。累计计数增长使用实际采样间隔；`risk --new` 和 `risk --resolved` 仅在相邻批次都能判定时报告变化。
 
 JSON 的 `.result` 保存业务结果。`.freshness.devices[]` 按设备列出采集失败码和证据回执。`receipt.dimensions[].commands[]` 给出各条命令的来源及原观测时间。比对查询使用历史台账作为基准时，`.freshness.comparison_batch` 给出基准批次。
 
-例如，已导入 H3C 的 `display version` 后，`swtele assets software --environment lab` 可以直接使用已验证的版本回显。需要联机刷新这条可选命令时，在 `swtele.yml` 中设置 `extra_commands: true`，然后执行 `swtele assets software --environment lab --live`。
+六个平台的版本命令已编入默认采集清单。执行 `swtele collect` 或 `swtele watch` 即可记录运行版本和设备自报的整机在线时长。查询软件资产可用以下命令。
 
-用 `swtele ledger build --environment lab --snapshot ID` 从固定运行态快照生成批次。Comware 和 NX-OS 支持配置叠加。先用 `cache import` 导入备份，再加上 `--config-snapshot CONFIG_ID`。批次记录两个来源 ID、设备身份和本次纳入范围。`--snapshot` 用于 `ledger build`，分析命令使用该构建返回的批次 ID。构建无需设备凭据。需要跨网关路径时，可用 `--forwarding FILE` 同时冻结[设备运行转发表](docs/forwarding.md)。
+```sh
+swtele assets software --environment lab
+swtele assets software --detail --offline --environment lab
+swtele assets software SW01 --detail --live
+swtele assets software SW01 --detail --batch BATCH --json
+```
+
+`--detail` 按设备显示版本、在线时长、版本观测时间和证据状态。配置 `lifecycle` 后显示策略结论。`--live` 只执行该平台的版本命令。在线时长取采样时刻的读数，JSON 字段 `uptime_seconds` 的单位为秒，缺失为 `null`。旧台账缺少版本证据时显示未采集，可从原始快照重建。
+
+在本地验证版本归档时，执行 `SWTELE_VERSION_INDEX=/path/to/versions-index.json go test -count=1 -v -run TestPrivateVersionIndex ./internal/corpus`。验证会核对原回显摘要、观测时间、运行版本、在线时长是否可解析及命令覆盖，仅输出汇总数量。
+
+用 `swtele ledger build --environment lab --snapshot ID` 从固定运行态快照生成批次。Comware 和 NX-OS 支持配置叠加。先用 `cache import` 导入备份，再加上 `--config-snapshot CONFIG_ID`。批次记录两个来源 ID、设备身份和本次纳入范围。`--snapshot` 用于 `ledger build`，分析命令使用该构建返回的批次 ID。构建无需设备凭据。快照中的设备路由回显会随批次冻结，也支持用 `--forwarding FILE` 导入规范化表。详见[路由查询与跨网关路径](docs/forwarding.md)。
 
 `--batch BATCH` 按该批次的身份和观测查询。按选择器查询设备明细或软件资产时，只打开命中设备的数据文件。互联分析还会读取直接邻居，终端定位和路径分析需要全网 ARP 和转发表。`--collect` 采集所选设备并保存台账，配合 `--max-age` 可沿用满足时限的观测。固定批次与在线刷新冲突时返回 2。
 
@@ -105,7 +134,7 @@ JSON 的 `.result` 保存业务结果。`.freshness.devices[]` 按设备列出�
 
 `swtele risk --batch AFTER --resolved --rule optics.rx_power --json` 依据该批次与父批次（独立构建取前一批次）判断收光告警是否解除。`--new` 反向核对。缺少同一端口、同一通道的有效测量时，`freshness.not_comparable` 给出批次、对象、通道和原因。比较结果不完整时退出码为 1，JSON 保留可用结果。
 
-设备台账使用 schema 3。升级时保留原始资料，运行 `cache import DIR` 后用返回的快照 ID 执行 `ledger build`。旧批次可在 `ledger list` 中识别。未配置环境时，普通查询使用最新台账。升级步骤及脚本迁移见 [v0.9.0 发布说明](docs/releases/v0.9.0.md)。
+设备台账使用 schema 3。升级时保留原始资料，运行 `cache import DIR` 后用返回的快照 ID 执行 `ledger build`。旧批次可在 `ledger list` 中识别。未配置命名环境且已有台账时，普通查询默认读取最新批次。升级步骤及脚本迁移见 [v0.9.0 发布说明](docs/releases/v0.9.0.md)。
 
 ### 清单、网络登记与资产历史
 
@@ -141,6 +170,6 @@ swtele trend --environment lab --batch BATCH --select id=leaf --metric cpu --bat
 
 `history IP或MAC` 查询当前环境持久保存的接入轨迹，查无匹配时返回空结果。仅在尚未生成轨迹文件时读取最新保留批次。`--batch ID` 返回该批次当时可见的记录。
 
-SQLite 历史库可离线读取 schema 1 至 4。初始化或升级到 schema 4 时，为指定设备和端口的原始采样与按日汇总建立索引。文件台账有独立的格式版本。
+SQLite 历史库可离线读取 schema 1 至 5。schema 4 索引设备和端口的原始采样与按日汇总。schema 5 增加路由前缀索引，用于按 IP 或 CIDR 查询。写入新批次或执行 `swtele ledger backfill` 会给保留的历史观测建索引。各批次保留原采样时间，内容相同的路由表共享前缀记录。文件台账有独立的格式版本。
 
 设备等逐行列表的 JSON 默认返回全部命中项。`--sort` 使用表格列名，`--desc-order` 反向排序。显式 `--limit N` 截取排序后的结果，`--limit 0` 返回全部。设备、端口、错包、光模块及拓扑列表的 v2 结果按显示对象给出摘要。用 `device --select id=leaf-01 --json` 取得完整设备模型。健康分缺少观测时返回 `null`。`risk` 的默认 v2 结果按规则和级别统计，`--detail` 或指定 `--rule` 可逐条查看原始发现。软件、硬件和光模块资产按组返回数量及相关字段。按设备或端口查看成员明细可用 `devices`、`port` 或 `optics`。

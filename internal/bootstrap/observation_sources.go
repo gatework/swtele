@@ -28,9 +28,11 @@ import (
 // ObservationSource names a Fabric or Wireless command export. Paths are
 // relative to the settings document and a latest link is resolved once per read.
 type ObservationSource struct {
-	Name string       `yaml:"name"`
-	Kind overlay.Kind `yaml:"kind"`
-	Path string       `yaml:"path"`
+	Name       string       `yaml:"name"`
+	Kind       overlay.Kind `yaml:"kind"`
+	Path       string       `yaml:"path,omitempty"`
+	Settings   string       `yaml:"settings,omitempty"`
+	Executable string       `yaml:"executable,omitempty"`
 }
 
 // ValidateSettings checks collection limits and observation sources without I/O.
@@ -69,7 +71,7 @@ func validateSettings(cfg *Config) error {
 	}
 	seen := make(map[string]bool, len(cfg.ObservationSources))
 	for _, src := range cfg.ObservationSources {
-		if strings.TrimSpace(src.Name) == "" || strings.TrimSpace(src.Path) == "" || seen[src.Name] || src.Kind != overlay.Fabric && src.Kind != overlay.Wireless {
+		if strings.TrimSpace(src.Name) == "" || strings.TrimSpace(src.Path) != src.Path || strings.TrimSpace(src.Settings) != src.Settings || strings.TrimSpace(src.Executable) != src.Executable || src.Path != "" && (src.Settings != "" || src.Executable != "") || seen[src.Name] || src.Kind != overlay.Fabric && src.Kind != overlay.Wireless {
 			return errors.Join(nboot.ErrConfig, nboot.FieldError("observation_sources"))
 		}
 		seen[src.Name] = true
@@ -122,8 +124,14 @@ func validateOperations(cfg *Config) error {
 }
 
 func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) error {
-	if m.ReplayedFrom != "" {
-		parent, err := r.App.Ledgers.Manifest(ctx, m.ReplayedFrom)
+	// A scoped refresh carries the exact external evidence of its baseline.
+	// A full collection stages freshly prepared sources through CollectionRound.
+	parentID := m.ReplayedFrom
+	if parentID == "" && m.Refreshed != nil {
+		parentID = m.Parent
+	}
+	if parentID != "" {
+		parent, err := r.App.Ledgers.Manifest(ctx, parentID)
 		if err != nil {
 			return err
 		}
@@ -133,6 +141,15 @@ func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) 
 		}
 		m.External, m.ExternalDigest, m.ObservationSkew = sources.body, parent.ExternalDigest, parent.ObservationSkew
 		m.ExternalSources = sources.versions
+		m.CollectionSources = parent.CollectionSources
+		if m.ReplayedFrom == "" {
+			for i := range m.CollectionSources {
+				s := &m.CollectionSources[i]
+				if s.Baseline == "" && (s.Status == "complete" || s.Status == "partial") {
+					s.Baseline = parent.Batch
+				}
+			}
+		}
 		return nil
 	}
 	m.ObservationSkew = cmp.Or(r.Config.ObservationSkew, 30*time.Minute)
@@ -141,11 +158,21 @@ func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) 
 	}
 	sources := make([]overlay.Snapshot, 0, len(r.Config.ObservationSources))
 	for _, src := range r.Config.ObservationSources {
+		if src.Path == "" {
+			continue
+		}
 		snap, err := observations.Read(ctx, src.Kind, src.Name, src.Path)
 		if err != nil {
 			return fmt.Errorf("bootstrap: freeze observation source %s: %w", src.Name, err)
 		}
 		sources = append(sources, snap)
+	}
+	return stageObservations(m, sources)
+}
+
+func stageObservations(m *ledger.Manifest, sources []overlay.Snapshot) error {
+	if len(sources) == 0 {
+		return nil
 	}
 	body, err := json.Marshal(sources)
 	if err != nil {

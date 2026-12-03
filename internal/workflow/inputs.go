@@ -26,8 +26,9 @@ func captureDigest(c capture.Capture) (evidence.Digest, error) {
 	}
 	input := struct {
 		Host, Prompt string
+		DeviceKey    string `json:"device_key,omitempty"`
 		Answers      []answer
-	}{Host: c.Host.String(), Prompt: c.Prompt, Answers: make([]answer, 0, len(c.Outputs))}
+	}{Host: c.Host.String(), Prompt: c.Prompt, DeviceKey: c.DeviceKey, Answers: make([]answer, 0, len(c.Outputs))}
 	for _, o := range c.Outputs {
 		o.RecordedAt = o.RecordedAt.UTC()
 		a := answer{Output: o, Digest: o.Digest()}
@@ -44,15 +45,23 @@ func captureDigest(c capture.Capture) (evidence.Digest, error) {
 	return evidence.DigestOf(b), nil
 }
 
+// MatchesInput verifies the complete raw decoder input against a published batch.
+func MatchesInput(c capture.Capture, digest evidence.Digest) bool {
+	if !digest.Valid() {
+		return false
+	}
+	actual, err := captureDigest(c)
+	return err == nil && actual == digest
+}
+
 // onlineInput retains unattempted commands from the verified parent and
 // replaces every attempted command, including a failed one. Normalize
 // online metadata to its persisted snapshot precision before decoding.
 func onlineInput(base, fresh capture.Capture) capture.Capture {
-	replaced := make(map[string]bool, len(fresh.Outputs))
-	for _, o := range fresh.Outputs {
-		replaced[o.Command] = true
+	if base.DeviceKey != "" && fresh.DeviceKey != "" && base.DeviceKey != fresh.DeviceKey {
+		base = capture.Capture{}
 	}
-	c := capture.Capture{Host: fresh.Host}
+	c := capture.Capture{Host: fresh.Host, DeviceKey: fresh.DeviceKey, Outputs: make([]capture.Output, 0, len(base.Outputs)+len(fresh.Outputs))}
 	appendOutput := func(o capture.Output, prompt string) {
 		if o.RecordedPrompts == nil {
 			if o.Prompt != "" {
@@ -68,9 +77,15 @@ func onlineInput(base, fresh capture.Capture) capture.Capture {
 		}
 		c.Outputs = append(c.Outputs, o)
 	}
-	for _, o := range base.Outputs {
-		if !replaced[o.Command] {
-			appendOutput(o, base.Prompt)
+	if len(base.Outputs) != 0 {
+		replaced := make(map[string]bool, len(fresh.Outputs))
+		for _, o := range fresh.Outputs {
+			replaced[o.Command] = true
+		}
+		for _, o := range base.Outputs {
+			if !replaced[o.Command] {
+				appendOutput(o, base.Prompt)
+			}
 		}
 	}
 	for _, o := range fresh.Outputs {

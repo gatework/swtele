@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/netip"
 	"slices"
@@ -70,23 +72,37 @@ type session struct {
 }
 
 type queryFreshness struct {
-	Tables      []workflow.TableEvidence `json:"tables,omitempty"`
-	Expired     []string                 `json:"expired_batches,omitempty"`
-	Assessment  *ruleCoverage            `json:"assessment,omitempty"`
-	Mode        string                   `json:"mode"`
-	Environment string                   `json:"environment,omitempty"`
-	Batch       string                   `json:"batch,omitempty"`
-	Comparison  string                   `json:"comparison_batch,omitempty"`
-	Gaps        []findingGap             `json:"not_comparable,omitempty"`
-	Devices     []cache.Freshness        `json:"devices"`
+	PeerTables      []query.PeerTableEvidence `json:"peer_tables,omitempty"`
+	Tables          []workflow.TableEvidence  `json:"tables,omitempty"`
+	Expired         []string                  `json:"expired_batches,omitempty"`
+	Assessment      *ruleCoverage             `json:"assessment,omitempty"`
+	Mode            string                    `json:"mode"`
+	Environment     string                    `json:"environment,omitempty"`
+	Batch           string                    `json:"batch,omitempty"`
+	Comparison      string                    `json:"comparison_batch,omitempty"`
+	ComparisonState string                    `json:"comparison_status,omitempty"`
+	Gaps            []findingGap              `json:"not_comparable,omitempty"`
+	Devices         []cache.Freshness         `json:"devices"`
 }
 
 func (a *app) writeQuery(result any) error {
 	return a.invocation.WriteResult(result, a.freshness)
 }
 
+func (a *app) requirePreviousSample(missing bool) {
+	if missing && a.freshness != nil {
+		a.freshness.ComparisonState = "previous_sample_required"
+	}
+}
+
 func (a *app) session(cmd *cobra.Command, args []string, withPrev bool) (*session, error) {
 	return a.querySession(cmd, args, withPrev, nil)
+}
+
+func (a *app) queryResources(ctx context.Context, sp *refreshSpec) (*bootstrap.Resources, error) {
+	published := a.batch != "" || !a.offline && (sp == nil || !sp.live && !sp.collect)
+	readOnly := sp == nil || (!sp.collect && (!sp.live || sp.routeFamily != ""))
+	return a.openResources(ctx, bootstrap.Settings{Query: true, Pinned: published, ReadOnly: readOnly})
 }
 
 func (a *app) querySession(cmd *cobra.Command, args []string, withPrev bool, targets []string) (*session, error) {
@@ -96,7 +112,7 @@ func (a *app) querySession(cmd *cobra.Command, args []string, withPrev bool, tar
 	}
 	ctx := cmd.Context()
 	sp := a.refresh[cmd]
-	r, err := a.openResources(ctx, bootstrap.Settings{Query: true, Pinned: a.batch != "", ReadOnly: sp == nil || (!sp.collect && !sp.live)})
+	r, err := a.queryResources(ctx, sp)
 	if err != nil {
 		return nil, err
 	}
@@ -104,17 +120,25 @@ func (a *app) querySession(cmd *cobra.Command, args []string, withPrev bool, tar
 	if sp != nil && sp.collect {
 		return a.collectSession(cmd, s, sel, sp, withPrev)
 	}
-	if r.Environment != nil && a.batch == "" && sp != nil {
+	current, err := a.usesRuntime(ctx, r, sp)
+	if err != nil {
+		return nil, err
+	}
+	if current {
 		return a.runtimeSession(cmd, s, sel, sp, withPrev)
 	}
-	v, err := s.openView(cmd, sel, sp != nil && sp.live, a.batch, withPrev, a.json, targets)
+	v, err := s.openView(cmd, sel, sp, a.batch, withPrev, a.json, targets)
 	if err != nil {
+		if a.batch != "" && errors.Is(err, ledger.ErrNoBatch) {
+			return nil, fmt.Errorf("找不到台账批次 %q，请用 swtele ledger list 查看已有批次", a.batch)
+		}
 		return nil, friendly(err)
 	}
 	s.setView(v)
 	s.selectLedger(sel)
-	gaps := s.missingDevices(sel)
-	if len(s.devs) == 0 {
+	gaps := s.queryGaps(sel, sp)
+	versionGaps := sp != nil && sp.versionDetails && len(gaps) > 0
+	if len(s.devs) == 0 && !versionGaps {
 		err := errors.New("台账中没有匹配的设备观测")
 		if a.json && len(gaps) > 0 {
 			a.freshness = ledgerFreshness(s, nil, sp)
@@ -130,17 +154,47 @@ func (a *app) querySession(cmd *cobra.Command, args []string, withPrev bool, tar
 		// Whole-ledger analyses (locate, path, topology) see the same scope.
 		s.scopeToSelected()
 	}
-	if len(gaps) > 0 || selectedEvidenceIncomplete(s, sp) {
-		a.readErr = errors.Join(a.readErr, errors.New("所选设备的证据不完整"))
-	}
+	a.recordLedgerGaps(s, sp, len(gaps))
 	if a.json && (sp == nil || !sp.live) {
 		a.freshness = ledgerFreshness(s, s.devs, sp)
 		a.freshness.Devices = append(a.freshness.Devices, gaps...)
 	}
+	if versionGaps {
+		s.devs = inventoryAssets(s.devs, gaps, true, false)
+		slices.SortFunc(s.devs, func(a, b *swtele.Device) int { return a.Identity.Mgmt.Compare(b.Identity.Mgmt) })
+	}
 	return s, nil
 }
 
-func (s *session) openView(cmd *cobra.Command, sel selection, live bool, batch string, withPrev, json bool, targets []string) (*workflow.View, error) {
+// Only explicit live reads, or explicit offline reads without a publication,
+// consult the runtime command cache. Ordinary analysis stays on one ledger.
+func (a *app) usesRuntime(ctx context.Context, r *bootstrap.Resources, sp *refreshSpec) (bool, error) {
+	if a.batch != "" || sp == nil {
+		return false, nil
+	}
+	if sp.live {
+		return r.Environment != nil || sp.routeFamily != "" || slices.Equal(sp.dims, []evidence.Dimension{swtele.DimVersion}), nil
+	}
+	if !a.offline || r.Environment == nil && sp.routeFamily == "" {
+		return false, nil
+	}
+	_, err := r.App.Ledgers.Latest(ctx)
+	if errors.Is(err, ledger.ErrNoBatch) {
+		return true, nil
+	}
+	return false, err
+}
+
+func (s *session) openView(cmd *cobra.Command, sel selection, sp *refreshSpec, batch string, withPrev, json bool, targets []string) (*workflow.View, error) {
+	live := sp != nil && sp.live
+	if sp != nil && sp.routeTarget.IsValid() && !live {
+		var filter *ledger.Selection
+		if s.selected {
+			scope, _ := indexedSelection(cmd, sel, json)
+			filter = &scope
+		}
+		return s.r.RouteView(cmd.Context(), batch, sp.routeTarget, sp.routeVRF, filter)
+	}
 	if (len(targets) > 0 || cmd.Name() == "endpoints") && !live {
 		v, sources, err := s.r.Archive().PathView(cmd.Context(), batch, time.Time{}, targets, withPrev)
 		s.sources = sources
@@ -215,22 +269,46 @@ func (s *session) missingDevices(sel selection) []cache.Freshness {
 }
 
 func selectedEvidenceIncomplete(s *session, sp *refreshSpec) bool {
-	for _, d := range s.devs {
-		if slices.Contains(s.v.Manifest.Failed, d.Identity.Mgmt.String()) {
+	return slices.ContainsFunc(s.devs, func(d *swtele.Device) bool { return s.deviceEvidenceIncomplete(d, sp) })
+}
+
+func (s *session) deviceEvidenceIncomplete(d *swtele.Device, sp *refreshSpec) bool {
+	if slices.Contains(s.v.Manifest.Failed, d.Identity.Mgmt.String()) {
+		return true
+	}
+	var dims []evidence.Dimension
+	if sp != nil {
+		dims = sp.dims
+	}
+	for _, k := range s.r.App.QueryDimensions(d, dims) {
+		status := d.Coverage.Status(k)
+		if status == evidence.StatusPartial || status == evidence.StatusFailed {
 			return true
-		}
-		var dims []evidence.Dimension
-		if sp != nil {
-			dims = sp.dims
-		}
-		for _, k := range s.r.App.QueryDimensions(d, dims) {
-			status := d.Coverage.Status(k)
-			if status == evidence.StatusPartial || status == evidence.StatusFailed {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+type ledgerCoverageError struct{ incomplete, total int }
+
+func (*ledgerCoverageError) Error() string { return "所选设备的证据不完整" }
+
+func (a *app) recordLedgerGaps(s *session, sp *refreshSpec, missing int) {
+	if sp == nil || sp.routeFamily == "" || a.readErr != nil {
+		if missing > 0 || selectedEvidenceIncomplete(s, sp) {
+			a.readErr = errors.Join(a.readErr, errors.New("所选设备的证据不完整"))
+		}
+		return
+	}
+	gaps := &ledgerCoverageError{incomplete: missing, total: missing + len(s.devs)}
+	for _, d := range s.devs {
+		if s.deviceEvidenceIncomplete(d, sp) {
+			gaps.incomplete++
+		}
+	}
+	if gaps.incomplete > 0 {
+		a.readErr = gaps
+	}
 }
 
 func (s *session) scopeToSelected() {
@@ -243,29 +321,90 @@ func (s *session) setView(v *workflow.View) {
 	s.q = query.Context{Ledger: v.Ledger, Graph: v.Graph, Prev: v.Prev}
 }
 
+// A valid top-level prefix answers the LPM query even when some devices or
+// interface observations are missing. Keep joined operational errors intact.
+func (a *app) routeCoverageWarning(cmd *cobra.Command, confirmed bool, format string) {
+	output := a.outputFormat(format)
+	if output != "table" && output != "text" {
+		return
+	}
+	if err := cmd.Context().Err(); err != nil {
+		if !errors.Is(a.readErr, err) {
+			a.readErr = errors.Join(a.readErr, err)
+		}
+		return
+	}
+	if !confirmed {
+		return
+	}
+	var incomplete, total int
+	switch gaps := a.readErr.(type) { //nolint:errorlint // A joined operational error must keep its exit status.
+	case *bootstrap.RuntimeCoverageError:
+		if gaps.Unwrap() != nil || a.freshness == nil || slices.ContainsFunc(a.freshness.Devices, runtimeFault) {
+			return
+		}
+		incomplete, total = gaps.Incomplete, gaps.Total
+	case *ledgerCoverageError:
+		incomplete, total = gaps.incomplete, gaps.total
+	default:
+		return
+	}
+	fmt.Fprintf(cmd.ErrOrStderr(), "提示：%d/%d 台设备的采集证据不完整。\n", incomplete, total)
+	a.readErr = nil
+}
+
+func runtimeFault(f cache.Freshness) bool {
+	if (f.Receipt != nil && f.Receipt.StorageFailure != "") || (f.Attempt != nil && f.Attempt.StorageFailure != "") {
+		return true
+	}
+	return slices.Contains([]failure.Code{failure.CodeCancelled, failure.CodeStorage, failure.CodeInternal, failure.CodeInvalid, failure.CodeProtocol}, f.Failure)
+}
+
+func (a *app) runtimeMode(s *session, sp *refreshSpec, targets int) (cache.Mode, error) {
+	if a.offline {
+		return cache.ModeOffline, nil
+	}
+	if !sp.live {
+		return cache.ModeAuto, nil
+	}
+	if s.r.Environment == nil && !s.selected && slices.Contains(sp.dims, swtele.DimVersion) {
+		return "", invalid("实时版本查询需要指定设备；全网采集请用 swtele collect")
+	}
+	if targets > maxRefresh {
+		return "", invalid("将实时采集 %d 台设备，超过 %d 台上限，请缩小选择范围", targets, maxRefresh)
+	}
+	return cache.ModeLive, nil
+}
+
 func (a *app) runtimeSession(cmd *cobra.Command, s *session, sel selection, sp *refreshSpec, withPrev bool) (*session, error) {
 	targets := sel.inventory(s.r.Inventory)
 	if len(targets) == 0 {
-		return nil, errors.New("当前环境清单中没有匹配的受支持设备")
-	}
-	mode := cache.ModeAuto
-	switch {
-	case a.offline:
-		mode = cache.ModeOffline
-	case sp.live:
-		mode = cache.ModeLive
-		if len(targets) > maxRefresh {
-			return nil, invalid("将实时采集 %d 台设备，超过 %d 台上限，请缩小选择范围", len(targets), maxRefresh)
+		if sp.routeFamily != "" && s.r.Inventory.Len() == 0 {
+			return nil, errors.New("缺少采集设备清单，请在 swtele.yml 设置 inventory 或用 --environment 选择已配置的环境")
 		}
+		return nil, errors.New("设备清单中没有匹配的设备")
+	}
+	mode, err := a.runtimeMode(s, sp, len(targets))
+	if err != nil {
+		return nil, err
 	}
 	ctx := cmd.Context()
-	devs, receipts, err := s.r.ReadRuntime(ctx, targets, sp.dims, mode, a.env.Now)
-	a.freshness = &queryFreshness{Mode: string(mode), Environment: s.r.Environment.Name, Devices: receipts}
+	if sp.routeFamily != "" && mode != cache.ModeOffline && !a.json && !a.quiet {
+		fmt.Fprintf(cmd.ErrOrStderr(), "正在检查 %d 台清单设备的路由和接口数据，%s。\n", len(targets), runtimeCollectionNote(mode))
+	}
+	devs, receipts, err := s.r.ReadRuntime(ctx, targets, sp.dims, mode, a.env.Now, sp.routeFamily)
+	a.freshness = &queryFreshness{Mode: string(mode), Devices: receipts}
+	if s.r.Environment != nil {
+		a.freshness.Environment = s.r.Environment.Name
+	}
 	if sp.inventoryAssets && ctx.Err() == nil {
-		devs = inventoryAssets(devs, receipts)
+		devs = inventoryAssets(devs, receipts, sp.versionDetails, mode == cache.ModeOffline)
 	}
 	if err != nil {
 		if len(devs) == 0 {
+			if sp.routeFamily != "" && ctx.Err() == nil {
+				err = errors.Join(err, routeAcquisitionHint(mode, receipts))
+			}
 			if a.json {
 				err = errors.Join(err, a.writeQuery(nil))
 			}
@@ -273,8 +412,8 @@ func (a *app) runtimeSession(cmd *cobra.Command, s *session, sel selection, sp *
 		}
 		a.readErr = err
 	}
-	l := ledger.New(string(mode), a.env.Now().UTC(), devs)
-	v := &workflow.View{Ledger: l, Graph: topology.Build(l)}
+	v := &workflow.View{}
+	v.Ledger, v.Graph = runtimeTopology(string(mode), a.env.Now().UTC(), devs, s.r.Inventory.All())
 	if withPrev && mode != cache.ModeLive {
 		// A previous ledger is only a comparison sample, never a source of
 		// current devices or evidence. A new environment has no baseline.
@@ -287,9 +426,16 @@ func (a *app) runtimeSession(cmd *cobra.Command, s *session, sel selection, sp *
 			a.freshness.Comparison = prev.Manifest.Batch
 		}
 	}
-	s.setView(v.ForDevices(devs, s.r.Inventory.All()))
+	s.setView(v)
 	s.devs, s.runtime = s.v.Ledger.Devices(), true
 	return s, nil
+}
+
+func runtimeTopology(batch string, at time.Time, devs []*swtele.Device, inventory []device.Device) (*ledger.Ledger, *topology.Graph) {
+	l := ledger.NewWithInventory(batch, at, devs, inventory)
+	g := topology.Build(l)
+	g.MarkUnobserved(l.KnownNeighbor)
+	return l, g
 }
 
 // runtimeBaseline follows the identities selected from today's environment
@@ -360,11 +506,13 @@ func collectionSelectors(cmd *cobra.Command, args []string, inv *device.Inventor
 		return sel.flags, nil
 	}
 	var hosts []string
-	for _, d := range sel.inventory(inv) {
-		hosts = append(hosts, d.Mgmt.String())
+	for _, d := range inv.Select(sel.flags) {
+		if sel.positional.Match(d) {
+			hosts = append(hosts, d.Mgmt.String())
+		}
 	}
 	if len(hosts) == 0 {
-		return device.Selector{}, errors.New("清单中没有匹配的受支持设备")
+		return device.Selector{}, errors.New("清单中没有匹配的设备")
 	}
 	return device.ParseSelector(hosts...)
 }

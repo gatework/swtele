@@ -5,6 +5,7 @@ import (
 
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/swtele"
 )
 
@@ -38,7 +39,9 @@ func (m Manifest) Round() Round {
 	for _, rc := range m.Receipts {
 		h := rc.Device.Mgmt.String()
 		r.receipts[h] = rc
-		if !rc.Stored {
+		if rc.Failure == failure.CodeUnsupported {
+			r.failures[h] = "unsupported"
+		} else if !rc.Stored && r.failures[h] == "" {
 			r.failures[h] = "observation_failed"
 		}
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/gatework/swtele/delta"
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/overlay"
 )
 
@@ -330,7 +331,8 @@ func analysisWindow(ctx context.Context, r *bootstrap.Resources, batch string, w
 }
 
 // externalBatch selects the same immutable ledger for both indexed and unfiltered EVPN queries.
-func externalBatch(ctx context.Context, r *bootstrap.Resources, batch string, when time.Time) (string, error) {
+func (a *app) externalBatch(ctx context.Context, r *bootstrap.Resources, when time.Time) (string, error) {
+	batch := a.batch
 	if batch != "" && !when.IsZero() {
 		return "", invalid("--batch 与 --at 不能同时使用")
 	}
@@ -342,10 +344,16 @@ func externalBatch(ctx context.Context, r *bootstrap.Resources, batch string, wh
 		if batch != "" {
 			return "", invalid("未知批次 %s", batch)
 		}
+		if when.IsZero() {
+			return "", friendly(ledger.ErrNoBatch)
+		}
 		return "", nil
 	}
 	if !b.Detail {
 		return "", invalid("批次 %s 的观测明细已裁剪", b.Batch)
+	}
+	if a.json {
+		a.freshness = &queryFreshness{Mode: "ledger", Batch: b.Batch}
 	}
 	return b.Batch, nil
 }
@@ -402,7 +410,7 @@ func (a *app) evpnCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		batch, err := externalBatch(cmd.Context(), r, a.batch, at)
+		batch, err := a.externalBatch(cmd.Context(), r, at)
 		if err != nil {
 			return err
 		}

@@ -151,3 +151,49 @@ func TestDecode(t *testing.T) {
 		t.Errorf("arp %+v", a)
 	}
 }
+
+func TestOSPFCountIsPerProcessAndVRF(t *testing.T) {
+	t.Parallel()
+	const sections = "OSPF Process ID 10 VRF blue\nTotal number of neighbors: 1\n" +
+		"192.0.2.1 1 2-WAY/DROTHER 1d10h 198.51.100.2 Eth1/1\n" +
+		"OSPF Process ID 20 VRF red\nTotal number of neighbors: 0\n"
+	for _, tc := range []struct {
+		body string
+		want evidence.Status
+	}{
+		{sections, evidence.StatusComplete},
+		{strings.Replace(sections, "neighbors: 0", "neighbors: 1", 1), evidence.StatusPartial},
+	} {
+		c := capture.Capture{Outputs: []capture.Output{out("show ip ospf neighbors vrf all", tc.body)}}
+		d, err := nxos.Decode(t.Context(), device.Device{}, c, nxos.Options{})
+		if err != nil || d.Coverage.Status(swtele.DimOSPF) != tc.want || len(d.L3.Peers) != 1 ||
+			len(d.L3.PeerTables) != 2 || d.L3.PeerTables[1].VRF != "red" ||
+			d.L3.Peers[0].Process != "10" || d.L3.Peers[0].VRF != "blue" || !d.L3.Peers[0].Established {
+			t.Fatalf("OSPF evidence %+v, %v", d, err)
+		}
+	}
+}
+
+func TestBGPConfiguredAndCapablePeerCounts(t *testing.T) {
+	t.Parallel()
+	const head = "BGP summary information for VRF blue, address family IPv4 Unicast\n" +
+		"BGP table version is 1, IPv4 Unicast config peers 2, capable peers 1\n" +
+		"Neighbor V AS MsgRcvd MsgSent TblVer InQ OutQ Up/Down State/PfxRcd\n"
+	const data = "192.0.2.1 4 64512 20 20 1 0 0 10w1d 2\n"
+	const inactive = "BGP summary information for VRF blue, address family IPv6 Unicast\n"
+	for _, tc := range []struct {
+		body   string
+		want   evidence.Status
+		tables int
+	}{
+		{head + data + inactive, evidence.StatusComplete, 1},
+		{head + inactive, evidence.StatusPartial, 1},
+		{inactive, evidence.StatusPartial, 0},
+	} {
+		c := capture.Capture{Outputs: []capture.Output{out("show bgp vrf all all summary", tc.body)}}
+		d, err := nxos.Decode(t.Context(), device.Device{}, c, nxos.Options{})
+		if err != nil || d.Coverage.Status(swtele.DimBGP) != tc.want || len(d.L3.PeerTables) != tc.tables {
+			t.Errorf("BGP table status=%s tables=%d err=%v", d.Coverage.Status(swtele.DimBGP), len(d.L3.PeerTables), err)
+		}
+	}
+}

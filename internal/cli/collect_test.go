@@ -95,8 +95,8 @@ func TestCLIRefreshAndScopedWatch(t *testing.T) {
 	if latest, err := r.App.Ledgers.Latest(ctx); err != nil || latest != published {
 		t.Fatalf("fresh reuse published another batch: %v", err)
 	}
-	if got := run("collect", "192.0.2.1", "--max-age", "1h", "--quiet"); !strings.Contains(got, r.Data) || strings.Contains(got, "未刷新") {
-		t.Fatalf("fresh collection should return its existing root: %s", got)
+	if got := run("collect", "192.0.2.1", "--max-age", "1h", "--quiet"); !strings.Contains(got, "批次") || strings.Contains(got, "未刷新") {
+		t.Fatalf("a CPU-only batch must still run full collection: %s", got)
 	}
 
 	if got := run("watch", "--once", "site=hq"); !strings.Contains(got, "高危发现 0") || strings.Contains(got, "采集设备回显") {

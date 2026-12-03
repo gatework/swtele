@@ -102,7 +102,7 @@ func (a *app) buildCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&snapshotID, "snapshot", "", "环境中的运行态快照 ID")
 	cmd.Flags().StringVar(&configs, "config-snapshot", "", "用于叠加配置的固定配置快照 ID")
-	cmd.Flags().StringVar(&forwarding, "forwarding", "", "可选的 IPv4 运行转发表 JSON 文件，随批次冻结")
+	cmd.Flags().StringVar(&forwarding, "forwarding", "", "可选的 IPv4/IPv6 运行转发表 JSON 文件，随批次冻结")
 	return selectable(cmd)
 }
 

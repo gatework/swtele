@@ -163,6 +163,7 @@ func (a *app) portCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			a.requirePreviousSample(f.growing && s.v.Prev == nil)
 			all := s.q.Ports(s.devs)
 			rows := query.Filter(all, pred)
 			if f.port != "" && len(rows) == 1 && a.human(&o) && o.sort == "" && !cmd.Flags().Changed("limit") {
@@ -321,6 +322,7 @@ func (a *app) errorsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			a.requirePreviousSample(f.growing && s.v.Prev == nil)
 			all := s.q.Ports(s.devs)
 			rows := query.Filter(all, pred)
 			// Up ports first: errors on a dead port are history; then the

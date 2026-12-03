@@ -34,6 +34,7 @@ type System struct {
 	Uptime    Opt[time.Duration] `json:"uptime,omitzero"`
 	// Clock is the device's own time when observed.
 	Clock   Opt[time.Time] `json:"clock,omitzero"`
+	NTP     NTPStatus      `json:"ntp,omitzero"`
 	CPU     []CPULoad      `json:"cpu,omitempty"`
 	Memory  []MemoryUsage  `json:"memory,omitempty"`
 	Sensors []Sensor       `json:"sensors,omitempty"`
@@ -43,6 +44,41 @@ type System struct {
 	InstalledMemory Opt[uint64] `json:"installed_memory,omitzero"`
 	Modules         []Module    `json:"modules,omitempty"`
 	Alarms          []Alarm     `json:"alarms,omitempty"`
+}
+
+// NTPStatus distinguishes the reported sync verdict from client configuration
+// and peer selection. An empty State means the device gave no explicit verdict.
+type NTPStatus struct {
+	LastUpdate       Opt[time.Time] `json:"last_update,omitzero"`
+	LastUpdateSource string         `json:"last_update_source,omitempty"`
+	State            NTPState       `json:"state,omitempty"`
+	ClientEnabled    Opt[bool]      `json:"client_enabled,omitzero"`
+	Stratum          Opt[int]       `json:"stratum,omitzero"`
+	Reference        string         `json:"reference,omitempty"`
+	Peers            []NTPPeer      `json:"peers,omitempty"`
+}
+
+// NTPState is the device's explicit synchronization verdict.
+type NTPState string
+
+// Observed NTP states.
+const (
+	NTPSynchronized   NTPState = "synchronized"
+	NTPUnsynchronized NTPState = "unsynchronized"
+	NTPDisabled       NTPState = "disabled"
+)
+
+// NTPPeer is an observed time source. Selection alone does not prove synchronization.
+type NTPPeer struct {
+	Role      string      `json:"role,omitempty"`
+	Requests  Opt[uint64] `json:"requests,omitzero"`
+	Responses Opt[uint64] `json:"responses,omitzero"`
+	Updates   Opt[uint64] `json:"updates,omitzero"`
+	Address   string      `json:"address,omitempty"`
+	Selected  Opt[bool]   `json:"selected,omitzero"`
+	Stratum   Opt[int]    `json:"stratum,omitzero"`
+	Reachable Opt[bool]   `json:"reachable,omitzero"`
+	VRF       string      `json:"vrf,omitempty"`
 }
 
 // CPULoad is the utilization of one CPU, in percent.

@@ -51,53 +51,124 @@ func (a *App) Collect(ctx context.Context, selection device.Selector, cfg Config
 		}
 		previous, m.Source = parent.Ledger, parent.Manifest.Source
 	}
+	publication := collectionBatch{app: a, previous: previous, cfg: cfg}
+	if stages, ok := a.Ledgers.(interface {
+		StageInputs(ctx context.Context) (InputStage, error)
+	}); ok {
+		publication.stage, err = stages.StageInputs(ctx)
+		if err != nil {
+			return CollectResult{}, ImportResult{}, err
+		}
+		defer publication.stage.Close()
+	}
+	events.Consume = func(c capture.Capture, rc *cache.Receipt, n NativeBackup, load func(context.Context, evidence.Digest) (string, error)) error {
+		return publication.consume(ctx, c, rc, &n, load)
+	}
 	cr, err := a.Collector.Collect(ctx, selection, previous, events)
 	if err != nil {
 		return cr, ImportResult{}, fmt.Errorf("workflow: %w", err)
 	}
 	m.Failed = slices.Clone(cr.Failed)
+	m.Unsupported = slices.Clone(cr.Unsupported)
 	m.Receipts = cr.Receipts
-	results := make([]decoded, 0, len(cr.Captures))
-	inputs := make([]capture.Capture, 0, len(cr.Captures))
-	rcByHost := receiptIndex(cr.Receipts)
-	for _, fresh := range cr.Captures {
-		c := onlineInput(capture.Capture{}, fresh)
-		var old *swtele.Device
-		if previous != nil {
-			old = previous.ByMgmt(c.Host)
-		}
-		r := a.decodeCapture(ctx, c, cfg, old)
-		if r.err == nil && !observed(r.dev, nil) {
-			r.err = ErrNoCaptures
-		}
-		results = append(results, r)
-		if rc := rcByHost[c.Host]; r.err != nil && rc != nil && rc.Failure == "" {
-			rc.Failure = failure.CodeIncomplete
-		}
-		if r.err == nil {
-			if rc := rcByHost[c.Host]; (rc != nil && !parsedReceipt(rc, r.dev)) || r.partial {
-				cr.Partial = append(cr.Partial, c.Host.String())
-			}
-			inputs = append(inputs, c)
-		}
+	if err := publication.consumeRemaining(ctx, &cr); err != nil {
+		return cr, ImportResult{}, err
 	}
 	cr.Captures = nil
+	cr.Partial = append(cr.Partial, publication.partial...)
 	slices.Sort(cr.Partial)
 	cr.Partial = slices.Compact(cr.Partial)
 	m.Partial = slices.Clone(cr.Partial)
-	ir, err := a.publish(ctx, expected, m, results, inputs, parent)
+	writer := func(ctx context.Context, expected string, m ledger.Manifest, devs []*swtele.Device) (ledger.Manifest, error) {
+		return a.Ledgers.Publish(ctx, expected, m, devs, publication.inputs)
+	}
+	if publication.stage != nil {
+		writer = publication.stage.Publish
+	}
+	ir, err := a.publishWith(ctx, expected, m, publication.results, parent, writer)
 	cr.View, cr.Collected = ir.view, ir.Decoded
+	if ir.Manifest.Batch != "" {
+		cr.BackedUp = publication.backedUp
+	}
 	if cr.View != nil && parent != nil {
 		cr.View = cr.View.WithPrevious(parent)
 	}
 	for i, rc := range cr.Receipts {
-		if rc.Source == cache.SourceCollected && ir.Manifest.Refreshed != nil {
+		if (rc.Source == cache.SourceCollected || rc.Source == cache.SourceReused) && ir.Manifest.Refreshed != nil {
 			_, cr.Receipts[i].Stored = slices.BinarySearch(ir.Manifest.Refreshed.Hosts, rc.Device.Mgmt.String())
 		}
 	}
 	cr.Failed = slices.Concat(ir.Failed, ir.Unsupported)
 	slices.Sort(cr.Failed)
 	return cr, ir.ImportResult, err
+}
+
+type collectionBatch struct {
+	backedUp int
+	app      *App
+	previous *ledger.Ledger
+	cfg      Configs
+	stage    InputStage
+	results  []decoded
+	partial  []string
+	inputs   []capture.Capture
+}
+
+func (p *collectionBatch) consumeRemaining(ctx context.Context, cr *CollectResult) error {
+	rcByHost := receiptIndex(cr.Receipts)
+	for _, fresh := range cr.Captures {
+		var native *NativeBackup
+		if n, ok := cr.Backups[fresh.Host]; ok {
+			native = &n
+		}
+		if err := p.consume(ctx, fresh, rcByHost[fresh.Host], native, cr.BackupText); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *collectionBatch) consume(ctx context.Context, fresh capture.Capture, rc *cache.Receipt, native *NativeBackup, load func(context.Context, evidence.Digest) (string, error)) error {
+	c := onlineInput(capture.Capture{}, fresh)
+	var old *swtele.Device
+	if p.previous != nil {
+		old = p.previous.ByMgmt(c.Host)
+	}
+	inputConfig, identity := p.cfg, old
+	if native != nil {
+		if old != nil {
+			identity = &swtele.Device{Identity: old.Identity}
+		}
+		if native.Backup != nil {
+			inputConfig = nil
+		}
+	}
+	r := p.app.decodeCapture(ctx, c, inputConfig, identity)
+	if native != nil && r.err == nil {
+		r.partial = p.app.applyNativeBackup(ctx, r.dev, *native, load) || r.partial
+	}
+	if r.err == nil && !observed(r.dev, nil) {
+		r.err = ErrNoCaptures
+	}
+	p.results = append(p.results, r)
+	if r.err != nil {
+		if rc != nil && rc.Failure == "" {
+			rc.Failure = failure.CodeIncomplete
+		}
+		return nil
+	}
+	if (rc != nil && !parsedReceipt(rc, r.dev)) || r.partial || incompleteRouting(r.dev) {
+		p.partial = append(p.partial, c.Host.String())
+	}
+	retainForwarding(r.dev, old, r.dev, rc)
+	if native != nil && r.dev.Backup != nil {
+		p.backedUp++
+	}
+	if p.stage != nil {
+		return p.stage.Put(ctx, c)
+	}
+	p.inputs = append(p.inputs, c)
+	return nil
 }
 
 // BatchCommittedError identifies a visible batch whose post-publication work failed.
@@ -120,7 +191,13 @@ type publishedBatch struct {
 // publish is the common boundary for decoded results, batch publication,
 // retention and the history of newly observed attachments.
 func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, results []decoded, inputs []capture.Capture, parent *View) (publishedBatch, error) {
-	out := publishedBatch{ImportResult: ImportResult{Failed: m.Failed}}
+	return a.publishWith(ctx, expected, m, results, parent, func(ctx context.Context, expected string, m ledger.Manifest, devs []*swtele.Device) (ledger.Manifest, error) {
+		return a.Ledgers.Publish(ctx, expected, m, devs, inputs)
+	})
+}
+
+func (a *App) publishWith(ctx context.Context, expected string, m ledger.Manifest, results []decoded, parent *View, write func(context.Context, string, ledger.Manifest, []*swtele.Device) (ledger.Manifest, error)) (publishedBatch, error) {
+	out := publishedBatch{ImportResult: ImportResult{Failed: m.Failed, Unsupported: m.Unsupported}}
 	devs := make([]*swtele.Device, 0, len(results))
 	macTimes := map[string]time.Time{}
 	m.Inputs = make(map[string]evidence.Digest, len(results))
@@ -165,7 +242,7 @@ func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, r
 	if err != nil {
 		return out, err
 	}
-	published, err := a.Ledgers.Publish(ctx, expected, m, devs, inputs)
+	published, err := write(ctx, expected, m, devs)
 	if err != nil && published.Batch == "" {
 		return out, fmt.Errorf("workflow: %w", err)
 	}
@@ -271,7 +348,8 @@ func observed(d *swtele.Device, dims []evidence.Dimension) bool {
 		dims = d.Coverage.Dimensions()
 	}
 	return slices.ContainsFunc(dims, func(dim evidence.Dimension) bool {
-		return dim != swtele.DimConfig && d.Coverage.Status(dim).Usable()
+		// A rejected point lookup still identifies which prior answer it supersedes.
+		return dim == swtele.DimRouteLookups && len(d.L3.Lookups) > 0 || dim != swtele.DimConfig && d.Coverage.Status(dim).Usable()
 	})
 }
 

@@ -21,9 +21,7 @@ import (
 	"github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/lifecycle"
 	"github.com/gatework/netops/notify"
-	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/secret"
-	nsnap "github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/backup"
@@ -102,6 +100,8 @@ type Webhook struct {
 
 // Resources are the wired dependencies of one run.
 type Resources struct {
+	boot          nboot.Env
+	settings      Settings
 	Environment   *nboot.Environment
 	Inventory     *device.Inventory
 	runtime       *collector
@@ -169,7 +169,7 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 	if cfg.Timezone != nil {
 		hours = *cfg.Timezone
 	}
-	r := &Resources{Environment: profile, Config: cfg, Path: path, Data: data, ConfigsDir: resolve(cfg.Configs), EventsFile: resolve(cfg.EventsFile),
+	r := &Resources{boot: env, settings: opts, Environment: profile, Config: cfg, Path: path, Data: data, ConfigsDir: resolve(cfg.Configs), EventsFile: resolve(cfg.EventsFile),
 		Location: time.FixedZone(fmt.Sprintf("UTC%+d", hours), hours*3600)}
 	app, err := newApp(ctx, cfg, data, opts.ReadOnly)
 	if err != nil {
@@ -291,6 +291,8 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 	for i := range cfg.ObservationSources {
 		src := &cfg.ObservationSources[i]
 		src.Path = nboot.ResolvePath(src.Path, filepath.Dir(path), env.Home)
+		src.Settings = nboot.ResolvePath(src.Settings, filepath.Dir(path), env.Home)
+		src.Executable = nboot.ResolvePath(src.Executable, filepath.Dir(path), env.Home)
 	}
 	return cfg, profile, nil
 }
@@ -345,19 +347,15 @@ func wireInventory(ctx context.Context, r *Resources, inventoryPath string, cred
 	}
 	r.Inventory, r.App.Inventory = inv, inv
 	r.runtime, r.App.Collector, r.App.Refresher = nil, nil, nil
-	var snapshots ops.Snapshots
-	if r.Environment != nil {
-		snapshots = nsnap.NewFleet(r.Environment.CacheDir, inv)
-	}
-	if inv.Len() == 0 || (offline || readOnly) && snapshots == nil {
+	if inv.Len() == 0 {
 		return nil
 	}
-	c, err := newCollector(r.Config, credentials, inv, r.Data, snapshots, readOnly)
+	c, err := newCollector(r.Config, credentials, inv, r.Data, r.runtimeCache(), readOnly || offline)
 	if err != nil {
 		return err
 	}
 	r.runtime = c
-	if !offline && inv.Len() > 0 {
+	if !offline && !readOnly {
 		r.App.Collector, r.App.Refresher = c, c
 	}
 	return nil

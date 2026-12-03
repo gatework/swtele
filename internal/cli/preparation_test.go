@@ -1,0 +1,100 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/internal/bootstrap"
+	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
+)
+
+func TestCollectionPreviewDoesNotRequireCredentialsOrStorage(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	dir := filepath.Join(home, ".gatework")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{"swtele.yml": "inventory: devices.yml\n", "devices.yml": "devices:\n - {id: switch, platform: cisco_ios, mgmt: 192.0.2.1}\n - {id: unknown, platform: custom, mgmt: 192.0.2.2}\n"}
+	for n, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, diag bytes.Buffer
+	code := Run(t.Context(), []string{"collect", "--dry-run", "--json", "--offline", "--env-file", filepath.Join(dir, "absent")}, Env{Home: home, Stdout: &out, Stderr: &diag})
+	if code != 0 {
+		t.Fatalf("dry-run exited %d: %s", code, &diag)
+	}
+	var doc struct{ Result bootstrap.CollectionPlan }
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	rows := doc.Result.Devices
+	if len(rows) != 2 || !slices.Contains(rows[0].Commands, "show version") || len(rows[0].ConfigCommands) == 0 || rows[1].Status != "unsupported" {
+		t.Fatalf("bad device plan: %+v", rows)
+	}
+	if _, err := os.Stat((nboot.Env{Home: home, App: "swtele"}).ToolDir("")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("preview initialized data: %v", err)
+	}
+}
+
+func TestPreparationRequiresTwoDistinctSamples(t *testing.T) {
+	t.Parallel()
+	id := device.Device{ID: "edge", Platform: "h3c", Mgmt: netip.MustParseAddr("192.0.2.1")}
+	at := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	view := func(batch string, at time.Time) *workflow.View {
+		d := swtele.New(id, at)
+		for _, dim := range []evidence.Dimension{swtele.DimVersion, swtele.DimCounters, swtele.DimInterfaces} {
+			d.Observe(dim, evidence.StatusComplete)
+			d.Collect(dim, at)
+		}
+		return &workflow.View{Ledger: ledger.New(batch, at, []*swtele.Device{d}), Manifest: ledger.Manifest{Batch: batch, Devices: []string{id.Mgmt.String()}}}
+	}
+	a := &app{}
+	a.root()
+	r := &bootstrap.Resources{App: &workflow.App{}}
+	before, after := view("a", at), view("b", at.Add(time.Minute))
+	for _, tc := range []struct {
+		v     *workflow.View
+		prior int
+	}{{after, 1}, {after.WithPrevious(after), 1}, {after.WithPrevious(before), 0}} {
+		for _, q := range a.collectionReadiness(tc.v, r, device.Selector{}) {
+			switch q.Command {
+			case "assets software":
+				if q.Ready != 1 {
+					t.Fatal("version lost readiness")
+				}
+			case "trend", "errors --growing":
+				if q.NeedsBaseline != tc.prior || q.Ready != 1-tc.prior {
+					t.Fatalf("%s: %+v", q.Command, q)
+				}
+			}
+		}
+	}
+}
+
+func TestGrowthWithoutCounterSupport(t *testing.T) {
+	t.Parallel()
+	p := devicePreparation{status: map[evidence.Dimension]evidence.Status{
+		swtele.DimInterfaces: evidence.StatusComplete, swtele.DimCounters: evidence.StatusUnsupported,
+	}}
+	q := queryPreparation{Gaps: map[string]int{}}
+	q.count(p, requirement{dims: []evidence.Dimension{swtele.DimInterfaces, swtele.DimCounters}, baseline: swtele.DimCounters})
+	if q.NotApplicable != 1 || q.NeedsBaseline != 0 || len(q.Gaps) > 0 {
+		t.Fatalf("unsupported counter comparison: %+v", q)
+	}
+}
