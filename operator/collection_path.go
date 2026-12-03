@@ -30,20 +30,20 @@ type PathMember struct {
 
 // CollectionPath is a path traced from the attested members of one collection.
 type CollectionPath struct {
-	Members      []PathMember `json:"members"`
-	Status       string       `json:"status"`
-	CollectionID string       `json:"collection_id"`
-	Trace        path.Result  `json:"trace"`
-	Evidence     []string     `json:"evidence"`
-	Issues       []string     `json:"issues"`
+	Members      []PathMember             `json:"members"`
+	Status       string                   `json:"status"`
+	CollectionID string                   `json:"collection_id"`
+	Trace        path.Result              `json:"trace"`
+	Evidence     []string                 `json:"evidence"`
+	Issues       []evidence.CollectionGap `json:"issues"`
 }
 
 // TraceCollection replays a fixed SWTele collection using its original device identities.
 func TraceCollection(ctx context.Context, dbPath, collectionID, source, destination, srcVRF, dstVRF string, selector device.Selector) (CollectionPath, error) {
-	result := CollectionPath{Status: "partial", CollectionID: collectionID, Evidence: []string{}, Issues: []string{}}
+	result := CollectionPath{Status: "partial", CollectionID: collectionID, Evidence: []string{}, Issues: []evidence.CollectionGap{}}
 	members, err := environment.CollectionMembers(ctx, dbPath, "swtele", collectionID, selector)
 	if errors.Is(err, environment.ErrReplayUnavailable) {
-		result.Issues = append(result.Issues, "private_evidence_unavailable")
+		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "private_evidence_unavailable"})
 		return result, nil
 	}
 	if err != nil {
@@ -57,14 +57,14 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 		}
 		result.Members = append(result.Members, PathMember{DeviceKey: m.Receipt.DeviceKey(), Name: m.Device.Name, Management: m.Device.Mgmt.String(), Evidence: []string{}})
 		if m.Receipt.Failure != "" || m.Capture.Empty() {
-			result.Issues = append(result.Issues, "member_incomplete:"+m.Receipt.DeviceKey())
+			result.Issues = append(result.Issues, evidence.CollectionGap{Code: "member_incomplete", DeviceKey: m.Receipt.DeviceKey()})
 		}
 		if m.Capture.Empty() {
 			continue
 		}
 		d, err := vendors.Decode(ctx, m.Device, m.Capture, vendors.Options{})
 		if err != nil {
-			result.Issues = append(result.Issues, "member_decode_failed:"+m.Receipt.DeviceKey())
+			result.Issues = append(result.Issues, evidence.CollectionGap{Code: "member_decode_failed", DeviceKey: m.Receipt.DeviceKey()})
 			continue
 		}
 		p := &result.Members[len(result.Members)-1]
@@ -72,7 +72,7 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 		p.captureTimes(collectionID, m, cmp.Or(d.DetectedPlatform, d.Identity.Platform))
 		result.Evidence = append(result.Evidence, p.Evidence...)
 		if p.FirstObservedAt.IsZero() {
-			result.Issues = append(result.Issues, "path_evidence_time_unavailable:"+p.DeviceKey)
+			result.Issues = append(result.Issues, evidence.CollectionGap{Code: "path_evidence_time_unavailable", DeviceKey: p.DeviceKey})
 		}
 		devs = append(devs, d)
 		if p.ObservedAt.After(latest) {
@@ -80,7 +80,7 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 		}
 	}
 	if len(devs) == 0 {
-		result.Issues = append(result.Issues, "no_decoded_devices")
+		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "no_decoded_devices"})
 		return result, nil
 	}
 	l := ledger.New(collectionID, latest, devs)
@@ -94,7 +94,7 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 	b.RoutingVRF = dstVRF
 	result.Trace = path.New(l, g, x).TraceLocations(a, b)
 	if result.Trace.ResultStatus() != "ok" {
-		result.Issues = append(result.Issues, "forwarding_unconfirmed")
+		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "forwarding_unconfirmed"})
 	}
 	if len(result.Issues) == 0 {
 		result.Status = "ok"

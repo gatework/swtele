@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/netops/evidence"
+
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
@@ -53,7 +55,11 @@ func TestPinnedPathRetainsOnlySelectedEvidence(t *testing.T) {
 	if got.Status != "partial" || !slices.Contains(got.Evidence, expected) || len(got.Issues) == 0 || len(got.Members) != 1 || got.Members[0].Management != d.Mgmt.String() || !got.Members[0].ObservedAt.Equal(at) {
 		t.Fatalf("original: %+v", got)
 	}
-	if len(trace(p, "later", device.Selector{}).Evidence) != 0 {
+	later := trace(p, "later", device.Selector{})
+	if !slices.Contains(later.Issues, evidence.CollectionGap{Code: "member_incomplete", DeviceKey: rc.DeviceKey()}) {
+		t.Fatalf("missing member gap: %+v", later.Issues)
+	}
+	if len(later.Evidence) != 0 {
 		t.Fatal("later run reused old evidence")
 	}
 	sel, err := device.ParseSelector("site=elsewhere")
@@ -67,7 +73,7 @@ func TestPinnedPathRetainsOnlySelectedEvidence(t *testing.T) {
 	if err := environment.Export(ctx, p, pub, false); err != nil {
 		t.Fatal(err)
 	}
-	if got = trace(pub, "original", device.Selector{}); got.Status != "partial" || !slices.Contains(got.Issues, "private_evidence_unavailable") {
+	if got = trace(pub, "original", device.Selector{}); got.Status != "partial" || !slices.Contains(got.Issues, evidence.CollectionGap{Code: "private_evidence_unavailable"}) {
 		t.Fatalf("public export: %+v", got)
 	}
 	if _, err := operator.TraceCollection(ctx, p, "unknown", "a", "b", "", "", device.Selector{}); !errors.Is(err, sql.ErrNoRows) {

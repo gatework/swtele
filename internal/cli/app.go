@@ -93,7 +93,7 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 	root.SetArgs(args)
 	root.SetOut(env.Stdout)
 	root.SetErr(env.Stderr)
-	_, err := ncli.Execute(ctx, root)
+	cmd, err := ncli.Execute(ctx, root)
 	// Linked clients do not receive terminal diagnostics. Preserve the exact
 	// historical scope even when the requested rows have expired.
 	if expired, ok := errors.AsType[*prunedBatchError](err); ok && a.env.existingInventory && a.json {
@@ -106,6 +106,7 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 			err = errors.Join(err, a.readErr)
 		}
 	}
+	ncli.ConfigureFailure(output, cmd, args, err)
 	switch {
 	case err == nil && a.thresholdHit:
 		return ExitFindings
@@ -113,13 +114,13 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 		return ncli.ExitCode(nil)
 	case errors.Is(err, context.Canceled):
 		if _, committed := errors.AsType[*workflow.BatchCommittedError](err); committed {
-			fmt.Fprintln(env.Stderr, errText(err))
+			fmt.Fprintln(env.Stderr, output.Diagnostic(ncli.ExitCode(err), errText(err)))
 		}
 		return ncli.ExitCode(err)
 	case errors.Is(err, errFindings):
 		return ExitFindings
 	default:
-		fmt.Fprintln(env.Stderr, errText(err))
+		fmt.Fprintln(env.Stderr, output.Diagnostic(ncli.ExitCode(err), errText(err)))
 		return ncli.ExitCode(err)
 	}
 }

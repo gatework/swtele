@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	op "github.com/gatework/netops/operator"
+	"github.com/gatework/netops/store/artifact"
 )
 
 func declareHandoff(s scope, id string, item *op.Operation, properties fields) {
@@ -99,7 +100,7 @@ func renderHandoff(id string, spec op.Operation, required []string, properties, 
 		value := args[key]
 		if key == "file" {
 			name, ok := value.(string)
-			if !ok || !validRef(name) {
+			if !ok || !artifact.ValidRef(name) {
 				return invalid(id)
 			}
 		}

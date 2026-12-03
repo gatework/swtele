@@ -39,6 +39,9 @@ func operations(s scope) []op.Operation {
 		declareResult(&items[i])
 		configure(s, &items[i])
 	}
+	if s.bound {
+		return managedAccess(items)
+	}
 	return items
 }
 
@@ -64,7 +67,7 @@ func configure(s scope, item *op.Operation) {
 		}
 		args := maps.Clone(in)
 		call := invocation{scope: s}
-		defer call.files.close()
+		defer call.files.Close()
 		if err := call.prepare(ctx, id, args); err != nil {
 			return invalid(id), ctx.Err()
 		}
