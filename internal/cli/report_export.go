@@ -11,6 +11,7 @@ import (
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/report"
 	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/term"
 )
 
 func reportFileFormat(path string) (string, error) {
@@ -42,11 +43,13 @@ func renderReport(w io.Writer, format string, doc report.Document, freshness *qu
 	}
 }
 
-func exportReport(ctx context.Context, path, format string, doc report.Document, freshness *queryFreshness) error {
+func exportReport(ctx context.Context, path, format string, doc report.Document, freshness *queryFreshness, code int) error {
 	var b bytes.Buffer
-	if err := renderReport(&b, format, doc, freshness); err != nil {
+	output := term.NewCommandOutput(&b)
+	if err := renderReport(output, format, doc, freshness); err != nil {
 		return err
 	}
+	output.Finish(&code)
 	_, err := disk.WriteFile(ctx, path, b.Bytes())
 	return err
 }

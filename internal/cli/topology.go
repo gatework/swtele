@@ -55,7 +55,11 @@ func (a *app) topologyCmd() *cobra.Command {
 				t.Add(r.Link.A.Device.Name(), r.Link.A.Port, peerName(r.Link.B), dash(r.Link.B.Port), linkText[r.Link.State], sp, dash(strings.Join(diff, "、")),
 					dash(strings.Join(r.Link.Neighbor.ObservedProtocols(), "/")), dash(strings.Join(r.Link.Reversed().Neighbor.ObservedProtocols(), "/")))
 			}
-			if format := a.outputFormat(o.format); format == "dot" || format == "mermaid" {
+			format, w := a.outputFormat(o.format), a.out()
+			if a.env.exportOut != nil {
+				format, w = a.env.exportFormat, a.env.exportOut
+			}
+			if format == "dot" || format == "mermaid" {
 				shown, err := selectedRows(&o, t, rows)
 				if err != nil {
 					return err
@@ -64,8 +68,9 @@ func (a *app) topologyCmd() *cobra.Command {
 				if format == "dot" {
 					render = dot
 				}
-				_, err = fmt.Fprint(a.out(), render(shown))
-				return err
+				if _, err = fmt.Fprint(w, render(shown)); err != nil || a.env.exportOut == nil {
+					return err
+				}
 			}
 			return emitProjected(a, &o, "拓扑", t, rows, summarizeLink,
 				fmt.Sprintf("%s：双向确认 %d，单向 %d，共享网段 %d，非受管邻居 %d，对端未观测 %d", matched(len(rows), len(all), "条链路"),
@@ -226,13 +231,18 @@ func (a *app) discoverCmd() *cobra.Command {
 				first := c.SeenBy[0]
 				t.Add(c.Name, mgmt, dash(c.Platform), dash(c.Model), first.Device.Name()+" "+first.Port, fmt.Sprint(len(c.SeenBy)))
 			}
-			if a.outputFormat(o.format) == "yaml" {
+			if a.outputFormat(o.format) == "yaml" || a.env.exportOut != nil {
 				shown, err := selectedRows(&o, t, rows)
 				if err != nil {
 					return err
 				}
-				_, err = fmt.Fprint(a.out(), inventoryYAML(shown))
-				return err
+				w := a.out()
+				if a.env.exportOut != nil {
+					w = a.env.exportOut
+				}
+				if _, err = fmt.Fprint(w, inventoryYAML(shown)); err != nil || a.env.exportOut == nil {
+					return err
+				}
 			}
 			return emitProjected(a, &o, "待纳管设备", t, rows, summarizeDiscovery, fmt.Sprintf("共 %d 台；--format yaml 输出候选清单（无管理地址的以注释列出）", len(rows)), s.dataNote())
 		},

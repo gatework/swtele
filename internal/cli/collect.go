@@ -249,69 +249,85 @@ func partialCollection(cr workflow.CollectResult) error {
 func (a *app) watchCmd() *cobra.Command {
 	var every string
 	var once bool
+	var rounds int
 	cmd := &cobra.Command{
 		Use: "watch [选择器...]", Aliases: []string{"巡检"}, Short: shortWatch,
 		Example: "  swtele watch --every @every 4h\n  swtele watch --every '0 */2 * * *' role=core",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			r, err := a.load(cmd.Context())
-			if err != nil {
-				return err
-			}
-			if a.offline {
-				return invalid("watch 需要在线采集，与 --offline 冲突")
-			}
-			if _, err := selectDevices(cmd, args); err != nil {
-				return err
-			}
-			expr := cmp.Or(every, r.Config.Schedule, "@every 4h")
-			spec, err := job.ParseSpec(expr, time.Local)
-			if err != nil {
-				return invalid("无效的计划 %q：%w", expr, err)
-			}
-			bus, err := a.bus(r)
-			if err != nil {
-				return err
-			}
-			hist, err := runs.Open(filepath.Join(r.Data, "runs"), 200)
-			if err != nil {
-				return err
-			}
-			var cause error
-			j := job.Job{Name: "swtele.watch", Spec: spec, Timeout: 6 * time.Hour,
-				Run: func(ctx context.Context) (string, error) {
-					summary, err := a.scheduledCollection(ctx, r, cmd, args, bus)
-					if once {
-						cause = err
-					} else {
-						logWatch(cmd.ErrOrStderr(), summary, err)
-					}
-					return summary, err
-				}}
-			s, err := job.NewScheduler([]job.Job{j}, job.Options{History: hist, Events: bus, Source: "swtele"})
-			if err != nil {
-				return err
-			}
-			if once {
-				run := s.RunNow(cmd.Context(), j)
-				return a.writeWatchResult(run, cause)
-			}
-			out := a.out()
-			if a.json {
-				out = cmd.ErrOrStderr()
-			}
-			fmt.Fprintf(out, "按计划 %s 定时采集与评估，Ctrl-C 结束\n", spec)
-			err = s.Run(cmd.Context())
-			if a.json && errors.Is(err, context.Canceled) {
-				if writeErr := a.invocation.WriteResult(map[string]any{"job": j.Name, "status": job.StatusCancelled}, nil); writeErr != nil {
-					return writeErr
-				}
-			}
-			return err
+			return a.runWatch(cmd, args, every, once, rounds)
 		},
 	}
 	cmd.Flags().StringVar(&every, "every", "", flagEvery)
 	cmd.Flags().BoolVar(&once, "once", false, flagOnce)
+	cmd.Flags().IntVar(&rounds, "rounds", 0, "立即采集一轮，按计划继续到指定轮数后退出")
+	cmd.MarkFlagsMutuallyExclusive("rounds", "once")
 	return cmd
+}
+
+func (a *app) runWatch(cmd *cobra.Command, args []string, every string, once bool, rounds int) error {
+	if cmd.Flags().Changed("rounds") && rounds < 1 {
+		return invalid("--rounds 必须为正整数")
+	}
+	r, err := a.load(cmd.Context())
+	if err != nil {
+		return err
+	}
+	if a.offline {
+		return invalid("watch 需要在线采集，与 --offline 冲突")
+	}
+	if _, err := selectDevices(cmd, args); err != nil {
+		return err
+	}
+	expr := cmp.Or(every, r.Config.Schedule, "@every 4h")
+	spec, err := job.ParseSpec(expr, time.Local)
+	if err != nil {
+		return invalid("无效的计划 %q：%w", expr, err)
+	}
+	if rounds > 1 && spec.Next(a.env.Now()).IsZero() {
+		return invalid("计划中没有下一次巡检时间")
+	}
+	bus, err := a.bus(r)
+	if err != nil {
+		return err
+	}
+	hist, err := runs.Open(filepath.Join(r.Data, "runs"), 200)
+	if err != nil {
+		return err
+	}
+	var cause error
+	j := job.Job{Name: "swtele.watch", Spec: spec, Timeout: 6 * time.Hour,
+		Run: func(ctx context.Context) (string, error) {
+			summary, err := a.scheduledCollection(ctx, r, cmd, args, bus)
+			if once || rounds > 0 {
+				cause = err
+			} else {
+				logWatch(cmd.ErrOrStderr(), summary, err)
+			}
+			return summary, err
+		}}
+	s, err := job.NewScheduler([]job.Job{j}, job.Options{History: hist, Events: bus, Source: "swtele"})
+	if err != nil {
+		return err
+	}
+	if rounds > 0 {
+		return a.watchRounds(cmd.Context(), rounds, j, s)
+	}
+	if once {
+		run := s.RunNow(cmd.Context(), j)
+		return a.writeWatchResult(run, cause)
+	}
+	out := a.out()
+	if a.json {
+		out = cmd.ErrOrStderr()
+	}
+	fmt.Fprintf(out, "按计划 %s 定时采集与评估，Ctrl-C 结束\n", spec)
+	err = s.Run(cmd.Context())
+	if a.json && errors.Is(err, context.Canceled) {
+		if writeErr := a.invocation.WriteResult(map[string]any{"job": j.Name, "status": job.StatusCancelled}, nil); writeErr != nil {
+			return writeErr
+		}
+	}
+	return err
 }
 
 // writeWatchResult reports a single run and maps its status to the command result.

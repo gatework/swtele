@@ -13,7 +13,6 @@ import (
 
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/cachecmd"
-	"github.com/gatework/netops/cli/settings"
 
 	"github.com/spf13/cobra"
 
@@ -43,6 +42,11 @@ type Env struct {
 	Environ        map[string]string
 	Home           string
 	Now            func() time.Time
+	// Linked invocations use the current inventory without synchronizing Netdisco.
+	existingInventory bool
+	boundEnvironment  *string
+	exportFormat      string
+	exportOut         io.Writer
 }
 
 type app struct {
@@ -90,6 +94,11 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 	root.SetOut(env.Stdout)
 	root.SetErr(env.Stderr)
 	_, err := ncli.Execute(ctx, root)
+	// Linked clients do not receive terminal diagnostics. Preserve the exact
+	// historical scope even when the requested rows have expired.
+	if expired, ok := errors.AsType[*prunedBatchError](err); ok && a.env.existingInventory && a.json {
+		err = errors.Join(err, a.invocation.WriteResult(nil, &queryFreshness{Mode: "ledger", Batch: expired.batch, Expired: []string{expired.batch}}))
+	}
 	if a.readErr != nil {
 		if err == nil || errors.Is(err, errFindings) {
 			err = a.readErr
@@ -164,7 +173,7 @@ func (a *app) root() *cobra.Command {
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	ledger := &cobra.Command{Use: "ledger", Short: "管理设备台账批次"}
 	ledger.AddCommand(a.buildCmd(), a.batchesCmd(), a.diffCmd())
-	root.AddCommand(settings.Command(nboot.Env{App: "swtele", Environ: a.env.Environ, Home: a.env.Home}, bootstrap.ValidateSettings))
+	root.AddCommand(a.settingsCommand())
 	root.AddCommand(a.cacheCommand(cachecmd.Command), a.cacheCommand(cachecmd.Snapshots), ledger, a.inventoryCmd(), a.networkCmd(),
 		rf(a.devicesCmd(), dimsAll, nil), rf(a.deviceCmd(), dimsAll, nil),
 		rf(a.portCmd(), dimsPorts, nil), rf(a.errorsCmd(), dimsErrors, nil), rf(a.opticsCmd(), dimsOptics, nil),
@@ -183,7 +192,7 @@ func (a *app) cacheCommand(group cachecmd.Factory) *cobra.Command {
 		if a.batch != "" {
 			return cachecmd.Scope{}, invalid("--batch 指定历史台账，环境缓存操作不能与其同时使用")
 		}
-		profile, members, err := bootstrap.CacheMembers(cmd.Context(), nboot.Env{Home: a.env.Home, Environ: a.env.Environ}, bootstrap.Settings{Path: a.config, Environment: a.environment, Disabled: a.noSettings})
+		profile, members, err := bootstrap.CacheMembers(cmd.Context(), nboot.Env{Home: a.env.Home, Environ: a.env.Environ}, a.bootSettings(bootstrap.Settings{}))
 		if err != nil {
 			return cachecmd.Scope{}, err
 		}
@@ -231,7 +240,7 @@ func (a *app) openResources(ctx context.Context, opts bootstrap.Settings) (*boot
 	if a.res != nil {
 		return a.res, nil
 	}
-	opts.Parallel, opts.Path, opts.EnvFile, opts.Environment, opts.Disabled, opts.Offline = a.parallel, a.config, a.envFile, a.environment, a.noSettings, a.offline
+	opts = a.bootSettings(opts)
 	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, opts)
 	if errors.Is(err, bootstrap.ErrNoDataDir) {
 		return nil, invalid("无法确定数据目录，请设置 HOME 或 data_dir")
@@ -264,4 +273,14 @@ func parseSeverity(s string) (assess.Severity, error) {
 		return 0, invalid("无效的级别 %q", s)
 	}
 	return sev, nil
+}
+
+func (a *app) bootSettings(opts bootstrap.Settings) bootstrap.Settings {
+	opts.Parallel, opts.Path, opts.EnvFile = a.parallel, a.config, a.envFile
+	opts.Environment, opts.Disabled, opts.Offline = a.environment, a.noSettings, a.offline
+	opts.ExistingInventory = a.env.existingInventory
+	if bound := a.env.boundEnvironment; bound != nil {
+		opts.BoundEnvironment, opts.Environment = true, *bound
+	}
+	return opts
 }

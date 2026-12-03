@@ -36,7 +36,7 @@ type CollectionRound struct {
 // NewCollectionRound binds the inventory outcome and external inputs to a single publication.
 func (r *Resources) NewCollectionRound(syncErr error, progress func(string)) *CollectionRound {
 	round := &CollectionRound{res: r, inputs: map[string][]producerInput{}, notify: progress, produce: r.runProducer}
-	if r.Config.Netdisco != nil {
+	if r.syncsInventory() {
 		source := ledger.CollectionSource{Name: "netdisco", Kind: "inventory", Status: "complete"}
 		if syncErr != nil {
 			source.Status, source.Reason = "failed", "inventory_sync_failed"
@@ -352,7 +352,7 @@ type PlannedDevice struct {
 // PlanCollection resolves native reads and configured source memberships without opening a device.
 func (r *Resources) PlanCollection(ctx context.Context, sel device.Selector) (CollectionPlan, error) {
 	plan := CollectionPlan{Devices: []PlannedDevice{}, Sources: []ledger.CollectionSource{}}
-	if r.Config.Netdisco != nil && (r.runtime == nil || len(r.runtime.inv.all) == 0) {
+	if r.syncsInventory() && (r.runtime == nil || len(r.runtime.inv.all) == 0) {
 		plan.Sources = append(plan.Sources, ledger.CollectionSource{Name: "netdisco", Kind: "inventory", Status: "planned", Reason: "inventory_sync"})
 		sources := r.producerSources()
 		for _, src := range sources {
@@ -397,5 +397,5 @@ func (r *Resources) PlanCollection(ctx context.Context, sel device.Selector) (Co
 
 // CanReuseNativeCollection reports whether an age-limited native refresh can cover this run.
 func (r *Resources) CanReuseNativeCollection() bool {
-	return r.Config.Netdisco == nil && len(r.producerSources()) == 0
+	return !r.syncsInventory() && len(r.producerSources()) == 0
 }

@@ -1,0 +1,76 @@
+package operator_test
+
+import (
+	"database/sql"
+	"errors"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/swtele/operator"
+)
+
+func TestPinnedPathRetainsOnlySelectedEvidence(t *testing.T) {
+	ctx := t.Context()
+	p := filepath.Join(t.TempDir(), "lab.sqlite")
+	db, err := environment.OpenWriter(ctx, p, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	d := device.Device{ID: "sw1", Name: "HISTORICAL-SW", Platform: "cisco_nxos", Mgmt: netip.MustParseAddr("192.0.2.8")}
+	at := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	rc := cache.Receipt{Device: d, Source: cache.SourceStored, Stored: true}
+	o := capture.Output{Command: "show mac address-table", Raw: `* 171 0200.0000.0072 dynamic 0 F F Eth1/7
+`, RecordedAt: at}
+	m := environment.Member{Device: d, Receipt: rc, Capture: capture.Capture{Host: d.Mgmt, DeviceKey: rc.DeviceKey(), Outputs: []capture.Output{o}}}
+	save := func(id string, m environment.Member) {
+		t.Helper()
+		if err := db.Save(ctx, environment.Collection{ID: id, Module: "swtele", Started: at, Finished: at, Devices: []environment.Member{m}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("original", m)
+	m.Capture.Outputs = nil
+	m.Receipt.Stored = false
+	save("later", m)
+	trace := func(path, id string, sel device.Selector) operator.CollectionPath {
+		t.Helper()
+		res, err := operator.TraceCollection(ctx, path, id, "192.0.2.101", "192.0.2.102", "a", "b", sel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	got := trace(p, "original", device.Selector{})
+	expected := environment.ObservationID("original", rc.DeviceKey(), 0)
+	if got.Status != "partial" || !slices.Contains(got.Evidence, expected) || len(got.Issues) == 0 || len(got.Members) != 1 || got.Members[0].Management != d.Mgmt.String() || !got.Members[0].ObservedAt.Equal(at) {
+		t.Fatalf("original: %+v", got)
+	}
+	if len(trace(p, "later", device.Selector{}).Evidence) != 0 {
+		t.Fatal("later run reused old evidence")
+	}
+	sel, err := device.ParseSelector("site=elsewhere")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trace(p, "original", sel).Members) != 0 {
+		t.Fatal("selection ignored")
+	}
+	pub := filepath.Join(t.TempDir(), "lab.sqlite")
+	if err := environment.Export(ctx, p, pub, false); err != nil {
+		t.Fatal(err)
+	}
+	if got = trace(pub, "original", device.Selector{}); got.Status != "partial" || !slices.Contains(got.Issues, "private_evidence_unavailable") {
+		t.Fatalf("public export: %+v", got)
+	}
+	if _, err := operator.TraceCollection(ctx, p, "unknown", "a", "b", "", "", device.Selector{}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unknown collection: %v", err)
+	}
+}

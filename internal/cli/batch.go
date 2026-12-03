@@ -146,8 +146,13 @@ func (a *app) reportCmd() *cobra.Command {
 			}
 			a.thresholdHit = threshold != assess.SeverityUnset && len(filter(res, threshold, "")) > 0
 			doc := summary(s, res, floor)
+			if a.env.exportOut != nil {
+				if err := renderReport(a.env.exportOut, a.env.exportFormat, doc, a.freshness); err != nil {
+					return err
+				}
+			}
 			if export != "" {
-				if err := exportReport(cmd.Context(), export, fileFormat, doc, a.freshness); err != nil {
+				if err := exportReport(cmd.Context(), export, fileFormat, doc, a.freshness, ncli.Outcome(a.readErr != nil, a.thresholdHit)); err != nil {
 					return err
 				}
 				if !a.quiet && !a.json {

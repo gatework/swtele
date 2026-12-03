@@ -102,8 +102,10 @@ func (r *Resources) runProducer(ctx context.Context, src ObservationSource, outp
 	if src.Settings != "" {
 		args = append(args, "--settings", src.Settings)
 	}
-	if r.Environment != nil {
-		args = append(args, "--environment", r.Environment.Name)
+	// A linked standalone call must also pin its namespace in the child.
+	// Otherwise the producer's own settings could select another environment.
+	if r.Environment != nil || r.settings.BoundEnvironment {
+		args = append(args, "--environment", r.boot.EnvironmentName(r.Environment))
 	}
 	if r.settings.EnvFile != "" {
 		args = append(args, "--env-file", r.settings.EnvFile)

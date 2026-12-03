@@ -4,13 +4,15 @@ go 1.26.0
 
 require (
 	github.com/gatework/expect v0.7.0
-	github.com/gatework/fabric v0.19.0
+	github.com/gatework/fabric v0.20.0
 	github.com/gatework/net-connector v0.21.0
-	github.com/gatework/netops v0.21.1
-	github.com/gatework/wireless v0.14.0
+	github.com/gatework/netops v0.22.0
+	github.com/gatework/wireless v0.15.0
 	github.com/spf13/cobra v1.10.2
 	modernc.org/sqlite v1.62.0
 )
+
+require github.com/google/jsonschema-go v0.4.3 // indirect
 
 require (
 	github.com/caarlos0/env/v11 v11.4.2 // indirect

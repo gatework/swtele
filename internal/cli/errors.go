@@ -39,3 +39,11 @@ func errText(err error) string {
 func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %w", ncli.ErrUsage, fmt.Errorf(format, args...))
 }
+
+// prunedBatchError identifies a published batch whose row-level observations have expired.
+type prunedBatchError struct{ batch string }
+
+func (e *prunedBatchError) Error() string {
+	return fmt.Sprintf("批次 %s 的观测明细已裁剪", e.batch)
+}
+func (e *prunedBatchError) Unwrap() error { return ncli.ErrUsage }

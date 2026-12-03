@@ -40,7 +40,7 @@ func TestRoutesChooseByDeviceVRFAndFamily(t *testing.T) {
 	local := swtele.NextHop{Action: "local", Interface: "Loopback0"}
 	a.L3.Forwarding = []swtele.ForwardingTable{
 		routeTable(a, "blue", "ipv4", routeEntry("0.0.0.0/0", drop), routeEntry("203.0.113.0/24", local, drop)),
-		routeTable(a, "blue", "ipv6", routeEntry("2001:db8::/32", drop)),
+		routeTable(a, "blue", "ipv6", routeEntry("2001:db8::/32", drop), routeEntry("2001:db8:2::/64", local, drop)),
 		routeTable(a, "default", "ipv4", routeEntry("198.51.100.0/24", local)),
 	}
 	first := routeEntry("0.0.0.0/0", drop)
@@ -63,6 +63,11 @@ func TestRoutesChooseByDeviceVRFAndFamily(t *testing.T) {
 	rows = lookup("2001:db8::8", "blue")
 	if len(rows) != 2 || rows[0].Prefix.Bits() != 32 || rows[1].Status != "unavailable" {
 		t.Fatalf("IPv6: %+v", rows)
+	}
+	rows = lookup("2001:db8:2::8", "blue")
+	if len(rows) != 3 || rows[0].Prefix.Bits() != 64 || rows[1].Prefix != rows[0].Prefix ||
+		rows[0].NextHop.Action != "local" || rows[1].NextHop.Action != "discard" || rows[0].Source != "rib" || rows[2].Status != "unavailable" {
+		t.Fatalf("IPv6 longest match with both equal-cost paths: %+v", rows)
 	}
 	rows = lookup("203.0.113.8", "default")
 	if len(rows) != 2 || rows[0].Status != "no_match" || rows[1].Source != "fib" {

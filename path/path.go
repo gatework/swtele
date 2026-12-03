@@ -65,6 +65,14 @@ type Result struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// ResultStatus reports whether all forwarding branches are established.
+func (r Result) ResultStatus() string {
+	if r.Status != Found || r.GatewayUnchecked || r.RoutesTruncated || slices.ContainsFunc(r.Hops, func(h Hop) bool { return h.Unchecked }) || slices.ContainsFunc(r.Routes, func(b RouteBranch) bool { return !b.Delivered }) {
+		return "partial"
+	}
+	return "ok"
+}
+
 // Tracer traces paths in one ledger.
 type Tracer struct {
 	l *ledger.Ledger

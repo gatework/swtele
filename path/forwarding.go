@@ -68,7 +68,7 @@ type routingWalk struct {
 // traceRoutes follows all available source gateways independently. It never
 // joins two access branches on the strength of a static configuration.
 func (t *Tracer) traceRoutes(r *Result) {
-	if !r.To.IP.Is4() || len(r.From.Gateways) == 0 {
+	if swtele.RouteFamily(r.To.IP) == "" || len(r.From.Gateways) == 0 {
 		return
 	}
 	w := routingWalk{tracer: t, result: r, target: r.To.IP, skew: t.x.ObservationSkew(), visiting: make(map[routeKey]bool)}
@@ -114,9 +114,10 @@ func (w *routingWalk) follow(key routeKey, win sampleWindow, steps []RouteStep) 
 	}
 	w.visiting[key] = true
 	defer delete(w.visiting, key)
-	tab := tableFor(key.host, key.vrf)
+	family := swtele.RouteFamily(key.ip)
+	tab := key.host.L3.Table(key.vrf, family)
 	if tab == nil {
-		w.finish(key, steps, "缺少该 VRF 的 IPv4 运行转发表", false)
+		w.finish(key, steps, fmt.Sprintf("缺少该 VRF 的 %s 运行转发表", family), false)
 		return
 	}
 	if !tab.Coverage.Complete() {
@@ -152,10 +153,6 @@ func (w *routingWalk) follow(key routeKey, win sampleWindow, steps []RouteStep) 
 
 func (w *routingWalk) expired(win sampleWindow) bool {
 	return w.skew > 0 && win.last.Sub(win.first) > w.skew
-}
-
-func tableFor(d *swtele.Device, vrf string) *swtele.ForwardingTable {
-	return d.L3.Table(vrf, "ipv4")
 }
 
 func (w *routingWalk) advance(key routeKey, win sampleWindow, steps []RouteStep, n swtele.NextHop) {
@@ -240,6 +237,10 @@ func ownsInterfaceIP(d *swtele.Device, port, vrf string, ip netip.Addr) bool {
 
 func (w *routingWalk) forward(key routeKey, ip netip.Addr, out string, win sampleWindow, steps []RouteStep) {
 	peers, adjacent := w.nextOwners(key, ip, out)
+	if ip.Is6() && !adjacent {
+		w.finish(key, steps, fmt.Sprintf("出接口 %s 缺少可确认 IPv6 下一跳 %s 的邻接与对端接口地址", out, ip), false)
+		return
+	}
 	if len(peers) != 1 {
 		reason := fmt.Sprintf("下一跳 %s 在此出接口上匹配 %d 个受管路由接口", ip, len(peers))
 		if adjacent && len(peers) == 0 {
@@ -278,6 +279,9 @@ func (w *routingWalk) nextOwners(key routeKey, addr netip.Addr, out string) ([]r
 	}
 	if peers, routed := w.tracer.routedNeighbors(key.host, out, addr); routed {
 		return peers, true
+	}
+	if addr.Is6() {
+		return nil, false
 	}
 	if w.owners == nil {
 		w.owners = make(map[netip.Addr][]routeInterface)
@@ -344,12 +348,12 @@ func (t *Tracer) routedNeighbors(host *swtele.Device, out string, next netip.Add
 	return matches, routed
 }
 
-func (r *Result) summarizeRoutes() {
+func summarizeRoutes(r *Result) {
 	if r.Reason != "" {
 		return
 	}
 	if len(r.Routes) == 0 {
-		r.Reason = "缺少可关联的源网关或目的 IPv4 地址"
+		r.Reason = "缺少可关联的源网关或目的单播 IP 地址"
 		return
 	}
 	if r.RoutesTruncated {

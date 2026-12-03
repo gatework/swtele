@@ -43,25 +43,13 @@ func (a *app) locateCmd() *cobra.Command {
 				a.printLocation(s, all[0], why)
 				return nil
 			}
-			t := &report.Table{Columns: []string{"查询", "IP", "MAC", "结论", "接入设备", "接入端口", "VLAN", "端口描述", "下游设备", "网关", "补充证据"}}
-			for _, l := range all {
-				var devs, ports, vlans, descs, peers []string
-				for _, p := range l.Access {
-					devs = append(devs, p.Device)
-					ports = append(ports, p.Interface)
-					vlans = append(vlans, strconv.Itoa(p.VLAN))
-					descs = append(descs, dash(p.Desc))
-					for _, peer := range p.Peers {
-						peers = append(peers, accessPeerText(peer))
-					}
+			t := locationTable(all, s, why)
+			if a.outputFormat(o.format) == "json" {
+				shown, err := selectedRows(&o, t, all)
+				if err != nil {
+					return err
 				}
-				var gws []string
-				for _, g := range l.Gateways {
-					gws = append(gws, g.Device)
-				}
-				cell := func(values []string) string { return dash(strings.Join(values, "、")) }
-				details := append(candidateLines(l.Location), l.extraLines(s, why)...)
-				t.Add(l.Query, ipText(l.Location), dash(l.MAC.String()), l.conclusion(), cell(devs), cell(ports), cell(vlans), cell(descs), cell(peers), cell(gws), cell(details))
+				return a.writeQuery(locations(shown))
 			}
 			return emitRows(a, &o, "终端定位", t, all, s.dataNote())
 		},
@@ -71,6 +59,30 @@ func (a *app) locateCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&exactOnly, "exact-only", false, flagExactOnly)
 	o.add(cmd, 0)
 	return cmd
+}
+
+func locationTable(all []located, s *session, why bool) *report.Table {
+	t := &report.Table{Columns: []string{"查询", "IP", "MAC", "结论", "接入设备", "接入端口", "VLAN", "端口描述", "下游设备", "网关", "补充证据"}}
+	for _, l := range all {
+		var devs, ports, vlans, descs, peers []string
+		for _, p := range l.Access {
+			devs = append(devs, p.Device)
+			ports = append(ports, p.Interface)
+			vlans = append(vlans, strconv.Itoa(p.VLAN))
+			descs = append(descs, dash(p.Desc))
+			for _, peer := range p.Peers {
+				peers = append(peers, accessPeerText(peer))
+			}
+		}
+		var gws []string
+		for _, g := range l.Gateways {
+			gws = append(gws, g.Device)
+		}
+		cell := func(values []string) string { return dash(strings.Join(values, "、")) }
+		details := append(candidateLines(l.Location), l.extraLines(s, why)...)
+		t.Add(l.Query, ipText(l.Location), dash(l.MAC.String()), l.conclusion(), cell(devs), cell(ports), cell(vlans), cell(descs), cell(peers), cell(gws), cell(details))
+	}
+	return t
 }
 
 func ipText(l locate.Location) string {
@@ -221,4 +233,17 @@ func roleName(role string) string {
 		}
 	}
 	return role
+}
+
+type locations []located
+
+func (rows locations) ResultStatus() string {
+	for _, r := range rows {
+		switch r.Level {
+		case string(locate.Exact), string(locate.Shared), string(locate.Device), "wireless_ap", "leaf_port", "vpc":
+		default:
+			return "partial"
+		}
+	}
+	return "ok"
 }

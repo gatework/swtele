@@ -44,6 +44,12 @@ func (t *Tracer) traceLocations(from, to locate.Location) Result {
 	to = t.routedOwner(to)
 	r := Result{From: from, To: to}
 	a, b := t.endpoints(from), t.endpoints(to)
+	if from.IP.IsValid() && to.IP.IsValid() && swtele.RouteFamily(from.IP) != swtele.RouteFamily(to.IP) {
+		r.FromBranches = t.branches(a, true, len(from.Gateways) > 0)
+		r.ToBranches = t.branches(b, false, len(to.Gateways) > 0)
+		r.Status, r.Reason = Partial, "两端 IP 地址族不同，缺少地址族转换的运行证据"
+		return r
+	}
 	if len(a) == 0 || len(b) == 0 {
 		r.Status = Unlocated
 		var missing []string
@@ -83,15 +89,15 @@ func (t *Tracer) traceLocations(from, to locate.Location) Result {
 	// For a single shared gateway, preserve the local SVI-to-SVI topology
 	// when there is no runtime routing observation. An available table must
 	// always take precedence, including a discard or a missing prefix.
-	if !scoped && ambiguity == "" && len(from.Gateways) == 1 && len(to.Gateways) == 1 &&
+	if !to.IP.Is6() && !scoped && ambiguity == "" && len(from.Gateways) == 1 && len(to.Gateways) == 1 &&
 		from.Gateways[0].Mgmt == to.Gateways[0].Mgmt && routingVRF(from.Gateways[0].VRF) == routingVRF(to.Gateways[0].VRF) {
-		if d := t.l.Device(from.Gateways[0].Mgmt); d != nil && tableFor(d, routingVRF(from.Gateways[0].VRF)) == nil {
-			r.joinGateway()
+		if d := t.l.Device(from.Gateways[0].Mgmt); d != nil && d.L3.Table(routingVRF(from.Gateways[0].VRF), "ipv4") == nil {
+			joinGateway(&r)
 			return r
 		}
 	}
 	t.traceRoutes(&r)
-	r.summarizeRoutes()
+	summarizeRoutes(&r)
 	return r
 }
 
@@ -104,6 +110,9 @@ func missingAccess(l locate.Location) string {
 	if len(l.Candidates) == 1 {
 		p := l.Candidates[0]
 		return fmt.Sprintf("%s 的候选口 %s %s 待核实（%s）", l.Query, p.Device, p.Interface, p.Reason)
+	}
+	if l.IP.Is6() && l.MAC.IsZero() && len(l.Owners) == 0 {
+		return l.Query + " 缺少 IPv6 邻居绑定或受管接口地址归属，无法确认接入口"
 	}
 	if len(l.Notes) > 0 {
 		return fmt.Sprintf("%s 未确认接入口（%s）", l.Query, l.Notes[0])
@@ -128,11 +137,12 @@ func (t *Tracer) routedOwner(l locate.Location) locate.Location {
 }
 
 func (t *Tracer) routerEndpoint(from, to locate.Location) bool {
-	if from.Confidence != locate.Device && to.Confidence != locate.Device || !to.IP.Is4() {
+	family := swtele.RouteFamily(to.IP)
+	if from.Confidence != locate.Device && to.Confidence != locate.Device || family == "" {
 		return false
 	}
 	for _, gw := range from.Gateways {
-		if d := t.l.Device(gw.Mgmt); d != nil && tableFor(d, routingVRF(gw.VRF)) != nil {
+		if d := t.l.Device(gw.Mgmt); d != nil && (to.IP.Is6() || d.L3.Table(routingVRF(gw.VRF), family) != nil) {
 			return true
 		}
 	}
@@ -239,7 +249,7 @@ func separateNetworks(from, to []endpoint) bool {
 // Separate reused VLAN tags when the observed gateway interface for each end
 // has a subnet for that endpoint and none contains the other endpoint.
 func (t *Tracer) differentPrefixes(a, b []endpoint, from, to locate.Location) bool {
-	if !from.IP.Is4() || !to.IP.Is4() {
+	if !from.IP.IsValid() || !to.IP.IsValid() || from.IP.BitLen() != to.IP.BitLen() {
 		return false
 	}
 	disjoint := func(ends []endpoint, local, remote netip.Addr) bool {
@@ -320,7 +330,7 @@ func (t *Tracer) walkToGateway(b *Branch, e endpoint, source bool) {
 	b.Hops = hops
 }
 
-func (r *Result) joinGateway() {
+func joinGateway(r *Result) {
 	a, b := r.FromBranches[0], r.ToBranches[0]
 	switch {
 	case a.Reason != "" || b.Reason != "":

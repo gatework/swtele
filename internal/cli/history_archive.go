@@ -350,7 +350,7 @@ func (a *app) externalBatch(ctx context.Context, r *bootstrap.Resources, when ti
 		return "", nil
 	}
 	if !b.Detail {
-		return "", invalid("批次 %s 的观测明细已裁剪", b.Batch)
+		return "", &prunedBatchError{batch: b.Batch}
 	}
 	if a.json {
 		a.freshness = &queryFreshness{Mode: "ledger", Batch: b.Batch}
@@ -529,7 +529,7 @@ func factBatches(ctx context.Context, archive bootstrap.ArchiveReader, batch str
 		return []workflow.HistoricalBatch{}, nil
 	}
 	if !b.Detail {
-		return nil, invalid("批次 %s 的表项明细已裁剪", b.Batch)
+		return nil, &prunedBatchError{batch: b.Batch}
 	}
 	return []workflow.HistoricalBatch{b}, nil
 }

@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -86,7 +88,30 @@ type queryFreshness struct {
 }
 
 func (a *app) writeQuery(result any) error {
-	return a.invocation.WriteResult(result, a.freshness)
+	state, ok := result.(interface{ ResultStatus() string })
+	if !ok || state.ResultStatus() != "partial" {
+		return a.invocation.WriteResult(result, a.freshness)
+	}
+	// The shared outcome writer extracts follow-up actions from a wire document.
+	// Preserve the original precision of counters and durations.
+	details := map[string]any{}
+	args := map[string]any{}
+	if a.freshness != nil {
+		body, err := json.Marshal(a.freshness)
+		if err != nil {
+			return err
+		}
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
+		if err = dec.Decode(&details); err != nil {
+			return err
+		}
+		if env := a.freshness.Environment; env != "" && a.env.boundEnvironment == nil {
+			args["environment"] = env
+		}
+	}
+	details["next_action"] = map[string]any{"operation": "swtele.collect.preview", "arguments": args}
+	return a.invocation.WriteResult(result, details)
 }
 
 func (a *app) requirePreviousSample(missing bool) {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -244,7 +245,12 @@ func orphanedOutputs(dir string) (int, error) {
 	}
 	orphaned := 0
 	for _, f := range files {
-		if base, ok := strings.CutSuffix(f.Name(), ".output"); ok && !sidecars[base] {
+		ext := filepath.Ext(f.Name())
+		base := strings.TrimSuffix(f.Name(), ext)
+		prefix, command, _ := strings.Cut(base, "-")
+		_, sequenceErr := strconv.ParseUint(prefix, 10, 32)
+		numbered := sequenceErr == nil && len(prefix) >= 2 && command != ""
+		if !f.IsDir() && (ext == ".output" || (ext == ".txt" && numbered)) && !sidecars[base] {
 			orphaned++
 		}
 	}
@@ -274,4 +280,16 @@ func runLedger(t *testing.T, devs []*swtele.Device) {
 		}
 	}
 	t.Logf("located=%d confidence=%v", n, conf)
+}
+
+func TestOrphanedOutputsSupportsCurrentAndLegacyNames(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"00-valid.txt", "00-valid.json", "01-new.txt", "02-legacy.output", "03-both.output", "03-both.json", "notes.txt", "device-notes.txt"} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := orphanedOutputs(root); n != 2 || err != nil {
+		t.Fatalf("orphan count %d: %v", n, err)
+	}
 }

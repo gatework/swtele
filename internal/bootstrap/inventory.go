@@ -163,7 +163,7 @@ func (r *Resources) SyncInventory(ctx context.Context) (store.SyncResult, error)
 // CacheMembers resolves environment membership without opening policy files, ledgers or credentials.
 func CacheMembers(ctx context.Context, env nboot.Env, opts Settings) (*nboot.Environment, *device.Inventory, error) {
 	env.App = App
-	document, err := env.ReadSettings(ctx, opts.Path, opts.Disabled)
+	document, err := opts.readSettings(ctx, env)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -183,7 +183,7 @@ func (r *Resources) PrepareWatch(ctx context.Context, now time.Time) (syncErr, l
 
 // PrepareInventory updates Netdisco and freezes the effective device inventory for a run.
 func (r *Resources) PrepareInventory(ctx context.Context, now time.Time, force bool) (syncErr, loadErr error) {
-	if r.Config.Netdisco != nil {
+	if r.syncsInventory() {
 		var last time.Time
 		syncErr = r.readInventory(ctx, func(st *store.Store) error {
 			var err error
@@ -201,4 +201,9 @@ func (r *Resources) PrepareInventory(ctx context.Context, now time.Time, force b
 		return syncErr, nil
 	}
 	return syncErr, wireInventory(ctx, r, r.inventoryPath, r.credentials, false, false)
+}
+
+// syncsInventory reports whether this run may refresh its Netdisco source.
+func (r *Resources) syncsInventory() bool {
+	return r.Config.Netdisco != nil && !r.settings.ExistingInventory
 }

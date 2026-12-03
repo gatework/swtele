@@ -1,62 +1,137 @@
-// Package operator exposes the swtele operator tasks to linked clients.
+// Package operator exposes SWTele tasks and human-operated routes to linked clients.
 package operator
 
 import (
+	"context"
+	"io"
+	"maps"
+	"strings"
+
 	op "github.com/gatework/netops/operator"
 	domain "github.com/gatework/swtele/internal/cli"
 )
 
-// Operations returns the executable tasks and human-operated routes.
-func Operations() []op.Operation {
-	return op.Catalog(domain.OperatorCommands(), domain.RunOperation, []op.Route{
-		{Path: "assets.history", Effect: "read", Flags: "batch from to"},
-		{Path: "history", Effect: "read", Operands: "target", Flags: "batch from to"},
-		{Path: "inventory.list", Effect: "read"},
-		{Path: "inventory.show", Effect: "read", Operands: "target"},
-		{Path: "ledger.arp", Effect: "read", Flags: "ip mac device vlan vrf from to batch"},
-		{Path: "ledger.fdb", Effect: "read", Flags: "mac device vlan from to batch"},
-		{Path: "ledger.changes", Effect: "read", Flags: "kind from to batch"},
-		{Path: "ledger.diff", Effect: "read", Flags: "kind"},
-		{Path: "ledger.evpn", Effect: "read", Flags: "ip mac vrf fabric vni at batch"},
-		{Path: "risk.history", Effect: "read", Flags: "from to batch"},
-		{Path: "path.access", Effect: "read", Operands: "target", Flags: "to why batch"},
-		{Path: "topology.map", Effect: "read", Flags: "batch"},
-		{Path: "trend", Effect: "read", Flags: "metric port batches sustained resolution from to"},
-		{Path: "watch", Effect: "watch", Flags: "once every"},
-		{Path: "cache.status", Effect: "read"},
-		{Path: "network.scope.list", Effect: "read", Flags: "at scope"},
-		{Path: "network.scope.show", Effect: "read", Operands: "target", Flags: "at scope"},
-		{Path: "network.subnet.list", Effect: "read", Flags: "at scope"},
-		{Path: "network.subnet.show", Effect: "read", Operands: "target", Flags: "at scope"},
-		{Path: "topology.link.list", Effect: "read", Flags: "at scope"},
-		{Path: "topology.link.show", Effect: "read", Operands: "target", Flags: "at scope"},
-		{Path: "topology.node.list", Effect: "read", Flags: "at scope"},
-		{Path: "topology.node.show", Effect: "read", Operands: "target", Flags: "at scope"},
-		{Path: "locate", Effect: "read", Operands: "target", Flags: "why batch"},
-		{Path: "route", Effect: "read", Operands: "target", Flags: "vrf detail batch"},
-		{Path: "path", Effect: "read", Operands: "source destination", Flags: "batch"},
-		{Path: "topology", Effect: "read", Flags: "detail batch"},
-		{Path: "topology.peers", Effect: "read", Flags: "protocol vrf batch"},
-		{Path: "assets.software", Effect: "read", Flags: "detail batch"},
-		{Path: "assets.hardware", Effect: "read", Flags: "detail batch"},
-		{Path: "assets.optics", Effect: "read", Flags: "detail batch"},
-		{Path: "device", Effect: "read", Operands: "target", Flags: "batch"},
-		{Path: "devices", Effect: "read", Flags: "batch"},
-		{Path: "port", Effect: "read", Flags: "batch"},
-		{Path: "endpoints", Effect: "read", Flags: "batch"},
-		{Path: "discover", Effect: "read", Flags: "batch"},
-		{Path: "health", Effect: "read", Flags: "severity fail-on batch"},
-		{Path: "report", Effect: "read", Flags: "batch"},
-		{Path: "risk", Effect: "read", Flags: "batch"},
-		{Path: "errors", Effect: "read", Flags: "batch"},
-		{Path: "optics", Effect: "read", Flags: "batch"},
-		{Path: "capacity", Effect: "read", Flags: "batch"},
-		{Path: "flap", Effect: "read", Flags: "batch"},
-		{Path: "ledger.list", Effect: "read"},
-		{Path: "collect", Effect: "collect", Flags: "max-age dry-run"},
-		{Path: "settings.show", Effect: "read"},
-		{Path: "settings.validate", Effect: "read"},
-		{Path: "snapshot.list", Effect: "read"},
-		{Path: "snapshot.show", Effect: "read", Operands: "target"},
-	})
+// Operations returns executable tasks for the suite's request-selected environment.
+func Operations() []op.Operation { return operations(scope{}) }
+
+// OperationsForEnvironment binds all operations and artifact references to the serving environment.
+func OperationsForEnvironment(environment, artifactRoot string) []op.Operation {
+	return operations(scope{environment: environment, artifacts: artifactRoot, bound: true})
+}
+
+type scope struct {
+	environment, artifacts string
+	bound                  bool
+}
+
+type invocationKey struct{}
+
+func operations(s scope) []op.Operation {
+	root := domain.OperatorCommands()
+	items := op.Catalog(root, func(ctx context.Context, args []string, out, errOut io.Writer) int {
+		call, ok := ctx.Value(invocationKey{}).(*invocation)
+		if !ok {
+			return domain.ExitError
+		}
+		return call.run(ctx, args, out, errOut)
+	}, routes(root, s.bound))
+	for i := range items {
+		declareResult(&items[i])
+		configure(s, &items[i])
+	}
+	return items
+}
+
+type fields = map[string]any
+
+func configure(s scope, item *op.Operation) {
+	id := strings.TrimPrefix(item.ID, "swtele.")
+	properties, _ := item.InputSchema["properties"].(fields)
+	if s.bound {
+		delete(properties, "environment")
+	}
+	if item.Effect == "operator_cli" {
+		declareHandoff(s, id, item, properties)
+		return
+	}
+	declareInputs(s, id, item, properties)
+	invoke := item.Invoke
+	item.Invoke = func(ctx context.Context, in fields) (fields, error) {
+		for key := range in {
+			if _, exists := properties[key]; !exists {
+				return invalid(id), nil
+			}
+		}
+		args := maps.Clone(in)
+		call := invocation{scope: s}
+		defer call.files.close()
+		if err := call.prepare(ctx, id, args); err != nil {
+			return invalid(id), ctx.Err()
+		}
+		doc, err := invoke(context.WithValue(ctx, invocationKey{}, &call), args)
+		if err != nil {
+			return nil, err
+		}
+		return call.finish(ctx, doc)
+	}
+}
+
+func declareInputs(s scope, id string, item *op.Operation, properties fields) {
+	base := strings.TrimSuffix(strings.TrimSuffix(id, ".live"), ".collect")
+	switch base {
+	case "locate":
+		properties["target"] = operand()
+		properties["targets"] = fields{"type": "array", "minItems": 1, "maxItems": 256, "items": operand()}
+		item.InputSchema["oneOf"] = []any{fields{"required": []string{"target"}}, fields{"required": []string{"targets"}}}
+	case "device":
+		properties["target"] = operand()
+	case "ledger.diff":
+		for _, key := range []string{"from", "to"} {
+			properties[key] = fields{"type": "string", "pattern": batchID.String()}
+		}
+	case "cache.import", "cache.import.preview", "settings.import.preview", "settings.validate":
+		properties["file"] = fileField()
+		if id != "settings.validate" {
+			item.InputSchema["required"] = []string{"file"}
+		}
+	case "ledger.build":
+		properties["forwarding"] = fileField()
+	case "collect", "collect.preview":
+		properties["configs"] = fileField()
+	case "report.export", "topology.export", "discover.export":
+		options := exportFormats[id]
+		properties["format"] = fields{"type": "string", "enum": options, "default": options[0]}
+		item.Description += "，以选定格式导出工件并返回相对路径。"
+	case "watch":
+		if s.bound {
+			properties["rounds"] = fields{"type": "integer", "minimum": 1, "default": 1}
+			item.Description = "在当前请求内完成指定轮数的采集和评估，首轮立即执行，默认一轮。"
+		}
+	}
+	for name := range numericFlags {
+		if field, ok := properties[name].(fields); ok {
+			field["type"] = "number"
+		}
+	}
+	if strings.HasSuffix(id, ".preview") {
+		item.Description = "仅预览：" + item.Description
+	}
+	if strings.HasSuffix(id, ".live") {
+		item.Description = "本次联机读取：" + item.Description
+	}
+	if strings.HasSuffix(id, ".collect") {
+		item.Description = "采集并建立台账后查询：" + item.Description
+	}
+}
+
+func operand() fields {
+	return fields{"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^[^-\\r\\n\\x00][^\\r\\n\\x00]*$"}
+}
+
+func fileField() fields {
+	return fields{"type": "string", "minLength": 1, "description": "当前环境 artifacts 目录内的相对路径", "pattern": filePattern}
+}
+
+func invalid(id string) fields {
+	return fields{"schema": "swtele." + id + ".error.v1", "status": "invalid", "result": nil, "evidence": []any{}, "issues": []any{fields{"code": "invalid_arguments"}}, "next_actions": []any{}}
 }

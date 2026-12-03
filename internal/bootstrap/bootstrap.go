@@ -137,6 +137,9 @@ func Load(ctx context.Context, env nboot.Env, explicit string) (*Resources, erro
 type Settings struct {
 	Path, EnvFile, Environment string
 	Disabled, Pinned, Offline  bool
+	// BoundEnvironment selects the service environment, including standalone mode.
+	BoundEnvironment  bool
+	ExistingInventory bool
 	// Query delays credentials until a device actually needs a connection.
 	ReadOnly bool
 	Query    bool
@@ -146,7 +149,7 @@ type Settings struct {
 // LoadSettings wires resources with optional settings discovery.
 func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources, error) {
 	env.App = App
-	document, err := env.ReadSettings(ctx, opts.Path, opts.Disabled)
+	document, err := opts.readSettings(ctx, env)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 	}
@@ -261,7 +264,7 @@ func SupportsTelemetry(d device.Device) bool {
 // CacheEnvironment reads the selected environment without initializing ledgers, routes or credentials.
 func CacheEnvironment(ctx context.Context, env nboot.Env, opts Settings) (*nboot.Environment, error) {
 	env.App = App
-	doc, err := env.ReadSettings(ctx, opts.Path, opts.Disabled)
+	doc, err := opts.readSettings(ctx, env)
 	if err != nil {
 		return nil, err
 	}
@@ -278,9 +281,13 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 		}
 	}
 	cfg.Parallel = cmp.Or(opts.Parallel, cfg.Parallel)
-	profile, err := env.ReadEnvironment(ctx, opts.Environment, cfg.Environment)
-	if err != nil {
-		return Config{}, nil, err
+	var profile *nboot.Environment
+	if !opts.BoundEnvironment || opts.Environment != "" {
+		var err error
+		profile, err = env.ReadEnvironment(ctx, opts.Environment, cfg.Environment)
+		if err != nil {
+			return Config{}, nil, err
+		}
 	}
 	if profile != nil {
 		cfg.Inventory = profile.Inventory
