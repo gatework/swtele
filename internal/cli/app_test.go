@@ -28,7 +28,7 @@ func TestOperatorContract(t *testing.T) {
 		{[]string{"ledger", "build"}, 2, ""},
 		{[]string{"settings", "misspelled"}, 2, ""},
 		{[]string{"--format", "json", "settings", "validate"}, 0, "swtele.settings.validate.v1"},
-		{[]string{"settings", "validate", "--format", "text", "--json"}, 2, ""},
+		{[]string{"settings", "validate", "--format", "text", "--json"}, 2, "swtele.settings.validate.v1"},
 		{[]string{"--json", "watch", "--once"}, 1, "swtele.watch.v1"},
 	} {
 		var out, diag bytes.Buffer

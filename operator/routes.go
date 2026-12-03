@@ -11,7 +11,7 @@ import (
 // Routes expose business filters explicitly. The CLI owns flag types and defaults.
 func routes(root *cobra.Command, bound bool) []op.Route {
 	const ports = "desc desc-mismatch drift errors flapping growing half-duplex idle kind macs-above mode no-desc port rate-above role speed-below status util-above vlan"
-	const findings = "category detail exclude-rule fail-on new resolved rule severity"
+	const findings = "category detail exclude-rule fail-on new resolved severity"
 	const place = "at fabric scope site vlan vni vrf why"
 	reads := []op.Route{
 		{Path: "assets.hardware"}, {Path: "assets.history", Flags: "from to"}, {Path: "assets.optics"},
@@ -28,7 +28,7 @@ func routes(root *cobra.Command, bound bool) []op.Route {
 		{Path: "optics", Flags: "abnormal abnormal-margin abnormal-spread dark idle-module level margin-below no-dom non-original port speed swapped type vendor"},
 		{Path: "path", Operands: "source destination", Flags: "detail dst-scope dst-vrf src-scope src-vrf"},
 		{Path: "path.access", Operands: "target", Flags: place + " to"}, {Path: "port", Flags: ports},
-		{Path: "report", Flags: "severity fail-on"}, {Path: "risk", Flags: findings}, {Path: "risk.history", Flags: "from to"},
+		{Path: "report", Flags: "severity fail-on"}, {Path: "risk", Flags: findings + " rule"}, {Path: "risk.history", Flags: "from to"},
 		{Path: "route", Operands: "target", Flags: "detail vrf"}, {Path: "topology", Flags: "any-mismatch hops mismatch state"},
 		{Path: "topology.map", Flags: "at scope site vlan"}, {Path: "topology.peers", Flags: "protocol vrf"},
 		{Path: "trend", Flags: "metric port batches sustained resolution from to"},
@@ -37,7 +37,9 @@ func routes(root *cobra.Command, bound bool) []op.Route {
 	for _, read := range reads {
 		cmd, _, _ := root.Find(strings.Split(read.Path, "."))
 		read.Effect = "read"
-		read.Flags += " sort desc-order limit"
+		if read.Path != "device" && read.Path != "report" {
+			read.Flags += " sort desc-order limit"
+		}
 		if cmd != nil && cmd.Flag("live") != nil {
 			for _, mode := range []string{"live", "collect"} {
 				fresh := read
@@ -96,7 +98,11 @@ func catalogRoutes() []op.Route {
 		{"topology.link", "from from-port kind scope to to-port"},
 	} {
 		if group.path != "inventory" {
-			items = append(items, op.Route{Path: group.path + ".list", Effect: "read", Flags: "at scope sort desc-order limit"}, op.Route{Path: group.path + ".show", Effect: "read", Operands: "target", Flags: "at scope sort desc-order limit"})
+			flags := "at sort desc-order limit"
+			if group.path == "network.subnet" {
+				flags += " scope"
+			}
+			items = append(items, op.Route{Path: group.path + ".list", Effect: "read", Flags: flags}, op.Route{Path: group.path + ".show", Effect: "read", Operands: "target", Flags: flags})
 		}
 		update := group.flags
 		if group.path == "inventory" {

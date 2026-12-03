@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/store/artifact"
 
 	domain "github.com/gatework/swtele/internal/cli"
 )
@@ -28,13 +29,14 @@ var errInput = errors.New("invalid operation input")
 
 type invocation struct {
 	scope           scope
-	files           artifacts
+	files           *artifact.Workspace
+	reportPath      string
 	flags, operands []string
 	render          string
 }
 
 func (c *invocation) prepare(ctx context.Context, id string, args fields) error {
-	c.files.root = c.scope.artifacts
+	c.files = artifact.New(c.scope.artifacts, "swtele", artifact.Options{PreserveTimes: true})
 	base := strings.TrimSuffix(strings.TrimSuffix(id, ".live"), ".collect")
 	if err := c.bindArtifacts(ctx, id, args); err != nil {
 		return err
@@ -60,11 +62,11 @@ func (c *invocation) bindArtifacts(ctx context.Context, id string, args fields) 
 		env, _ := args["environment"].(string)
 		home, _ := os.UserHomeDir()
 		layout := bootstrap.Env{App: "swtele", Home: home, Environ: bootstrap.Environ(os.Environ())}
-		name, source, _, err := layout.SuiteProfile(ctx, env, "")
+		name, source, _, err := layout.ApplicationEnvironment(ctx, env)
 		if err != nil {
 			return err
 		}
-		c.files.root = filepath.Join(layout.EnvironmentDir(name), "artifacts")
+		c.files = artifact.New(filepath.Join(layout.EnvironmentDir(name), "artifacts"), "swtele", artifact.Options{PreserveTimes: true})
 		// Keep staged files and the invoked command in the same environment.
 		c.scope.bound = true
 		if source != "default" {
@@ -98,21 +100,27 @@ func (c *invocation) artifactArguments(ctx context.Context, id string, args fiel
 		return errInput
 	}
 	for _, key := range []string{"file", "forwarding", "configs"} {
-		if ref, exists := args[key]; exists {
-			s, ok := ref.(string)
-			if !ok {
-				return errInput
-			}
-			path, err := c.files.input(ctx, s, key == "configs" || strings.HasPrefix(id, "cache.import"))
-			if err != nil {
-				return err
-			}
-			delete(args, key)
-			if key == "file" {
-				c.operands = append(c.operands, path)
-			} else {
-				c.flags = append(c.flags, "--"+key+"="+path)
-			}
+		ref, exists := args[key]
+		if !exists {
+			continue
+		}
+		s, ok := ref.(string)
+		if !ok {
+			return errInput
+		}
+		kind := artifact.FileOnly
+		if key == "configs" || strings.HasPrefix(id, "cache.import") {
+			kind = artifact.DirectoryOnly
+		}
+		path, err := c.files.Stage(ctx, s, kind)
+		if err != nil {
+			return err
+		}
+		delete(args, key)
+		if key == "file" {
+			c.operands = append(c.operands, path)
+		} else {
+			c.flags = append(c.flags, "--"+key+"="+path)
 		}
 	}
 	if formats := exportFormats[id]; formats != nil {
@@ -125,14 +133,14 @@ func (c *invocation) artifactArguments(ctx context.Context, id string, args fiel
 			}
 		}
 		delete(args, "format")
-		if err := c.files.init(); err != nil {
+		if err := c.files.EnsureWork(); err != nil {
 			return err
 		}
 		ext := exportExt[format]
 		base := strings.TrimSuffix(id, ".export")
-		c.files.report = filepath.Join(c.files.work, base+"."+ext)
+		c.reportPath = filepath.Join(c.files.WorkDir(), base+"."+ext)
 		if base == "report" {
-			c.flags = append(c.flags, "--export="+c.files.report)
+			c.flags = append(c.flags, "--export="+c.reportPath)
 		} else {
 			c.render = format
 		}
@@ -216,7 +224,7 @@ func (c *invocation) run(ctx context.Context, args []string, out, errOut io.Writ
 		args = append(args, c.operands...)
 	}
 	if c.render != "" {
-		file, err := os.OpenFile(c.files.report, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		file, err := os.OpenFile(c.reportPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			return domain.ExitError
 		}
@@ -249,12 +257,12 @@ func (c *invocation) execute(ctx context.Context, args []string, out, errOut io.
 }
 
 func (c *invocation) finish(ctx context.Context, doc fields) (fields, error) {
-	if c.files.work == "" {
+	if c.files.WorkDir() == "" {
 		return doc, nil
 	}
-	if c.files.report != "" && doc["result"] != nil && doc["status"] != "invalid" && doc["status"] != "interrupted" {
-		if info, err := os.Stat(c.files.report); err == nil && info.Size() > 0 {
-			ref, err := c.files.publish(ctx)
+	if c.reportPath != "" && doc["result"] != nil && doc["status"] != "invalid" && doc["status"] != "interrupted" {
+		if info, err := os.Stat(c.reportPath); err == nil && info.Size() > 0 {
+			ref, err := c.files.PublishFile(ctx, filepath.Base(c.reportPath))
 			if err != nil {
 				return nil, err
 			}
@@ -267,7 +275,7 @@ func (c *invocation) finish(ctx context.Context, doc fields) (fields, error) {
 	if err != nil {
 		return nil, err
 	}
-	prefix := c.files.local("") + string(filepath.Separator)
+	prefix := filepath.Join(c.files.WorkDir(), "in") + string(filepath.Separator)
 	quoted := strconv.Quote(prefix)
 	body = bytes.ReplaceAll(body, []byte(quoted[1:len(quoted)-1]), nil)
 	dec := json.NewDecoder(bytes.NewReader(body))

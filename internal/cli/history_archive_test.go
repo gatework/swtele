@@ -92,7 +92,7 @@ func TestHistoryArchiveCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
-	code := Run(t.Context(), []string{"ledger", "evpn", "--batch", ids[0], "--json"}, Env{Home: l.home, Stdout: &stdout, Stderr: &stderr})
+	code := Run(t.Context(), []string{"ledger", "evpn", "--batch", ids[0]}, Env{Home: l.home, Stdout: &stdout, Stderr: &stderr})
 	if code == 0 || !strings.Contains(stdout.String()+stderr.String(), "external observation evidence unavailable") {
 		t.Fatalf("missing sidecar returned a definitive answer: exit %d, %s %s", code, &stdout, &stderr)
 	}
@@ -248,13 +248,13 @@ func TestAddressTableCoverageAndReporter(t *testing.T) {
 			})
 		}
 		var out, diag bytes.Buffer
-		args := []string{"ledger", "fdb", "--offline", "--batch", current, "--device", "SHARED", "--ip", target.String(), "--json"}
+		args := []string{"ledger", "fdb", "--offline", "--batch", current, "--device", "SHARED", "--ip", target.String()}
 		if n := Run(t.Context(), args, Env{Home: l.home, Stdout: &out, Stderr: &diag}); n != 1 || !strings.Contains(diag.String(), "不唯一") {
 			t.Fatalf("ambiguous reporter returned %d: %s %s", n, &out, &diag)
 		}
 		out.Reset()
 		diag.Reset()
-		if n := Run(t.Context(), []string{"ledger", "arp", "--batch", current, "--offline", "--device", "missing", "--ip", target.String(), "--json"}, Env{Home: l.home, Stdout: &out, Stderr: &diag}); n != 1 || out.Len() != 0 {
+		if n := Run(t.Context(), []string{"ledger", "arp", "--batch", current, "--offline", "--device", "missing", "--ip", target.String(), "--json"}, Env{Home: l.home, Stdout: &out, Stderr: &diag}); n != 1 || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), `"code": "operation_failed"`) || strings.Contains(diag.String(), "missing") {
 			t.Fatalf("missing reporter returned %d: %s %s", n, &out, &diag)
 		}
 		prior := query(t, 0, "ledger", "fdb", "--batch", old, "--device", "switch", "--ip", target.String())
@@ -276,7 +276,7 @@ func TestAddressTableCoverageAndReporter(t *testing.T) {
 		t.Fatalf("expired and empty evidence conflated: %+v", win)
 	}
 	var out, diag bytes.Buffer
-	if code := Run(t.Context(), []string{"ledger", "arp", "--offline", "--batch", old, "--device", "switch", "--json"}, Env{Home: l.home, Stdout: &out, Stderr: &diag}); code != 2 || !strings.Contains(diag.String(), "裁剪") {
+	if code := Run(t.Context(), []string{"ledger", "arp", "--offline", "--batch", old, "--device", "switch"}, Env{Home: l.home, Stdout: &out, Stderr: &diag}); code != 2 || !strings.Contains(diag.String(), "裁剪") {
 		t.Fatalf("expired fixed batch: %d %s %s", code, &out, &diag)
 	}
 }
@@ -298,7 +298,7 @@ func TestIndexedPathRejectsAnotherManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, diag bytes.Buffer
-	code := Run(t.Context(), []string{"path", "192.0.2.2", "192.0.2.3", "--batch", batch, "--json"}, Env{Home: l.home, Stdout: &out, Stderr: &diag})
+	code := Run(t.Context(), []string{"path", "192.0.2.2", "192.0.2.3", "--batch", batch}, Env{Home: l.home, Stdout: &out, Stderr: &diag})
 	if code == 0 || out.Len() != 0 || !strings.Contains(diag.String(), "所选台账不一致") {
 		t.Fatalf("path accepted divergent file and archive evidence: exit %d, stdout %s, stderr %s", code, &out, &diag)
 	}

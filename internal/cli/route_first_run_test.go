@@ -109,6 +109,12 @@ func TestFirstRouteWithoutNamedEnvironment(t *testing.T) {
 		var out, diag bytes.Buffer
 		args := append([]string{"route", tc.ip, "--offline"}, tc.flags...)
 		rc := cli.Run(t.Context(), args, cli.Env{Home: home, Stdout: &out, Stderr: &diag})
+		if len(tc.flags) > 0 {
+			if rc != tc.code || !json.Valid(out.Bytes()) || strings.TrimSpace(diag.String()) != "operation_failed" {
+				t.Errorf("partial machine route: %d %s%s", rc, &out, &diag)
+			}
+			continue
+		}
 		if rc != tc.code || strings.Count(diag.String(), "2/2 台设备") != 1 ||
 			strings.Contains(diag.String(), "错误：") == tc.warning {
 			t.Errorf("route %s %v: exit %d, stderr %s", tc.ip, tc.flags, rc, &diag)
