@@ -2,6 +2,7 @@
 # Direction: cmd -> internal/cli -> internal/bootstrap -> internal/workflow
 # -> analyses (ledger, topology, locate, check) -> root model <- vendors.
 declared:
+  - ./operator
   - .
   - ./ledger
   - ./topology

@@ -275,7 +275,7 @@ func TestHistoricalNetworkAndInventoryScope(t *testing.T) {
 	writeEnvironment(t, home, "devices:\n- {id: shared, name: shared, mgmt: 192.0.2.1, platform: h3c}\n")
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	f := cliFixture{env: cli.Env{Home: home, Now: func() time.Time { return at }}}
-	root := (nboot.Env{Home: home, App: "swtele"}).ToolDir("test")
+	root := (nboot.Env{Home: home, App: "swtele"}).DataRoot()
 	var detail struct {
 		device.Device
 		ManualFields []string                 `json:"manual_fields"`

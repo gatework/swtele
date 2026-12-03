@@ -14,10 +14,13 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/assess"
+	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/capture"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/event"
 	"github.com/gatework/netops/job"
+	"github.com/gatework/netops/store/environment"
 	"github.com/gatework/netops/store/runs"
 	"github.com/gatework/netops/term"
 
@@ -50,9 +53,26 @@ func (a *app) collectOnce(ctx context.Context, r *bootstrap.Resources, selectors
 	if !a.json && !a.quiet && a.env.Stderr != nil {
 		progress = func(name string) { fmt.Fprintf(a.env.Stderr, "准备外部观测 %s\n", term.SingleLine(name)) }
 	}
+	layout := nboot.Env{App: "swtele", Home: a.env.Home, Environ: a.env.Environ}
+	collection := environment.NewCollection("swtele", a.env.Now())
+	var spool environment.CaptureSpool
+	if layout.DataRoot() != "" {
+		events.Observe = func(c capture.Capture) error { return spool.Put(ctx, c) }
+	}
+	defer spool.Close()
 	round := r.NewCollectionRound(syncErr, progress)
 	app := round.Workflow(&events)
 	cr, ir, err := app.Collect(ctx, selectors, cfg, events)
+	if len(cr.Receipts) > 0 && events.Observe != nil {
+		collection.Finished = a.env.Now()
+		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if storeErr := publishCollection(persist, layout.DataRoot(), layout.EnvironmentName(r.Environment), collection, &spool, &cr); storeErr != nil {
+			err = errors.Join(err, storeErr)
+		} else {
+			cr.CollectionID = collection.ID
+		}
+	}
 	if ir.Manifest.Batch == "" {
 		ir.Manifest.CollectionSources = round.Sources()
 	}

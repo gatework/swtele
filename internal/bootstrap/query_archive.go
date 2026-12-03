@@ -58,7 +58,7 @@ func archiveRead[T any](ctx context.Context, root string, query func(*sqlite.His
 // AddressView replays the verified projection for this file manifest. An
 // unindexed or expired projection lets the caller read the exact file batch.
 func (r *Resources) AddressView(ctx context.Context, m ledger.Manifest, targets []string) (*workflow.View, error) {
-	b, err := archiveRead(ctx, r.Data, func(h *sqlite.History) (workflow.HistoricalBatch, error) {
+	b, err := archiveRead(ctx, r.database(), func(h *sqlite.History) (workflow.HistoricalBatch, error) {
 		row, _, err := h.SelectBatch(ctx, m.Batch, time.Time{})
 		return row, err
 	})
@@ -68,7 +68,7 @@ func (r *Resources) AddressView(ctx context.Context, m ledger.Manifest, targets 
 	if !b.Detail {
 		return nil, ledger.ErrNoBatch
 	}
-	l, stored, err := sqlite.LoadAddressBatch(ctx, r.Data, b.Batch, b.At, targets)
+	l, stored, err := sqlite.LoadAddressBatch(ctx, r.database(), b.Batch, b.At, targets)
 	if err != nil {
 		return nil, err
 	}
@@ -124,17 +124,17 @@ func (a ArchiveReader) DeviceTable(ctx context.Context, id, device string, dim e
 
 // Risks returns the recorded assessments without running current rules.
 func (a ArchiveReader) Risks(ctx context.Context, from, to time.Time) ([]workflow.HistoricalRisk, error) {
-	return archiveRead(ctx, a.r.Data, func(h *sqlite.History) ([]workflow.HistoricalRisk, error) { return h.Risks(ctx, from, to) })
+	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) ([]workflow.HistoricalRisk, error) { return h.Risks(ctx, from, to) })
 }
 
 // Changes returns the differences saved at publication or backfill.
 func (a ArchiveReader) Changes(ctx context.Context, from, to time.Time) ([]workflow.HistoricalChange, error) {
-	return archiveRead(ctx, a.r.Data, func(h *sqlite.History) ([]workflow.HistoricalChange, error) { return h.Changes(ctx, from, to) })
+	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) ([]workflow.HistoricalChange, error) { return h.Changes(ctx, from, to) })
 }
 
 // Counts counts retained archive rows by class.
 func (a ArchiveReader) Counts(ctx context.Context) (workflow.PruneResult, error) {
-	return archiveRead(ctx, a.r.Data, func(h *sqlite.History) (workflow.PruneResult, error) { return h.Counts(ctx) })
+	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) (workflow.PruneResult, error) { return h.Counts(ctx) })
 }
 
 // RequireAnalysis distinguishes missing projections from a successfully archived empty result.
@@ -152,11 +152,11 @@ func (a ArchiveReader) RequireAnalysis(ctx context.Context, batch string, from, 
 }
 
 func (a ArchiveReader) points(ctx context.Context) ([]archivePoint, error) {
-	points, err := sqlite.BatchPoints(ctx, a.r.Data)
+	points, err := sqlite.BatchPoints(ctx, a.r.database())
 	if err != nil {
 		return nil, err
 	}
-	indexed, err := archiveRead(ctx, a.r.Data, func(h *sqlite.History) ([]workflow.HistoricalBatch, error) {
+	indexed, err := archiveRead(ctx, a.r.database(), func(h *sqlite.History) ([]workflow.HistoricalBatch, error) {
 		return h.Batches(ctx, time.Time{}, time.Time{})
 	})
 	if err != nil {
@@ -200,7 +200,7 @@ func (a ArchiveReader) view(ctx context.Context, p archivePoint) (*workflow.View
 			return v, err
 		}
 	}
-	l, m, err := sqlite.LoadBatch(ctx, a.r.Data, p.BatchPoint)
+	l, m, err := sqlite.LoadBatch(ctx, a.r.database(), p.BatchPoint)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +219,7 @@ func (a ArchiveReader) address(ctx context.Context, id, owner string, dim eviden
 		}
 		if p.indexed {
 			var rows []workflow.AddressEvidence
-			err := sqlite.ReadHistory(ctx, a.r.Data, func(h *sqlite.History) error {
+			err := sqlite.ReadHistory(ctx, a.r.database(), func(h *sqlite.History) error {
 				var err error
 				if dim != "" {
 					meta, rows, err = h.DeviceTable(ctx, id, owner, dim, ip, hw)
@@ -256,7 +256,7 @@ func withPublications[T any](ctx context.Context, db *sql.DB, out *T, query func
 // ExternalPublicationCount counts retained external observations.
 func (r *Resources) ExternalPublicationCount(ctx context.Context) (int64, error) {
 	var n int64
-	err := sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
+	err := sqlite.Read(ctx, r.database(), func(db *sql.DB) error {
 		return withPublications(ctx, db, &n, func() error { return db.QueryRowContext(ctx, "SELECT count(*) FROM observation_publications").Scan(&n) })
 	})
 	return n, err

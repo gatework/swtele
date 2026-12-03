@@ -65,7 +65,7 @@ func (r *Resources) catalogInventory(ctx context.Context, yaml []device.Device, 
 // readInventory uses the YAML view even before a database has been created.
 func (r *Resources) readInventory(ctx context.Context, read func(*store.Store) error) error {
 	opened := false
-	err := sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
+	err := sqlite.Read(ctx, r.database(), func(db *sql.DB) error {
 		s, err := store.Open(ctx, db, false)
 		if err != nil {
 			return err
@@ -96,7 +96,7 @@ func (r *Resources) InventoryRows(ctx context.Context, disabled bool) ([]Invento
 }
 
 func (r *Resources) openInventoryWriter(ctx context.Context) (*store.Store, *sql.DB, error) {
-	db, err := sqlite.OpenWriter(ctx, r.Data)
+	db, err := sqlite.OpenWriter(ctx, r.database())
 	if err != nil {
 		return nil, nil, err
 	}

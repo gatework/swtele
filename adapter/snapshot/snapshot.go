@@ -1,5 +1,5 @@
 // Package snapshot reads captures from a netops snapshot directory: one
-// <mgmt-ip>/ subdirectory per device holding NN-<command>.output files and
+// <mgmt-ip>/ subdirectory per device holding NN-<command>.txt files and
 // their .json sidecars.
 package snapshot
 

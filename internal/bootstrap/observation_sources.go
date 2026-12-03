@@ -194,7 +194,7 @@ func (r *Resources) ReadObservationBatch(ctx context.Context, m ledger.Manifest,
 		return frozen(nil)
 	}
 	var complete bool
-	err := sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
+	err := sqlite.Read(ctx, r.database(), func(db *sql.DB) error {
 		var err error
 		complete, err = observations.Projected(ctx, db, m)
 		if err != nil || !complete {
@@ -234,7 +234,7 @@ func (r *Resources) PublicationManifest(ctx context.Context, batch string) (ledg
 	if !errors.Is(err, ledger.ErrNoBatch) && !errors.Is(err, ledger.ErrRebuildRequired) {
 		return m, err
 	}
-	points, err := sqlite.BatchPoints(ctx, r.Data)
+	points, err := sqlite.BatchPoints(ctx, r.database())
 	if err != nil {
 		return m, err
 	}
@@ -242,7 +242,7 @@ func (r *Resources) PublicationManifest(ctx context.Context, batch string) (ledg
 	if !ok {
 		return m, fmt.Errorf("%w: %s", ledger.ErrNoBatch, batch)
 	}
-	return sqlite.LoadBatchManifest(ctx, r.Data, p)
+	return sqlite.LoadBatchManifest(ctx, r.database(), p)
 }
 
 type frozenObservationBatch struct {

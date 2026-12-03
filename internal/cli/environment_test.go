@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/netip"
@@ -18,6 +19,7 @@ import (
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/store/environment"
 	nsnap "github.com/gatework/netops/store/snapshot"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
@@ -349,11 +351,28 @@ func TestLedgerBuildFreezesForwarding(t *testing.T) {
 		t.Fatalf("frozen forwarding = %+v", tables)
 	}
 	root := (nboot.Env{Home: home, App: "swtele"}).ToolDir("test")
-	points, err := sqlite.BatchPoints(t.Context(), root)
+	database := filepath.Join((nboot.Env{Home: home}).DataRoot(), "test.sqlite")
+	exported := filepath.Join(t.TempDir(), "public.sqlite")
+	if err := environment.Export(t.Context(), database, exported, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := environment.Read(t.Context(), exported, func(db *sql.DB) error {
+		var got string
+		if e := db.QueryRowContext(t.Context(), "SELECT action FROM v1_swtele_routes WHERE batch=? AND host=? AND prefix=?", batch, "192.0.2.1", tables[0].Entries[0].Prefix.String()).Scan(&got); e != nil {
+			return e
+		}
+		if got != "discard" {
+			t.Fatalf("unexpected published route action: %s", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	points, err := sqlite.BatchPoints(t.Context(), database)
 	if err != nil {
 		t.Fatal(err)
 	}
-	archive, manifest, err := sqlite.LoadBatch(t.Context(), root, points[batch])
+	archive, manifest, err := sqlite.LoadBatch(t.Context(), database, points[batch])
 	if err != nil || !manifest.ForwardingDigests["192.0.2.1"].Valid() {
 		t.Fatalf("archived receipt: %v, %v", manifest.ForwardingDigests, err)
 	}

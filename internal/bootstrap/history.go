@@ -16,7 +16,7 @@ import (
 // HistoricalBatch selects the last publication at or before at. Equal publications
 // prefer the released file ledger. Expired SQLite detail cannot select an older substitute.
 func (r *Resources) HistoricalBatch(ctx context.Context, at time.Time) (*workflow.View, error) {
-	best, err := sqlite.BatchAt(ctx, r.Data, at)
+	best, err := sqlite.BatchAt(ctx, r.database(), at)
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +42,7 @@ func (r *Resources) HistoricalBatch(ctx context.Context, at time.Time) (*workflo
 	if file {
 		return r.App.Open(ctx, best.ID, false)
 	}
-	l, m, err := sqlite.LoadBatch(ctx, r.Data, best)
+	l, m, err := sqlite.LoadBatch(ctx, r.database(), best)
 	if err != nil {
 		return nil, err
 	}

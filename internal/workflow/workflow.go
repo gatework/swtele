@@ -95,6 +95,8 @@ type Collector interface {
 // CollectionEvents observes the selected targets and the outcome of each
 // device session before decoding and publishing the ledger.
 type CollectionEvents struct {
+	// Observe receives runtime and guarded configuration responses before a bounded group is released.
+	Observe func(capture.Capture) error
 	// Consume decodes each bounded group before the collector releases its raw captures.
 	Consume func(capture.Capture, *cache.Receipt, NativeBackup, func(context.Context, evidence.Digest) (string, error)) error
 	// Prepare gathers same-round producer observations for the selected inventory members.
@@ -132,6 +134,7 @@ type NativeBackup struct {
 
 // CollectResult summarizes a collection.
 type CollectResult struct {
+	CollectionID string `json:"collection_id,omitempty"`
 	// BackedUp counts verified running configurations bound to published native devices.
 	BackedUp int `json:"backed_up"`
 	// View holds the published fleet and its pinned counter baseline.

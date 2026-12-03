@@ -32,6 +32,10 @@ type riskLedger struct {
 	store *store.Store
 }
 
+func (l riskLedger) database() string {
+	return filepath.Join((nboot.Env{Home: l.home}).DataRoot(), "default.sqlite")
+}
+
 func newRiskLedger(t *testing.T) riskLedger {
 	t.Helper()
 	home := t.TempDir()

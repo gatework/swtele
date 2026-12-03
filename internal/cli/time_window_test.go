@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -51,7 +50,7 @@ func TestArchiveTimeWindows(t *testing.T) {
 		batches = append(batches, l.save(t, d))
 	}
 	l.run(t, 0, &workflow.BackfillResult{}, "ledger", "backfill")
-	database := filepath.Join(l.store.Root(), "swtele.db")
+	database := l.database()
 	fingerprint := func() [32]byte {
 		t.Helper()
 		b, err := os.ReadFile(database)
@@ -135,7 +134,7 @@ func TestLegacyWindowUsesRecordedTableClocks(t *testing.T) {
 	d.L2.MACs = []swtele.MACEntry{{MAC: mac, VLAN: 27, Port: "GE1/0/1", Kind: swtele.MACDynamic}}
 	l.save(t, d)
 	l.run(t, 0, &workflow.BackfillResult{}, "ledger", "backfill")
-	db, err := sqlite.OpenWriter(t.Context(), l.store.Root())
+	db, err := sqlite.OpenWriter(t.Context(), l.database())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +142,7 @@ func TestLegacyWindowUsesRecordedTableClocks(t *testing.T) {
 	if closeErr := db.Close(); err != nil || closeErr != nil {
 		t.Fatal(err, closeErr)
 	}
-	file := filepath.Join(l.store.Root(), "swtele.db")
+	file := l.database()
 	before, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)

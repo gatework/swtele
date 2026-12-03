@@ -99,7 +99,7 @@ func TestHistoryArchiveCommands(t *testing.T) {
 	if err := os.Rename(sidecar+".saved", sidecar); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(l.store.Root(), "swtele.db")); !os.IsNotExist(err) {
+	if _, err := os.Stat(l.database()); !os.IsNotExist(err) {
 		t.Fatalf("query created a database: %v", err)
 	}
 	var filled workflow.BackfillResult
@@ -263,7 +263,7 @@ func TestAddressTableCoverageAndReporter(t *testing.T) {
 		}
 	}
 	t.Run("file", check)
-	if _, err := os.Stat(filepath.Join(l.store.Root(), "swtele.db")); !os.IsNotExist(err) {
+	if _, err := os.Stat(l.database()); !os.IsNotExist(err) {
 		t.Fatalf("offline file queries created database: %v", err)
 	}
 	var fill workflow.BackfillResult
@@ -289,7 +289,7 @@ func TestIndexedPathRejectsAnotherManifest(t *testing.T) {
 	var result workflow.BackfillResult
 	l.run(t, 0, &result, "ledger", "backfill")
 
-	db, err := sqlite.OpenWriter(t.Context(), l.store.Root())
+	db, err := sqlite.OpenWriter(t.Context(), l.database())
 	if err != nil {
 		t.Fatal(err)
 	}

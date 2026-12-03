@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -232,7 +231,7 @@ func TestEndpointHistoryPublicationBoundaries(t *testing.T) {
 	expect(first, "ap-1", 0, at)
 	// Early schema-3 writers marked wired-only records with revision 3.
 	// Replay the verified source on a read, and update it only on explicit backfill.
-	writer, err := sqlite.OpenWriter(t.Context(), l.store.Root())
+	writer, err := sqlite.OpenWriter(t.Context(), l.database())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +253,7 @@ func TestEndpointHistoryPublicationBoundaries(t *testing.T) {
 	if n, err := l.store.Prune(t.Context(), 1); err != nil || n != 2 {
 		t.Fatalf("rotate: %d, %v", n, err)
 	}
-	db := filepath.Join(l.store.Root(), "swtele.db")
+	db := l.database()
 	sign := func() [32]byte {
 		t.Helper()
 		b, err := os.ReadFile(db)
@@ -323,7 +322,7 @@ func TestIndexedPathKeepsPortCardinality(t *testing.T) {
 		}
 	}
 	check()
-	db, err := sqlite.OpenWriter(t.Context(), fixture.store.Root())
+	db, err := sqlite.OpenWriter(t.Context(), fixture.database())
 	if err != nil {
 		t.Fatal(err)
 	}

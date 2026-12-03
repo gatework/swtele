@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/term"
+
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/cachecmd"
 	"github.com/gatework/netops/cli/settings"
@@ -66,10 +68,13 @@ type app struct {
 }
 
 // Run executes args and returns the exit code.
-func Run(ctx context.Context, args []string, env Env) int {
+func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 	if env.Now == nil {
 		env.Now = time.Now
 	}
+	output := term.NewCommandOutput(env.Stdout)
+	defer output.Finish(&exitCode)
+	env.Stdout = output
 	a := &app{env: env}
 	root := a.root() //nolint:contextcheck // cobra hands ctx to every command through cmd.Context()
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return fmt.Errorf("%w: %w", ncli.ErrUsage, err) })

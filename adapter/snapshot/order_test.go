@@ -85,7 +85,7 @@ func TestImportNumberingAndLegacyNames(t *testing.T) {
 	}
 	rename := func(from, to string) {
 		t.Helper()
-		for _, ext := range []string{".json", ".output"} {
+		for _, ext := range []string{".json", ".txt"} {
 			if err := os.Rename(filepath.Join(dir, from+ext), filepath.Join(dir, to+ext)); err != nil {
 				t.Fatal(err)
 			}
@@ -107,7 +107,7 @@ func TestImportNumberingAndLegacyNames(t *testing.T) {
 	checkLast("third")
 	rename("9-show", "z-legacy")
 	checkLast("first") // this layout has no complete numeric sequence
-	if err := os.WriteFile(filepath.Join(dir, "100-show.output"), []byte("changed"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "100-show.txt"), []byte("changed"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := src.Load(t.Context(), host); !errors.Is(err, nsnap.ErrCorrupt) {

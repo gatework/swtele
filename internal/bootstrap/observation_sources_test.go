@@ -209,7 +209,7 @@ func lookupObservation(t *testing.T, r *Resources, m ledger.Manifest, indexed bo
 func checkIncompleteProjection(t *testing.T, r *Resources, m ledger.Manifest, body []byte) {
 	t.Helper()
 	ctx := t.Context()
-	db, err := sqlite.OpenWriter(ctx, r.Data)
+	db, err := sqlite.OpenWriter(ctx, r.database())
 	if err != nil {
 		t.Fatal(err)
 	}

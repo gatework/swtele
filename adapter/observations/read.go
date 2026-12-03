@@ -83,7 +83,7 @@ func ReadCommands(ctx context.Context, dir string, kind overlay.Kind, live bool,
 	}
 	for _, entry := range entries {
 		ext := filepath.Ext(entry.Name())
-		if (ext == ".json" || ext == ".output") && !entry.Type().IsRegular() {
+		if (ext == ".json" || ext == ".output" || ext == ".txt") && !entry.Type().IsRegular() {
 			return capture.Capture{}, errors.New("observations: invalid snapshot file")
 		}
 	}

@@ -13,7 +13,7 @@ import (
 
 // Assets includes retained file batches predating the SQLite index without writing during a query.
 func (r *Resources) Assets(ctx context.Context, batch string, from, to time.Time, sel device.Selector) ([]ledger.AssetObservation, error) {
-	rows, known, err := sqlite.ReadAssets(ctx, r.Data, batch, from, to, sel)
+	rows, known, err := sqlite.ReadAssets(ctx, r.database(), batch, from, to, sel)
 	if err != nil {
 		return nil, err
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/store/environment"
 	"github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/swtele"
@@ -27,9 +28,14 @@ func TestFullCollectionBindsGuardedConfigAndUsesObservedFeatures(t *testing.T) {
 	d := f.c.inv.all[0]
 	sel, _ := device.ParseSelector(d.Mgmt.String())
 	f.dial.configText = "sysname unit\nbgp 64512\nip vpn-instance blue\nipv6 route-static 2001:db8:: 32 Null0\nreturn"
-	cr, ir, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{})
+	var received capture.Capture
+	cr, ir, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{Observe: func(raw capture.Capture) error { received = raw; return nil }})
 	if err != nil {
 		t.Fatal(err)
+	}
+	member, proofErr := environment.AttestedMember(cr.Receipts[0], received)
+	if proofErr != nil || len(member.Capture.Outputs) < 2 {
+		t.Fatalf("environment capture does not attest both guarded config and runtime: %v (%d)", proofErr, len(member.Capture.Outputs))
 	}
 	model := cr.View.Ledger.ByMgmt(d.Mgmt)
 	b := model.Backup

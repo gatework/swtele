@@ -83,7 +83,7 @@ func (a ArchiveReader) recordsThrough(ctx context.Context, batch, ip, mac string
 	chosen := points[index].BatchPoint
 	var rows []sqlite.PublishedSighting
 	replay := map[string]bool{}
-	err = sqlite.ReadHistory(ctx, a.r.Data, func(h *sqlite.History) error {
+	err = sqlite.ReadHistory(ctx, a.r.database(), func(h *sqlite.History) error {
 		stored, pending, err := h.AttachmentRecordsThrough(ctx, chosen, ip, mac)
 		if err != nil {
 			return err
@@ -121,7 +121,7 @@ func (a ArchiveReader) replayEndpoints(ctx context.Context, p archivePoint, ip, 
 		return nil, err
 	}
 	if restoreClocks {
-		err := sqlite.ReadHistory(ctx, a.r.Data, func(h *sqlite.History) error { return h.RestoreAttachmentTimes(ctx, p.ID, v.Ledger) })
+		err := sqlite.ReadHistory(ctx, a.r.database(), func(h *sqlite.History) error { return h.RestoreAttachmentTimes(ctx, p.ID, v.Ledger) })
 		if err != nil {
 			return nil, err
 		}

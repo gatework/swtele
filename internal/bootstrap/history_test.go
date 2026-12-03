@@ -118,7 +118,7 @@ func TestFileRotationPreservesDetailedReplayAndAssetObservations(t *testing.T) {
 	if v.Manifest.Batch != first.Batch || d == nil || d.System.Version != "old" || len(d.L3.ARP) != 1 || d.L3.ARP[0].VRF != "blue" || len(d.L2.MACs) != 2 || d.L2.MACs[0].MAC != hw || len(v.Manifest.Receipts) != 1 || len(v.Manifest.Receipts[0].Dimensions) != 4 {
 		t.Fatal("lost historical device, receipts or forwarding tables")
 	}
-	mixed, _, err := sqlite.LoadAddressBatch(ctx, r.Data, first.Batch, at, []string{rare.String(), ip.String(), hw.String()})
+	mixed, _, err := sqlite.LoadAddressBatch(ctx, r.database(), first.Batch, at, []string{rare.String(), ip.String(), hw.String()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestFileRotationPreservesDetailedReplayAndAssetObservations(t *testing.T) {
 		t.Fatalf("pinned outside time window: %+v %v", rows, err)
 	}
 	// An older detailed SQLite generation has no compact asset projection.
-	db, err := sqlite.OpenWriter(ctx, r.Data)
+	db, err := sqlite.OpenWriter(ctx, r.database())
 	if err != nil {
 		t.Fatal(err)
 	}

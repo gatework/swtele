@@ -80,12 +80,12 @@ func (r *Resources) PruneHistory(ctx context.Context, now time.Time, preview boo
 	}
 	// Preview uses read-only generations, including installations that have no archive yet.
 	var ran bool
-	err := sqlite.ReadHistory(ctx, r.Data, func(h *sqlite.History) error { ran = true; return apply(h, nil) })
+	err := sqlite.ReadHistory(ctx, r.database(), func(h *sqlite.History) error { ran = true; return apply(h, nil) })
 	if err == nil && !ran {
 		err = apply(nil, nil)
 	}
 	if err == nil {
-		err = sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
+		err = sqlite.Read(ctx, r.database(), func(db *sql.DB) error {
 			return withPublications(ctx, db, &out.ExternalPublications, func() error {
 				var e error
 				out.ExternalPublications, e = observations.PrunePublications(ctx, db, now.UTC().AddDate(0, 0, -p.DetailDays), true)
@@ -197,7 +197,7 @@ func (r *Resources) archiveParent(ctx context.Context, id string) (*workflow.Vie
 	if !errors.Is(err, ledger.ErrNoBatch) {
 		return v, err
 	}
-	points, err := sqlite.BatchPoints(ctx, r.Data)
+	points, err := sqlite.BatchPoints(ctx, r.database())
 	if err != nil {
 		return nil, err
 	}
@@ -226,7 +226,7 @@ func (r *Resources) projectArchive(ctx context.Context, h *sqlite.History, v, pa
 }
 
 func (r *Resources) writeArchive(ctx context.Context, action func(*sqlite.History, *sql.DB) error) error {
-	db, err := sqlite.OpenWriter(ctx, r.Data)
+	db, err := sqlite.OpenWriter(ctx, r.database())
 	if err != nil {
 		return err
 	}
@@ -280,7 +280,7 @@ func (r *Resources) restoreArchiveSources(ctx context.Context, m ledger.Manifest
 	if errors.Is(err, nstore.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 		// A rotated ledger may still have its complete set of source versions.
 		var complete bool
-		err = sqlite.Read(ctx, r.Data, func(db *sql.DB) error {
+		err = sqlite.Read(ctx, r.database(), func(db *sql.DB) error {
 			var err error
 			complete, err = observations.Projected(ctx, db, m)
 			return err
@@ -296,7 +296,7 @@ func (r *Resources) restoreArchiveSources(ctx context.Context, m ledger.Manifest
 	if err != nil {
 		return fmt.Errorf("bootstrap: read frozen sources: %w", err)
 	}
-	db, err := sqlite.OpenWriter(ctx, r.Data)
+	db, err := sqlite.OpenWriter(ctx, r.database())
 	if err != nil {
 		return err
 	}

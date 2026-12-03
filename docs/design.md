@@ -21,7 +21,7 @@
 ## 数据流
 
 ```
-快照目录 (<ip>/NN-<cmd>.output + .json)      ← netops store/snapshot 布局
+快照目录 (<ip>/NN-<cmd>.txt + .json)      ← netops store/snapshot 布局
     │  adapter/snapshot
     ▼
 capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带维度覆盖度）

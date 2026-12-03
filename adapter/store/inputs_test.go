@@ -95,7 +95,7 @@ func TestFailedSecondInputPreservesPublishedBatch(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { _, err := s.Publish(stopping, parent.Batch, m, devs, inputs); done <- err }()
-	promoted := filepath.Join(cache.Root(), inputs[0].Host.String(), "01-show-clock.output")
+	promoted := filepath.Join(cache.Root(), inputs[0].Host.String(), "01-show-clock.txt")
 	for {
 		data, _ := os.ReadFile(promoted)
 		if string(data) == "second generation" {

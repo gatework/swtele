@@ -112,6 +112,7 @@ type Resources struct {
 	Path          string // the configuration file, "" when none
 	App           *workflow.App
 	Policy        assess.Policy
+	databaseRoot  string
 	Data          string
 	// ConfigsDir is the configured backup directory, "" when none.
 	ConfigsDir string
@@ -171,13 +172,8 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 	}
 	r := &Resources{boot: env, settings: opts, Environment: profile, Config: cfg, Path: path, Data: data, ConfigsDir: resolve(cfg.Configs), EventsFile: resolve(cfg.EventsFile),
 		Location: time.FixedZone(fmt.Sprintf("UTC%+d", hours), hours*3600)}
-	app, err := newApp(ctx, cfg, data, opts.ReadOnly)
-	if err != nil {
+	if err := r.openApp(ctx, opts.ReadOnly); err != nil {
 		return nil, err
-	}
-	r.App = app
-	if !opts.ReadOnly {
-		r.App.PruneFiles = r.prunePublishedFiles
 	}
 	envFile := opts.EnvFile
 	if profile != nil {
@@ -224,6 +220,19 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 		return nil, err
 	}
 	return r, nil
+}
+
+func (r *Resources) openApp(ctx context.Context, readOnly bool) error {
+	var err error
+	r.databaseRoot, err = r.resolveDatabase(ctx)
+	if err != nil {
+		return err
+	}
+	r.App, err = newApp(ctx, r.Config, r.Data, readOnly)
+	if err == nil && !readOnly {
+		r.App.PruneFiles = r.prunePublishedFiles
+	}
+	return err
 }
 
 func dataDirectory(env nboot.Env, cfg Config, profile *nboot.Environment, base string) string {

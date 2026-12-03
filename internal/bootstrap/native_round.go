@@ -25,6 +25,7 @@ import (
 )
 
 type nativeDevice struct {
+	configRaw      capture.Capture
 	profile        *platformPlan
 	extra          []string
 	backup         workflow.NativeBackup
@@ -262,6 +263,9 @@ func (s *nativeSession) configuration(ctx context.Context) (string, error) {
 		}
 		s.configText, s.configRaw, err = reader.ConfigCapture(ctx)
 	}
+	if s.round.events.Observe != nil {
+		s.state.configRaw = s.configRaw
+	}
 	return s.round.archive.save(ctx, s.d, s.state, s.configText, s.configRaw, err, source)
 }
 
@@ -437,6 +441,13 @@ func (r *nativeRound) acceptGroup(group ops.Refreshed, out *workflow.CollectResu
 		rc.Stored = false
 
 		raw := fresh[h]
+		if r.events.Observe != nil {
+			all := capture.Capture{Host: h, DeviceKey: rc.DeviceKey(), Prompt: raw.Prompt, Outputs: slices.Concat(member.configRaw.Outputs, raw.Outputs)}
+			if err := r.events.Observe(all); err != nil {
+				return err
+			}
+			member.configRaw = capture.Capture{}
+		}
 		if slices.ContainsFunc(raw.Outputs, capture.Output.OK) || member.backup.Backup != nil && !raw.Empty() {
 			if r.events.Consume != nil {
 				if err := r.events.Consume(raw, &rc, member.backup, r.archive.text); err != nil {

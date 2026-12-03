@@ -365,7 +365,7 @@ func (a *app) runtimeMode(s *session, sp *refreshSpec, targets int) (cache.Mode,
 		return cache.ModeOffline, nil
 	}
 	if !sp.live {
-		return cache.ModeAuto, nil
+		return cache.ModeOffline, nil
 	}
 	if s.r.Environment == nil && !s.selected && slices.Contains(sp.dims, swtele.DimVersion) {
 		return "", invalid("实时版本查询需要指定设备；全网采集请用 swtele collect")

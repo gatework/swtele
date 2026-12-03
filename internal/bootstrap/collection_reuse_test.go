@@ -56,7 +56,7 @@ func TestReusableCollectionRequiresCompletePinnedRuntimeAndConfiguration(t *test
 	reuse(time.Minute, now.Add(-time.Hour), "")
 	b := cr.View.Ledger.ByMgmt(d.Mgmt).Backup
 	rawPath := filepath.Join(r.Data, "configurations", "procedures", string(b.Procedure), d.Mgmt.String())
-	paths, err := filepath.Glob(filepath.Join(rawPath, "*.output"))
+	paths, err := filepath.Glob(filepath.Join(rawPath, "*.txt"))
 	if err != nil || len(paths) != 1 {
 		t.Fatal("configuration wire input missing")
 	}

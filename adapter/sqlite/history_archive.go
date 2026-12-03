@@ -44,31 +44,16 @@ func NewHistory(ctx context.Context, db *sql.DB) (*History, error) {
 			return nil, err
 		}
 		if v == historySchemaVersion {
-			return h, nil
+			return h, h.ensureHistoryViews(ctx)
 		}
 	}
 	err = h.transaction(ctx, false, func(tx *sql.Tx) error {
-		if initialized {
-			v, err := schemaVersion(ctx, tx)
-			if err != nil || v == historySchemaVersion {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, "UPDATE history_schema SET version=? WHERE version=?", historySchemaVersion, v); err != nil {
-				return storageError("migrate history schema", err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx, schema); err != nil {
-			return storageError("initialize history schema", err)
-		}
-		if initialized {
-			return backfillRouteIndex(ctx, tx)
-		}
-		return nil
+		return InstallArchiveSchema(ctx, tx)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return h, nil
+	return h, h.ensureHistoryViews(ctx)
 }
 
 func schemaVersion(ctx context.Context, q interface {
@@ -476,4 +461,28 @@ func inheritMembers(ctx context.Context, tx *sql.Tx, m ledger.Manifest) (map[str
 		unchanged[host] = true
 	}
 	return unchanged, nil
+}
+
+// InstallArchiveSchema initializes or upgrades history in the caller's transaction.
+func InstallArchiveSchema(ctx context.Context, tx *sql.Tx) error {
+	var initialized bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='history_schema')").Scan(&initialized); err != nil {
+		return storageError("check history schema", err)
+	}
+	if initialized {
+		v, err := schemaVersion(ctx, tx)
+		if err != nil || v == historySchemaVersion {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE history_schema SET version=? WHERE version=?", historySchemaVersion, v); err != nil {
+			return storageError("migrate history schema", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
+		return storageError("initialize history schema", err)
+	}
+	if initialized {
+		return backfillRouteIndex(ctx, tx)
+	}
+	return nil
 }

@@ -27,7 +27,7 @@ func (a ArchiveReader) Attachments(ctx context.Context, ip, mac string, from, to
 	}
 	var result []locate.Sighting
 	var indexed bool
-	err = sqlite.ReadHistory(ctx, a.r.Data, func(h *sqlite.History) error {
+	err = sqlite.ReadHistory(ctx, a.r.database(), func(h *sqlite.History) error {
 		indexed = true
 		var err error
 		result, err = h.WindowAttachmentsWithFiles(ctx, ip, mac, from, to, func(p sqlite.BatchPoint) ([]locate.Sighting, error) {
@@ -73,12 +73,12 @@ func (a ArchiveReader) fileAttachments(ctx context.Context, ip, mac string, from
 
 // Samples reads recorded identities and raw observations, including retired devices.
 func (a ArchiveReader) Samples(ctx context.Context, m metrics.Metric, from, to time.Time, f workflow.MetricFilter) ([]metrics.Series, error) {
-	return archiveRead(ctx, a.r.Data, func(h *sqlite.History) ([]metrics.Series, error) { return h.Samples(ctx, m, from, to, f) })
+	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) ([]metrics.Series, error) { return h.Samples(ctx, m, from, to, f) })
 }
 
 // Daily reads retained UTC-day aggregates, including rollover after raw data expires.
 func (a ArchiveReader) Daily(ctx context.Context, m metrics.Metric, from, to time.Time, f workflow.MetricFilter) ([]workflow.DailyMetric, error) {
-	return archiveRead(ctx, a.r.Data, func(h *sqlite.History) ([]workflow.DailyMetric, error) { return h.Daily(ctx, m, from, to, f) })
+	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) ([]workflow.DailyMetric, error) { return h.Daily(ctx, m, from, to, f) })
 }
 
 // Rebuild older wired projections from the original publication. Inherited or

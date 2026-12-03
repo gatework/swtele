@@ -420,3 +420,11 @@ func PrunePublications(ctx context.Context, db *sql.DB, cutoff time.Time, previe
 	}
 	return n, nil
 }
+
+// InstallArchiveSchema installs this adapter's schema inside the caller's migration transaction.
+func InstallArchiveSchema(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
+		return fmt.Errorf("install archive schema: %w", err)
+	}
+	return nil
+}
