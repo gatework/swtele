@@ -135,34 +135,34 @@ func portConfig(_ string, n *parse.Node) *swtele.PortConfig {
 
 // finishPort applies the NX-OS defaults: VLAN 1 for access and native,
 // every VLAN allowed on a trunk.
-func finishPort(p *swtele.PortConfig, allowed *set.Set[int]) {
+func finishPort(p *swtele.PortConfig, allowed set.Set[int]) {
 	switch p.Mode {
 	case swtele.ModeAccess:
 		if !p.PVID.OK {
 			p.PVID = swtele.Some(1)
 		}
-		p.Allowed = set.New(set.Range[int]{Min: p.PVID.V, Max: p.PVID.V})
+		p.Allowed = new(set.New(set.Range[int]{Min: p.PVID.V, Max: p.PVID.V}))
 	case swtele.ModeTrunk:
 		if !p.PVID.OK {
 			p.PVID = swtele.Some(1)
 		}
-		p.Allowed = allowed
+		p.Allowed = &allowed
 	case swtele.ModeUnknown, swtele.ModeHybrid, swtele.ModeRouted:
 	}
 }
 
 // allowedVLANs applies "1-10,20", "add 30", "remove 5", "all", "none".
-func allowedVLANs(cur *set.Set[int], f []string) *set.Set[int] {
+func allowedVLANs(cur set.Set[int], f []string) set.Set[int] {
 	op, list := "", f[0]
 	if len(f) >= 2 && (f[0] == "add" || f[0] == "remove" || f[0] == "except") {
 		op, list = f[0], f[1]
 	}
-	var s *set.Set[int]
+	var s set.Set[int]
 	switch list {
 	case "all":
 		s = set.New(set.Range[int]{Min: 1, Max: 4094})
 	case "none":
-		s = set.New[int]()
+		// The zero value represents an explicit empty VLAN list.
 	default:
 		var err error
 		if s, err = set.Parse[int](list); err != nil {
@@ -171,8 +171,7 @@ func allowedVLANs(cur *set.Set[int], f []string) *set.Set[int] {
 	}
 	switch op {
 	case "add":
-		cur.Merge(s)
-		return cur
+		return cur.Union(s)
 	case "remove":
 		return cur.Difference(s)
 	case "except":

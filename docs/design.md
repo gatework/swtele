@@ -48,7 +48,9 @@ capture.Capture ──vendors.Decode──▶ swtele.Device（每台一份，带
 | `Routing` | ARP（IP/MAC/VLAN/接口/VRF/老化）、路由邻居（OSPF/BGP，状态、时长、前缀数）、路由 |
 | `Neighbor` | LLDP/CDP：本端口、系统名、对端口、机箱 MAC、管理地址、平台、能力、PVID |
 
-可缺失的值都是 `Opt[T]`，"0" 与 "未上报" 不混淆。
+可缺失的标量用 `Opt[T]` 区分零值与未上报。端口配置和运行态中的允许 VLAN 列表，以及运行态中的无标签 VLAN 列表，使用 `github.com/gatework/netops/set` 的 `*set.Set[int]`。未上报时指针为 `nil`，JSON 省略该字段。设备明确报告空列表时指针非空，JSON 写为 `""`。巡检仅在配置和运行态证据都完整、两侧允许列表都已知时比较集合。
+
+Comware 解析接口回显时，优先使用 `VLAN permitted`，包括明确的 `None`。仅在该字段缺失时，取 `Tagged VLANs` 和 `Untagged VLANs` 已上报部分的并集。始终独立保留 `Untagged VLANs`。仅有 `VLAN Passing` 时允许列表仍未知。
 
 ## 厂商解码
 

@@ -6,9 +6,8 @@ import (
 	"slices"
 	"time"
 
-	"go4.org/netipx"
-
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/set/ipset"
 
 	"github.com/gatework/swtele"
 )
@@ -189,12 +188,20 @@ func subprefixCoverage(target netip.Prefix, children []RoutePrefixEntry) string 
 	if len(children) == 0 {
 		return "none"
 	}
-	next, last := target.Addr(), netipx.PrefixLastIP(target)
+	block, err := ipset.RangeOfPrefix(target)
+	if err != nil {
+		return "none"
+	}
+	next, last := block.From(), block.To()
 	for _, e := range children {
 		if next.Less(e.Prefix.Addr()) {
 			return "partial"
 		}
-		end := netipx.PrefixLastIP(e.Prefix)
+		child, err := ipset.RangeOfPrefix(e.Prefix)
+		if err != nil {
+			return "partial"
+		}
+		end := child.To()
 		if end == last {
 			return "full"
 		}

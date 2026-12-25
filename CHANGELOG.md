@@ -2,6 +2,12 @@
 
 ## 未发布
 
+## v0.19.0（2026-12-25）
+
+- Comware 接口允许列表优先使用显式 `VLAN permitted`，包括 `None`。仅在缺失时合并 Tagged 与 Untagged 列表，单独保留 Untagged 证据。
+- 路由例外覆盖和 SQLite 前缀检索统一用 `netops/set/ipset` 计算前缀边界。
+- `Switchport.Allowed`、`Switchport.Untagged` 和 `PortConfig.Allowed` 改用 `github.com/gatework/netops/set` 的 `*set.Set[int]`。Go 调用方需按值调用集合运算，快照仍区分字段缺失和空列表。
+
 ## v0.18.0（2026-12-04）
 
 - 操作目录按照原生 CLI 的真实标志生成。路径报告中稳定的缺证代码与设备键分列，采集工件遵循共享文件处理契约。

@@ -89,7 +89,7 @@ func allowedVLANs(in assess.Input[*Target]) []assess.Finding {
 		if i.Switching == nil || i.Switching.Allowed == nil || p.Allowed == nil || p.Mode != swtele.ModeTrunk || i.Switching.Mode != swtele.ModeTrunk || i.Aggregate != "" {
 			return nil
 		}
-		if i.Switching.Allowed.Equal(p.Allowed) {
+		if i.Switching.Allowed.Equal(*p.Allowed) {
 			return nil
 		}
 		f := finding(t, portSubject(t.Device, i.Name), "允许 VLAN 与配置不一致",

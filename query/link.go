@@ -72,7 +72,7 @@ func Mismatches(r LinkRow) []string {
 		if sa.Mode == swtele.ModeAccess && sb.Mode == swtele.ModeAccess && sa.PVID.OK && sb.PVID.OK && sa.PVID.V != sb.PVID.V {
 			out = append(out, "pvid")
 		}
-		if sa.Mode == swtele.ModeTrunk && sb.Mode == swtele.ModeTrunk && sa.Allowed != nil && sb.Allowed != nil && !sa.Allowed.Equal(sb.Allowed) {
+		if sa.Mode == swtele.ModeTrunk && sb.Mode == swtele.ModeTrunk && sa.Allowed != nil && sb.Allowed != nil && !sa.Allowed.Equal(*sb.Allowed) {
 			out = append(out, "vlans")
 		}
 	}

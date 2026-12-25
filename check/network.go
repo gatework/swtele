@@ -332,10 +332,10 @@ func allowedMismatch(in assess.Input[*Target]) []assess.Finding {
 		if sa == nil || sb == nil || sa.Mode != swtele.ModeTrunk || sb.Mode != swtele.ModeTrunk || sa.Allowed == nil || sb.Allowed == nil {
 			return
 		}
-		if sa.Allowed.Equal(sb.Allowed) {
+		if sa.Allowed.Equal(*sb.Allowed) {
 			return
 		}
-		onlyA, onlyB := sa.Allowed.Difference(sb.Allowed), sb.Allowed.Difference(sa.Allowed)
+		onlyA, onlyB := sa.Allowed.Difference(*sb.Allowed), sb.Allowed.Difference(*sa.Allowed)
 		detail := fmt.Sprintf("对端 %s %s", remote.Name(), lb.Name)
 		if c := onlyA.Compact(); c != "" {
 			detail += "；仅本端允许 " + c
@@ -382,7 +382,8 @@ func mtuMismatch(in assess.Input[*Target]) []assess.Finding {
 }
 
 // onlyVLAN1 reports a set that is empty or just VLAN 1.
-func onlyVLAN1(s *set.Set[int]) bool {
-	c := s.Compact()
-	return c == "" || c == "1"
+func onlyVLAN1(s set.Set[int]) bool {
+	lo, ok := s.Min()
+	hi, _ := s.Max()
+	return !ok || lo == 1 && hi == 1
 }

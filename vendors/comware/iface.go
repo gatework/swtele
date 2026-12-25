@@ -280,45 +280,43 @@ func decodeIfLine(_ *clidoc.Doc, l parse.Line, i *swtele.Interface, b *ifBlock) 
 	return ignored.MatchString(text)
 }
 
-// finishVLANs turns the collected VLAN lists into sets.
+// An explicit permitted list (even None) is authoritative. Only infer
+// membership from the tagging lists when the device omits it.
 func finishVLANs(i *swtele.Interface, b *ifBlock) {
 	if b.lists == nil {
 		return
 	}
 	sw := switching(i)
-	for name, text := range b.lists {
-		s := vlanSet(text.String())
-		switch name {
-		case "vlan permitted", "tagged vlans":
-			if name == "tagged vlans" && sw.Allowed != nil {
-				sw.Allowed.Merge(s)
-				continue
-			}
-			sw.Allowed = s
-		case "untagged vlans":
-			sw.Untagged = s
-			if sw.Allowed == nil {
-				sw.Allowed = s.Clone()
-			} else {
-				sw.Allowed.Merge(s)
-			}
-		}
+	permitted := b.lists["vlan permitted"]
+	tagged, untagged := b.lists["tagged vlans"], b.lists["untagged vlans"]
+	var native set.Set[int]
+	if untagged != nil {
+		native = vlanSet(untagged.String())
+		sw.Untagged = &native
+	}
+	switch {
+	case permitted != nil:
+		sw.Allowed = new(vlanSet(permitted.String()))
+	case tagged != nil:
+		sw.Allowed = new(vlanSet(tagged.String()).Union(native))
+	case untagged != nil:
+		sw.Allowed = new(native)
 	}
 }
 
 // vlanSet parses "1(default vlan), 2-998, 1000" and "None".
-func vlanSet(text string) *set.Set[int] {
-	out := set.New[int]()
+func vlanSet(text string) set.Set[int] {
+	var out set.Builder[int]
 	for item := range strings.SplitSeq(text, ",") {
 		item = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(item), "(default vlan)"))
 		if item == "" || strings.EqualFold(item, "none") {
 			continue
 		}
 		if s, err := set.Parse[int](item); err == nil {
-			out.Merge(s)
+			out.AddSet(s)
 		}
 	}
-	return out
+	return out.Build()
 }
 
 func switching(i *swtele.Interface) *swtele.Switchport {

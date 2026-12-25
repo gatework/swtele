@@ -36,11 +36,11 @@ func port(d *swtele.Device, name string, sp *swtele.Switchport) {
 }
 
 func trunk(vlans ...int) *swtele.Switchport {
-	allowed := set.New[int]()
+	var allowed set.Builder[int]
 	for _, v := range vlans {
 		allowed.Add(v, v)
 	}
-	return &swtele.Switchport{Mode: swtele.ModeTrunk, PVID: swtele.Some(1), Allowed: allowed}
+	return &swtele.Switchport{Mode: swtele.ModeTrunk, PVID: swtele.Some(1), Allowed: new(allowed.Build())}
 }
 
 func access(vlan int) *swtele.Switchport {

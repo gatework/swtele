@@ -198,13 +198,21 @@ var (
 // the VLAN list wraps onto indented lines.
 func decodePort(doc *clidoc.Doc, st *state) {
 	var cur *swtele.Interface
+	var allowed set.Builder[int]
+	finish := func() {
+		if cur != nil {
+			cur.Switching.Allowed = new(allowed.Build())
+			allowed.Reset()
+		}
+	}
 	for _, l := range doc.Lines {
 		switch {
 		case blank(l.Text), portInfo.MatchString(l.Text):
 		case portRow.MatchString(l.Text):
+			finish()
 			m := portRow.FindStringSubmatch(l.Text)
 			cur = port(st, m[1])
-			sw := &swtele.Switchport{Mode: swtele.ModeAccess, PVID: clidoc.Int(m[5]), Allowed: set.New[int]()}
+			sw := &swtele.Switchport{Mode: swtele.ModeAccess, PVID: clidoc.Int(m[5])}
 			if m[3] == "y" {
 				sw.Mode = swtele.ModeTrunk
 			}
@@ -216,20 +224,21 @@ func decodePort(doc *clidoc.Doc, st *state) {
 			if name = strings.TrimSpace(name); name != "" {
 				cur.Desc = name
 			}
-			addVLANs(sw, vlans)
+			addVLANs(&allowed, vlans)
 		case cur != nil && portCont.MatchString(l.Text):
-			addVLANs(cur.Switching, l.Text)
+			addVLANs(&allowed, l.Text)
 		default:
 			continue
 		}
 		doc.Mark(l)
 	}
+	finish()
 }
 
-func addVLANs(sw *swtele.Switchport, text string) {
+func addVLANs(allowed *set.Builder[int], text string) {
 	for f := range strings.FieldsSeq(text) {
 		if v := clidoc.Int(f); v.OK {
-			sw.Allowed.Add(v.V, v.V)
+			allowed.Add(v.V, v.V)
 		}
 	}
 }

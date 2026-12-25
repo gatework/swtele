@@ -124,8 +124,9 @@ func (i *Interface) Up() bool { return i.Oper == StateUp }
 
 // Switchport is the layer-2 configuration of a port.
 type Switchport struct {
-	Mode     PortMode      `json:"mode,omitempty"`
-	PVID     Opt[int]      `json:"pvid,omitzero"`
+	Mode PortMode `json:"mode,omitempty"`
+	PVID Opt[int] `json:"pvid,omitzero"`
+	// VLAN lists are nil when not observed. An explicit empty list is a known value.
 	Allowed  *set.Set[int] `json:"allowed,omitempty"`
 	Untagged *set.Set[int] `json:"untagged,omitempty"`
 }
