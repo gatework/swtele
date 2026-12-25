@@ -14,10 +14,11 @@ type PortConfig struct {
 	Desc string `json:"description,omitempty"`
 	// Shutdown is known when the configuration states it (or the platform
 	// default is certain).
-	Shutdown Opt[bool]     `json:"shutdown,omitzero"`
-	Mode     PortMode      `json:"mode,omitempty"`
-	PVID     Opt[int]      `json:"pvid,omitzero"`
-	Allowed  *set.Set[int] `json:"allowed,omitempty"`
+	Shutdown Opt[bool] `json:"shutdown,omitzero"`
+	Mode     PortMode  `json:"mode,omitempty"`
+	PVID     Opt[int]  `json:"pvid,omitzero"`
+	// Allowed is nil for unknown configuration. An explicit empty list is non-nil.
+	Allowed *set.Set[int] `json:"allowed,omitempty"`
 	// Aggregate is the configured aggregation group, as an aggregate
 	// interface name.
 	Aggregate string         `json:"aggregate,omitempty"`

@@ -109,9 +109,7 @@ func TestLinkConsistency(t *testing.T) {
 	}
 	a, b := mk("a", "192.0.2.1", "0000-0000-0a01"), mk("b", "192.0.2.2", "0000-0000-0b01")
 	vlans := func(lo, hi int) *set.Set[int] {
-		s := set.New[int]()
-		s.Add(lo, hi)
-		return s
+		return new(set.New(set.Range[int]{Min: lo, Max: hi}))
 	}
 	// Two members of one aggregate per side; the aggregates disagree on
 	// VLANs 30-40, and member 2 disagrees on MTU.
@@ -185,6 +183,17 @@ func TestLinkConsistency(t *testing.T) {
 		}
 	}
 	selected = nil
+
+	// A missing list is inconclusive. A known difference of just VLAN 1 is low severity.
+	left, right := a.Interfaces.Get("BAGG1").Switching, b.Interfaces.Get("BAGG9").Switching
+	left.Allowed, right.Allowed = vlans(1, 1), nil
+	if fs := findings()["link.allowed_vlans"]; len(fs) != 0 {
+		t.Errorf("unknown remote VLANs: %+v", fs)
+	}
+	right.Allowed = &set.Set[int]{}
+	if fs := findings()["link.allowed_vlans"]; len(fs) != 1 || fs[0].Severity != assess.SeverityLow {
+		t.Errorf("VLAN 1 only: %+v", fs)
+	}
 
 	// Only b receives the discrepant PVID and weak light.
 	ap, bp := a.Interfaces.Get("XGE1/0/1"), b.Interfaces.Get("XGE1/0/1")
@@ -320,5 +329,38 @@ func TestPeerLostRequiresSameAddressFamily(t *testing.T) {
 	now.L3.PeerTables[0].Family = "ipv6"
 	if n := run(t, now, prev)["routing.peer_lost"]; n != 1 {
 		t.Fatalf("observed empty IPv6 summary reported %d lost peers", n)
+	}
+}
+
+func TestAllowedVLANsEvidence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		missing, partial bool
+		want             int
+	}{
+		{name: "unobserved VLANs", missing: true},
+		{name: "incomplete interface evidence", partial: true},
+		{name: "explicitly empty VLANs", want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := dev(time.Unix(0, 0))
+			d.Observe(swtele.DimConfig, evidence.StatusComplete)
+			if tc.partial {
+				d.Observe(swtele.DimInterfaces, evidence.StatusPartial)
+			}
+			i := d.Interfaces.Ensure("GE1/0/1")
+			i.Kind = swtele.KindPhysical
+			i.Switching = &swtele.Switchport{Mode: swtele.ModeTrunk}
+			if !tc.missing {
+				i.Switching.Allowed = &set.Set[int]{}
+			}
+			vlans := set.New(set.Range[int]{Min: 10, Max: 20})
+			d.Config = &swtele.DeviceConfig{Ports: map[string]*swtele.PortConfig{i.Name: {Mode: swtele.ModeTrunk, Allowed: &vlans}}}
+			if got := run(t, d, nil)["config.allowed_vlans"]; got != tc.want {
+				t.Fatalf("allowed VLAN drift findings = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

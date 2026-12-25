@@ -4,10 +4,10 @@ go 1.26.0
 
 require (
 	github.com/gatework/expect v0.7.0
-	github.com/gatework/fabric v0.21.0
+	github.com/gatework/fabric v0.22.0
 	github.com/gatework/net-connector v0.21.0
-	github.com/gatework/netops v0.23.0
-	github.com/gatework/wireless v0.16.0
+	github.com/gatework/netops v0.26.0
+	github.com/gatework/wireless v0.17.0
 	github.com/spf13/cobra v1.10.2
 	modernc.org/sqlite v1.62.0
 )
@@ -42,7 +42,6 @@ require (
 	github.com/skeema/knownhosts v1.3.3 // indirect
 	github.com/spf13/pflag v1.1.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
-	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect

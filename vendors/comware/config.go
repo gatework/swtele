@@ -137,7 +137,7 @@ func portConfig(c *swtele.DeviceConfig, name string, n *parse.Node) *swtele.Port
 // portState carries what an interface section accumulates.
 type portState struct {
 	route bool
-	trunk *set.Set[int]
+	trunk set.Set[int]
 }
 
 func portLine(c *swtele.DeviceConfig, name string, p *swtele.PortConfig, ps *portState, text string) {
@@ -157,11 +157,11 @@ func portLine(c *swtele.DeviceConfig, name string, p *swtele.PortConfig, ps *por
 	case len(f) == 5 && f[0] == "port" && (f[1] == "trunk" || f[1] == "hybrid") && f[2] == "pvid":
 		p.PVID = clidoc.Int(f[4])
 	case len(f) >= 5 && f[0] == "port" && f[1] == "trunk" && f[2] == "permit" && f[3] == "vlan":
-		ps.trunk.Merge(vlanWords(f[4:]))
+		ps.trunk = ps.trunk.Union(vlanWords(f[4:]))
 	case len(f) >= 6 && f[0] == "undo" && f[1] == "port" && f[2] == "trunk" && f[3] == "permit":
 		ps.trunk = ps.trunk.Difference(vlanWords(f[5:]))
 	case len(f) >= 5 && f[0] == "port" && f[1] == "hybrid" && f[2] == "vlan":
-		ps.trunk.Merge(vlanWords(f[3:]))
+		ps.trunk = ps.trunk.Union(vlanWords(f[3:]))
 	case len(f) == 4 && f[0] == "port" && f[1] == "link-aggregation" && f[2] == "group":
 		p.Aggregate = "Bridge-Aggregation" + f[3]
 	case len(f) == 3 && f[0] == "link-aggregation" && f[1] == "mode":
@@ -204,19 +204,19 @@ func finishPort(name string, p *swtele.PortConfig, ps *portState) {
 		if !p.PVID.OK {
 			p.PVID = swtele.Some(1)
 		}
-		p.Allowed = set.New(set.Range[int]{Min: p.PVID.V, Max: p.PVID.V})
+		p.Allowed = new(set.New(set.Range[int]{Min: p.PVID.V, Max: p.PVID.V}))
 	case swtele.ModeTrunk, swtele.ModeHybrid:
 		if !p.PVID.OK {
 			p.PVID = swtele.Some(1)
 		}
-		p.Allowed = trunk
+		p.Allowed = &trunk
 	case swtele.ModeUnknown, swtele.ModeRouted:
 	}
 }
 
 // vlanWords parses "2 to 998 1000 to 4094" and "all".
-func vlanWords(f []string) *set.Set[int] {
-	out := set.New[int]()
+func vlanWords(f []string) set.Set[int] {
+	var out set.Builder[int]
 	for i := 0; i < len(f); i++ {
 		if f[i] == "all" {
 			out.Add(1, 4094)
@@ -235,5 +235,5 @@ func vlanWords(f []string) *set.Set[int] {
 		}
 		out.Add(lo.V, hi.V)
 	}
-	return out
+	return out.Build()
 }

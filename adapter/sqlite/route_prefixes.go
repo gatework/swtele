@@ -9,9 +9,8 @@ import (
 	"errors"
 	"net/netip"
 
-	"go4.org/netipx"
-
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/set/ipset"
 	"github.com/gatework/swtele"
 )
 
@@ -182,6 +181,10 @@ func (r *routeReplay) gatewayProbes(p *routeProbes, scope deviceRouteScope, e sw
 
 func readRoutePrefixes(ctx context.Context, stmt *sql.Stmt, probe routeSetProbe) ([]indexedEntry, error) {
 	p := probe.target
+	block, err := ipset.RangeOfPrefix(p)
+	if err != nil {
+		return nil, storageError("calculate route prefix bounds", err)
+	}
 	ancestors := make([]string, p.Bits()+1)
 	for bits := range ancestors {
 		ancestors[bits] = hex.EncodeToString(netip.PrefixFrom(p.Addr(), bits).Masked().Addr().AsSlice())
@@ -190,7 +193,7 @@ func readRoutePrefixes(ctx context.Context, stmt *sql.Stmt, probe routeSetProbe)
 	if err != nil {
 		return nil, storageError("encode route ancestors", err)
 	}
-	last := hex.EncodeToString(netipx.PrefixLastIP(p).AsSlice())
+	last := hex.EncodeToString(block.To().AsSlice())
 	rows, err := stmt.QueryContext(ctx, probe.set, string(body), !p.IsSingleIP(), ancestors[p.Bits()], last, p.Bits())
 	if err != nil {
 		return nil, storageError("select route prefixes", err)

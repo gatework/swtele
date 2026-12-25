@@ -295,7 +295,7 @@ func Drift(r PortRow) []string {
 		out = append(out, "mode")
 	}
 	if i.Switching != nil && i.Switching.Allowed != nil && c.Allowed != nil && c.Mode == swtele.ModeTrunk &&
-		i.Switching.Mode == swtele.ModeTrunk && i.Aggregate == "" && !i.Switching.Allowed.Equal(c.Allowed) {
+		i.Switching.Mode == swtele.ModeTrunk && i.Aggregate == "" && !i.Switching.Allowed.Equal(*c.Allowed) {
 		out = append(out, "vlans")
 	}
 	if shut, ok := c.Shutdown.Get(); ok && i.Admin != swtele.StateUnknown && i.Kind == swtele.KindPhysical && (i.Admin == swtele.StateDown) != shut {

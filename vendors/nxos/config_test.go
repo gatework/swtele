@@ -70,3 +70,34 @@ func TestOverlay(t *testing.T) {
 		t.Errorf("Vlan10 %+v", p)
 	}
 }
+
+func TestOverlayTrunkVLANs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		commands []string
+		want     string
+	}{
+		{name: "default", want: "1-4094"},
+		{name: "none", commands: []string{"none"}},
+		{name: "except", commands: []string{"except 1,3-4093"}, want: "2,4094"},
+		{name: "remove and add", commands: []string{"none", "add 2-10", "remove 4-8", "add 12"}, want: "2-3,9-10,12"},
+		{name: "replace with all", commands: []string{"none", "all"}, want: "1-4094"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			config := "interface Ethernet1/1\n  switchport mode trunk\n"
+			for _, cmd := range tc.commands {
+				config += "  switchport trunk allowed vlan " + cmd + "\n"
+			}
+			d := swtele.New(device.Device{}, time.Unix(0, 0))
+			if err := nxos.Overlay(t.Context(), d, config, time.Unix(0, 0)); err != nil {
+				t.Fatal(err)
+			}
+			p := d.Config.Port("Eth1/1")
+			if p == nil || p.Allowed == nil || p.Allowed.Compact() != tc.want {
+				t.Fatalf("port %+v, want known VLANs %q", p, tc.want)
+			}
+		})
+	}
+}

@@ -289,35 +289,34 @@ func finishVLANs(i *swtele.Interface, b *ifBlock) {
 	sw := switching(i)
 	permitted := b.lists["vlan permitted"]
 	tagged, untagged := b.lists["tagged vlans"], b.lists["untagged vlans"]
+	var native set.Set[int]
 	if untagged != nil {
-		sw.Untagged = vlanSet(untagged.String())
+		native = vlanSet(untagged.String())
+		sw.Untagged = &native
 	}
 	switch {
 	case permitted != nil:
-		sw.Allowed = vlanSet(permitted.String())
+		sw.Allowed = new(vlanSet(permitted.String()))
 	case tagged != nil:
-		sw.Allowed = vlanSet(tagged.String())
-		if untagged != nil {
-			sw.Allowed.Merge(sw.Untagged)
-		}
+		sw.Allowed = new(vlanSet(tagged.String()).Union(native))
 	case untagged != nil:
-		sw.Allowed = sw.Untagged.Clone()
+		sw.Allowed = new(native)
 	}
 }
 
 // vlanSet parses "1(default vlan), 2-998, 1000" and "None".
-func vlanSet(text string) *set.Set[int] {
-	out := set.New[int]()
+func vlanSet(text string) set.Set[int] {
+	var out set.Builder[int]
 	for item := range strings.SplitSeq(text, ",") {
 		item = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(item), "(default vlan)"))
 		if item == "" || strings.EqualFold(item, "none") {
 			continue
 		}
 		if s, err := set.Parse[int](item); err == nil {
-			out.Merge(s)
+			out.AddSet(s)
 		}
 	}
-	return out
+	return out.Build()
 }
 
 func switching(i *swtele.Interface) *swtele.Switchport {
