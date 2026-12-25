@@ -280,29 +280,28 @@ func decodeIfLine(_ *clidoc.Doc, l parse.Line, i *swtele.Interface, b *ifBlock) 
 	return ignored.MatchString(text)
 }
 
-// finishVLANs turns the collected VLAN lists into sets.
+// An explicit permitted list (even None) is authoritative. Only infer
+// membership from the tagging lists when the device omits it.
 func finishVLANs(i *swtele.Interface, b *ifBlock) {
 	if b.lists == nil {
 		return
 	}
 	sw := switching(i)
-	for name, text := range b.lists {
-		s := vlanSet(text.String())
-		switch name {
-		case "vlan permitted", "tagged vlans":
-			if name == "tagged vlans" && sw.Allowed != nil {
-				sw.Allowed.Merge(s)
-				continue
-			}
-			sw.Allowed = s
-		case "untagged vlans":
-			sw.Untagged = s
-			if sw.Allowed == nil {
-				sw.Allowed = s.Clone()
-			} else {
-				sw.Allowed.Merge(s)
-			}
+	permitted := b.lists["vlan permitted"]
+	tagged, untagged := b.lists["tagged vlans"], b.lists["untagged vlans"]
+	if untagged != nil {
+		sw.Untagged = vlanSet(untagged.String())
+	}
+	switch {
+	case permitted != nil:
+		sw.Allowed = vlanSet(permitted.String())
+	case tagged != nil:
+		sw.Allowed = vlanSet(tagged.String())
+		if untagged != nil {
+			sw.Allowed.Merge(sw.Untagged)
 		}
+	case untagged != nil:
+		sw.Allowed = sw.Untagged.Clone()
 	}
 }
 
