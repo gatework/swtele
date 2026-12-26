@@ -1,11 +1,9 @@
 package operator
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/gatework/netops/bootstrap"
+	op "github.com/gatework/netops/operator"
 	"github.com/gatework/netops/store/artifact"
 
 	domain "github.com/gatework/swtele/internal/cli"
@@ -36,11 +35,11 @@ type invocation struct {
 }
 
 func (c *invocation) prepare(ctx context.Context, id string, args fields) error {
-	c.files = artifact.New(c.scope.artifacts, "swtele", artifact.Options{PreserveTimes: true})
 	base := strings.TrimSuffix(strings.TrimSuffix(id, ".live"), ".collect")
 	if err := c.bindArtifacts(ctx, id, args); err != nil {
 		return err
 	}
+	c.files = artifact.New(c.scope.artifacts, "swtele", artifact.Options{PreserveTimes: true})
 	if err := numericArguments(args); err != nil {
 		return err
 	}
@@ -66,7 +65,7 @@ func (c *invocation) bindArtifacts(ctx context.Context, id string, args fields) 
 		if err != nil {
 			return err
 		}
-		c.files = artifact.New(filepath.Join(layout.EnvironmentDir(name), "artifacts"), "swtele", artifact.Options{PreserveTimes: true})
+		c.scope.artifacts = filepath.Join(layout.EnvironmentDir(name), "artifacts")
 		// Keep staged files and the invoked command in the same environment.
 		c.scope.bound = true
 		if source != "default" {
@@ -214,15 +213,7 @@ func (c *invocation) diff(args fields) error {
 }
 
 func (c *invocation) run(ctx context.Context, args []string, out, errOut io.Writer) int {
-	idx := slices.Index(args, "--")
-	if idx < 0 {
-		idx = len(args)
-	}
-	args = slices.Insert(args, idx, c.flags...)
-	if len(c.operands) > 0 {
-		args = append(args, "--")
-		args = append(args, c.operands...)
-	}
+	args = op.NativeArguments(args, c.flags, c.operands)
 	if c.render != "" {
 		file, err := os.OpenFile(c.reportPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
@@ -271,18 +262,5 @@ func (c *invocation) finish(ctx context.Context, doc fields) (fields, error) {
 			return nil, err
 		}
 	}
-	body, err := json.Marshal(doc)
-	if err != nil {
-		return nil, err
-	}
-	prefix := filepath.Join(c.files.WorkDir(), "in") + string(filepath.Separator)
-	quoted := strconv.Quote(prefix)
-	body = bytes.ReplaceAll(body, []byte(quoted[1:len(quoted)-1]), nil)
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var clean fields
-	if err = dec.Decode(&clean); err != nil {
-		return nil, fmt.Errorf("decode receipt: %w", err)
-	}
-	return clean, nil
+	return op.ArtifactReceipt(doc, c.files.WorkDir(), "")
 }

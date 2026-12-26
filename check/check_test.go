@@ -36,7 +36,7 @@ func run(t *testing.T, d, prev *swtele.Device) map[assess.RuleID]int {
 		t.Fatal(err)
 	}
 	l := ledger.New("t", d.Observed, []*swtele.Device{d})
-	a, err := eng.Run(t.Context(), &check.Target{Ledger: l, Graph: topology.Build(l), Device: d, Prev: prev}, d.Coverage)
+	a, err := eng.Run(t.Context(), &check.Target{Ledger: l, Graph: topology.Build(l), Device: d, Prev: prev}, check.Coverage(d.Coverage))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestLinkConsistency(t *testing.T) {
 			if selected != nil && !selected(d) {
 				continue
 			}
-			res, err := eng.Run(t.Context(), &check.Target{Ledger: l, Graph: g, Device: d, Selected: selected}, d.Coverage)
+			res, err := eng.Run(t.Context(), &check.Target{Ledger: l, Graph: g, Device: d, Selected: selected}, check.Coverage(d.Coverage))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -329,6 +329,29 @@ func TestPeerLostRequiresSameAddressFamily(t *testing.T) {
 	now.L3.PeerTables[0].Family = "ipv6"
 	if n := run(t, now, prev)["routing.peer_lost"]; n != 1 {
 		t.Fatalf("observed empty IPv6 summary reported %d lost peers", n)
+	}
+}
+
+func TestLostOSPFProcess(t *testing.T) {
+	t.Parallel()
+	now, prev := dev(time.Unix(9000, 0)), dev(time.Unix(7200, 0))
+	for _, d := range []*swtele.Device{now, prev} {
+		d.Observe(swtele.DimOSPF, evidence.StatusComplete)
+		d.Collect(swtele.DimOSPF, d.Observed)
+	}
+	peer := swtele.Peer{Proto: swtele.ProtoOSPF, Process: "10", Address: netip.MustParseAddr("192.0.2.2")}
+	prev.L3.Peers = []swtele.Peer{peer}
+	now.L3.PeerTables = []swtele.PeerTable{{Proto: swtele.ProtoOSPF, Family: "ipv4", Process: "10"}}
+	peer.Process = "20"
+	now.L3.Peers = []swtele.Peer{peer}
+	if n := run(t, now, prev)["routing.peer_lost"]; n != 1 {
+		t.Fatal(n)
+	}
+	now.L3.Peers[0].Process = "10"
+	now.L3.Peers[0].Family = "ipv4"
+	now.L3.Peers[0].VRF = "default"
+	if n := run(t, now, prev)["routing.peer_lost"]; n != 0 {
+		t.Fatal(n)
 	}
 }
 

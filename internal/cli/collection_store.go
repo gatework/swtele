@@ -14,9 +14,8 @@ import (
 func publishCollection(ctx context.Context, root, name string, c environment.Collection, spool *environment.CaptureSpool, run *workflow.CollectResult) error {
 	return environment.PublishStream(ctx, root, name, c, spool.Members(ctx, run.Receipts, func(member *environment.Member) {
 		if member.Receipt.Stored && run.View != nil {
-			if d := run.View.Ledger.ByMgmt(member.Device.Mgmt); d != nil {
-				member.Locations = collectionLocations(c.ID, member, d)
-			}
+			d := run.View.Ledger.ByMgmt(member.Device.Mgmt)
+			member.Locations = collectionLocations(c.ID, member, d)
 		}
 	}))
 }
@@ -24,6 +23,9 @@ func publishCollection(ctx context.Context, root, name string, c environment.Col
 // Emit local forwarding observations only for dimensions attested by this round.
 // Inherited observations remain associated with their original collection.
 func collectionLocations(id string, m *environment.Member, d *swtele.Device) []environment.Location {
+	if !d.SameObservation(m.Receipt.Device) {
+		return nil
+	}
 	var rows []environment.Location
 	for _, dim := range m.Receipt.Dimensions {
 		if !dim.Status.Usable() || !d.Collected[dim.Dimension].Equal(dim.ObservedAt) || dim.ObservedAt.IsZero() {

@@ -10,12 +10,10 @@ import (
 	"slices"
 	"strings"
 
-	fdevice "github.com/gatework/fabric/device"
-	"github.com/gatework/fabric/vendors/nxos"
+	"github.com/gatework/fabric/observation"
 	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store/snapshot"
-	"github.com/gatework/wireless/vendors/h3c"
+	wireless "github.com/gatework/wireless/observation"
 
 	"github.com/gatework/swtele/overlay"
 )
@@ -48,7 +46,7 @@ func Read(ctx context.Context, kind overlay.Kind, origin, dir string) (overlay.S
 		return overlay.Snapshot{}, fmt.Errorf("observations: %w", err)
 	}
 	if len(s.Evidence) == 0 {
-		return overlay.Snapshot{}, fmt.Errorf("observations: no %s command receipts", kind)
+		return overlay.Snapshot{}, errors.New("observations: no " + string(kind) + " command receipts")
 	}
 	return s, nil
 }
@@ -94,23 +92,12 @@ func ReadCommands(ctx context.Context, dir string, kind overlay.Kind, live bool,
 	return read(ctx, dir, wanted)
 }
 
-var fabricCommands = func() map[string]bool {
-	cmds := make(map[string]bool)
-	for _, p := range nxos.Probes() {
-		switch p.Dimension {
-		case fdevice.DimConfig, fdevice.DimNVEPeers, fdevice.DimNVEVNIs, fdevice.DimVPC, fdevice.DimMACs, fdevice.DimL2Routes, fdevice.DimMACIPs:
-			cmds[p.Command] = true
-		}
-	}
-	return cmds
-}()
-
 // ProjectionCommand reports which original device commands supply indexed observations.
 func ProjectionCommand(kind overlay.Kind, command string) bool {
 	if kind == overlay.Wireless {
-		return command == h3c.CommandClients || command == h3c.CommandAccessPoints
+		return wireless.IsOverlayCommand(command)
 	}
-	return fabricCommands[command]
+	return kind == overlay.Fabric && observation.IsOverlayCommand(command)
 }
 
 // AppendDevice returns whether any observation is usable and whether all applicable
@@ -120,23 +107,13 @@ func AppendDevice(ctx context.Context, s *overlay.Snapshot, c capture.Capture) (
 	if len(c.Outputs) == 0 {
 		return false, false
 	}
-	from := len(s.Evidence)
-	var cfg *fdevice.Config
-	if s.Kind == overlay.Fabric {
-		cfg = addFabric(ctx, s, c)
-	} else {
-		addWireless(s, c)
+	project := observation.Project
+	if s.Kind == overlay.Wireless {
+		project = wireless.Project
 	}
-	complete = true
-	for _, e := range s.Evidence[from:] {
-		if e.Status == evidence.StatusNotRequested && nxos.Absent(cfg, e.Dimension) {
-			continue
-		}
-		usable = usable || e.Status.Usable()
-		complete = complete && e.Status.Complete() && !e.At.IsZero()
-		if e.At.After(s.At) {
-			s.At = e.At
-		}
+	p, err := project(ctx, c)
+	if err != nil {
+		return false, false
 	}
-	return usable, usable && complete
+	return appendFacts(s, p)
 }

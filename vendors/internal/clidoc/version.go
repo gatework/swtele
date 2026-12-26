@@ -1,6 +1,9 @@
 package clidoc
 
 import (
+	"strings"
+
+	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/netops/facts"
 	"github.com/gatework/netops/failure"
 
@@ -19,12 +22,17 @@ func NewVersionStep[S any](command string, decode func(*Doc, S)) Step[S] {
 // VersionFacts applies the NetOps template to this response body. Some
 // platforms have a second inventory command; only the captured lines belong here.
 func (d *Doc) VersionFacts(platform string) facts.Facts {
-	probe, _ := facts.Lookup(platform)
+	probe, ok := profiles.Facts(platform)
+	if !ok {
+		return facts.Facts{}
+	}
 	lines := make([]string, len(d.Lines))
 	for i, line := range d.Lines {
 		lines[i] = line.Text
 	}
-	f, _ := probe.Parse(lines)
+	outputs := make([]string, len(probe.Commands))
+	outputs[0] = strings.Join(lines, "\n")
+	f, _ := probe.Parse(outputs)
 	return f
 }
 

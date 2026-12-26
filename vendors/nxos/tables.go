@@ -3,10 +3,11 @@ package nxos
 import (
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/gatework/netops/parse"
+	nxparse "github.com/gatework/netparse/nxos"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -102,7 +103,7 @@ func decodeErrDisabled(doc *clidoc.Doc, st *state) {
 				continue
 			}
 			i := port(st, cells[0])
-			i.Oper, i.DownCause = swtele.StateDown, swtele.CauseErrDisabled
+			clidoc.CiscoPortStatus(i, "err-disabled")
 		default:
 			continue
 		}
@@ -221,40 +222,30 @@ func columnSections(doc *clidoc.Doc, cell func(col, port, value string)) {
 	}
 }
 
-var (
-	pcLegend = regexp.MustCompile(`^(?:Flags:|\s+[A-Za-z] - |\s+Channel\s*$|Group Port-)`)
-	pcRow    = regexp.MustCompile(`^(\d+)\s+(Po\d+)\((\w+)\)\s+(\S+)\s+(\S+)\s*(.*)$`)
-	pcMember = regexp.MustCompile(`(\S+?)\((\w+)\)`)
-)
-
 func decodePortChannel(doc *clidoc.Doc, st *state) {
-	var cur *swtele.Aggregate
-	for _, l := range doc.Lines {
-		text := l.Text
-		switch {
-		case blank(text), clidoc.Rule(text), pcLegend.MatchString(text):
-		case pcRow.MatchString(text):
-			m := pcRow.FindStringSubmatch(text)
-			a := swtele.Aggregate{Name: longName(m[2]), Mode: swtele.AggStatic}
-			if m[5] == "LACP" {
-				a.Mode = swtele.AggLACP
-			}
-			port(st, a.Name).Kind = swtele.KindAggregate
-			st.dev.Aggregates = append(st.dev.Aggregates, a)
-			cur = &st.dev.Aggregates[len(st.dev.Aggregates)-1]
-			members(cur, m[6])
-		case cur != nil && strings.HasPrefix(text, " ") && pcMember.MatchString(text):
-			members(cur, text)
-		default:
-			continue
-		}
-		doc.Mark(l)
+	summary := nxparse.DecodePortChannels(slices.Values(doc.Lines))
+	invalid := make(map[int]bool, len(summary.IssueLines))
+	for _, line := range summary.IssueLines {
+		invalid[line] = true
 	}
-}
-
-func members(a *swtele.Aggregate, text string) {
-	for _, m := range pcMember.FindAllStringSubmatch(text, -1) {
-		a.Members = append(a.Members, swtele.AggMember{Port: longName(m[1]), Status: m[2], Selected: m[2] == "P"})
+	for _, l := range doc.Lines {
+		if !invalid[l.Number] {
+			doc.Mark(l)
+		}
+	}
+	if !summary.Header {
+		doc.Issue("missing_port_channel_header", nil)
+	}
+	for _, g := range summary.Groups {
+		a := swtele.Aggregate{Name: longName(g.Name), Mode: swtele.AggStatic}
+		if g.Protocol == "LACP" {
+			a.Mode = swtele.AggLACP
+		}
+		for _, m := range g.Members {
+			a.Members = append(a.Members, swtele.AggMember{Port: longName(m.Name), Status: m.Flag, Selected: m.Flag == "P"})
+		}
+		port(st, a.Name).Kind = swtele.KindAggregate
+		st.dev.Aggregates = append(st.dev.Aggregates, a)
 	}
 }
 
@@ -375,49 +366,6 @@ func decodeBGPSection(doc *clidoc.Doc, st *state, lines []parse.Line) {
 			doc.Issue(clidoc.IssueMismatch, &lines[0])
 		}
 	}
-}
-
-var (
-	arpLegend = regexp.MustCompile(`^(?:Flags:|\s+[*+#D] - |\s+(?:CP|PS|RO) - |IP ARP Table|Total number of entries)`)
-	arpHead   = regexp.MustCompile(`^Address\s+Age\s+MAC Address\s+Interface`)
-	arpRow    = regexp.MustCompile(`^(\d+\.\d+\.\d+\.\d+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$`)
-)
-
-func decodeARP(doc *clidoc.Doc, st *state) {
-	for _, l := range doc.Lines {
-		text := l.Text
-		switch {
-		case blank(text), arpLegend.MatchString(text), arpHead.MatchString(text):
-		case arpRow.MatchString(text):
-			m := arpRow.FindStringSubmatch(text)
-			e := swtele.ARPEntry{Interface: longName(m[4]), Kind: strings.TrimSpace(m[5])}
-			e.IP, _ = netip.ParseAddr(m[1])
-			if mac, err := swtele.ParseMAC(m[3]); err == nil {
-				e.MAC = mac
-			} else {
-				e.Incomplete = true
-			}
-			e.Age = arpAge(m[2])
-			if id, ok := strings.CutPrefix(e.Interface, "Vlan"); ok {
-				e.VLAN = clidoc.Int(id).Or(0)
-			}
-			st.dev.L3.ARP = append(st.dev.L3.ARP, e)
-		default:
-			continue
-		}
-		doc.Mark(l)
-	}
-}
-
-// arpAge parses "00:02:50" or the fractional seconds some releases print.
-func arpAge(s string) swtele.Opt[time.Duration] {
-	if strings.Contains(s, ":") {
-		return clidoc.Duration(s)
-	}
-	if f := clidoc.Float(s); f.OK {
-		return swtele.Some(time.Duration(f.V * float64(time.Second)))
-	}
-	return swtele.Opt[time.Duration]{}
 }
 
 var (

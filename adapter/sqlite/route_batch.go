@@ -13,7 +13,7 @@ import (
 
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/ledger"
 )
 
@@ -43,11 +43,8 @@ func LoadRouteBatch(ctx context.Context, root string, p BatchPoint, destination 
 
 func readRouteBatch(ctx context.Context, tx *sql.Tx, p BatchPoint, target netip.Prefix, vrf string, sel *ledger.Selection) (*ledger.Ledger, ledger.Manifest, error) {
 	var m ledger.Manifest
-	found, err := hasTable(ctx, tx, "hist_route_model")
+	found, err := checkHistorySchema(ctx, tx)
 	if err != nil || !found {
-		return nil, m, err
-	}
-	if _, err := schemaVersion(ctx, tx); err != nil {
 		return nil, m, err
 	}
 	var at int64
@@ -65,7 +62,6 @@ func readRouteBatch(ctx context.Context, tx *sql.Tx, p BatchPoint, target netip.
 	if p.At.IsZero() {
 		p.At = stamp(at)
 	}
-	p.legacy = true
 	m, err = archivedManifest(ctx, tx, p)
 	if err != nil {
 		return nil, m, err
@@ -219,7 +215,7 @@ func (r *routeReplay) loadAddresses(ctx context.Context, tx *sql.Tx, batch strin
 	if len(needles) == 0 {
 		return nil
 	}
-	return targetedAddresses(ctx, tx, batch, needles, len(r.devices), func(x workflow.AddressEvidence) {
+	return targetedAddresses(ctx, tx, batch, needles, len(r.devices), func(x history.AddressEvidence) {
 		d := r.byHost[x.Mgmt]
 		if d == nil {
 			return

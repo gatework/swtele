@@ -63,3 +63,33 @@ func TestRoutePathAttributesValidateOptionalSources(t *testing.T) {
 		t.Fatal("multicast reporting source")
 	}
 }
+
+func TestForwardingObservedSource(t *testing.T) {
+	t.Parallel()
+	prefix := netip.MustParsePrefix("192.0.2.0/24")
+	rib := swtele.ForwardingEntry{Prefix: prefix, Selected: swtele.Some(false)}
+	fib := swtele.ForwardingEntry{Prefix: prefix, Installed: swtele.Some(false)}
+	for _, tc := range []struct {
+		name, source string
+		entries      []swtele.ForwardingEntry
+		valid        bool
+	}{
+		{"empty FIB", "fib", []swtele.ForwardingEntry{}, true},
+		{"empty RIB", "rib", []swtele.ForwardingEntry{}, true},
+		{"unknown source", "other", []swtele.ForwardingEntry{}, false},
+		{"FIB with selection only", "fib", []swtele.ForwardingEntry{rib}, false},
+		{"RIB with installation", "rib", []swtele.ForwardingEntry{fib}, false},
+		{"legacy inferred", "", []swtele.ForwardingEntry{fib}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tab := swtele.ForwardingTable{
+				Family: "ipv4", ObservedAt: time.Unix(10, 0), Coverage: evidence.StatusComplete,
+				ObservedSource: tc.source, Entries: tc.entries,
+			}
+			if err := checkForwarding([]swtele.ForwardingTable{tab}); (err == nil) != tc.valid {
+				t.Fatalf("valid=%v, err=%v", tc.valid, err)
+			}
+		})
+	}
+}

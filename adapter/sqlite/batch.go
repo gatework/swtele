@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/netip"
 	"time"
@@ -19,7 +18,7 @@ type BatchPoint struct {
 	ID            string
 	At            time.Time
 	Detail        bool
-	legacy        bool
+	Digest        evidence.Digest
 	frozenSources bool
 }
 
@@ -31,46 +30,13 @@ func (p BatchPoint) Newer(old BatchPoint) bool {
 // BatchAt includes expired metadata so that callers never substitute an older view.
 func BatchAt(ctx context.Context, root string, cutoff time.Time) (BatchPoint, error) {
 	var best BatchPoint
-	err := Read(ctx, root, func(db *sql.DB) error {
+	err := ReadHistory(ctx, root, func(h *History) error {
 		best = BatchPoint{}
-		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-		if err != nil {
-			return fmt.Errorf("sqlite: begin batch search: %w", err)
+		p, ok, err := h.SelectBatch(ctx, "", cutoff)
+		if err == nil && ok {
+			best = BatchPoint{ID: p.Batch, At: p.At, Detail: p.Detail}
 		}
-		defer func() { _ = tx.Rollback() }()
-		for _, table := range []string{"ledger_history", "hist_batch"} {
-			exists, err := hasTable(ctx, tx, table)
-			if err != nil {
-				return err
-			}
-			if !exists {
-				continue
-			}
-			q := "SELECT batch,at,1 FROM ledger_history"
-			legacy := table == "hist_batch"
-			if legacy {
-				q = "SELECT batch,at,detail FROM hist_batch"
-			}
-			var args []any
-			if !cutoff.IsZero() {
-				q += " WHERE at<=?"
-				args = append(args, cutoff.UnixNano())
-			}
-			var p BatchPoint
-			var at int64
-			err = tx.QueryRowContext(ctx, q+" ORDER BY at DESC,batch DESC LIMIT 1", args...).Scan(&p.ID, &at, &p.Detail)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("sqlite: select historical batch: %w", err)
-			}
-			p.At, p.legacy = time.Unix(0, at).UTC(), legacy
-			if p.Newer(best) || p.ID == best.ID && p.At.Equal(best.At) && legacy {
-				best = p
-			}
-		}
-		return nil
+		return err
 	})
 	return best, err
 }
@@ -82,7 +48,7 @@ func LoadBatch(ctx context.Context, root string, p BatchPoint) (*ledger.Ledger, 
 
 // LoadAddressBatch opens the normalized archive for a path query.
 func LoadAddressBatch(ctx context.Context, root string, batch string, at time.Time, targets []string) (*ledger.Ledger, ledger.Manifest, error) {
-	return loadBatch(ctx, root, BatchPoint{ID: batch, At: at, Detail: true, legacy: true}, targets)
+	return loadBatch(ctx, root, BatchPoint{ID: batch, At: at, Detail: true}, targets)
 }
 
 func loadBatch(ctx context.Context, root string, p BatchPoint, targets []string) (*ledger.Ledger, ledger.Manifest, error) {
@@ -91,9 +57,9 @@ func loadBatch(ctx context.Context, root string, p BatchPoint, targets []string)
 	if !p.Detail {
 		return nil, m, fmt.Errorf("%w: detailed history expired for %s", ledger.ErrNoBatch, p.ID)
 	}
-	err := Read(ctx, root, func(db *sql.DB) error {
+	err := ReadHistory(ctx, root, func(h *History) error {
 		l, m = nil, ledger.Manifest{}
-		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		tx, err := h.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
 			return fmt.Errorf("sqlite: open batch replay: %w", err)
 		}
@@ -102,31 +68,9 @@ func loadBatch(ctx context.Context, root string, p BatchPoint, targets []string)
 		if err != nil {
 			return err
 		}
-		devs, err := replayModels(ctx, tx, p)
+		devices, counts, err := replayDevices(ctx, tx, m, targets)
 		if err != nil {
 			return err
-		}
-		if len(devs) != len(m.Devices) {
-			return errors.New("sqlite: incomplete archived member set")
-		}
-		for _, h := range m.Devices {
-			if devs[h] == nil {
-				return fmt.Errorf("sqlite: missing archived member %s", h)
-			}
-		}
-		var counts map[string]map[string]int
-		if p.legacy {
-			counts, err = loadAddressTables(ctx, tx, p.ID, devs, targets)
-			if err != nil {
-				return err
-			}
-		}
-		devices := make([]*swtele.Device, 0, len(devs))
-		for _, h := range m.Devices {
-			if err := m.VerifyForwarding(devs[h]); err != nil {
-				return err
-			}
-			devices = append(devices, devs[h])
 		}
 		if counts != nil {
 			l = ledger.NewAddressView(m.Batch, m.At, devices, counts)
@@ -142,60 +86,124 @@ func loadBatch(ctx context.Context, root string, p BatchPoint, targets []string)
 }
 
 func archivedManifest(ctx context.Context, tx *sql.Tx, p BatchPoint) (ledger.Manifest, error) {
-	q := "SELECT manifest,receipts FROM ledger_history WHERE batch=?"
-	if p.legacy {
-		q = "SELECT manifest,receipts FROM hist_batch WHERE detail=1 AND batch=?"
+	body, receipts, detail, err := publication(ctx, tx, p)
+	if err != nil {
+		return ledger.Manifest{}, err
 	}
-	var b, rc []byte
-	if err := tx.QueryRowContext(ctx, q, p.ID).Scan(&b, &rc); err != nil {
-		return ledger.Manifest{}, fmt.Errorf("sqlite: read batch: %w", err)
+	if !detail {
+		return ledger.Manifest{}, fmt.Errorf("%w: detailed history expired for %s", ledger.ErrNoBatch, p.ID)
 	}
+	return decodeArchivedManifest(p, body, receipts)
+}
+
+func decodeArchivedManifest(p BatchPoint, body, receipts []byte) (ledger.Manifest, error) {
 	var m ledger.Manifest
-	if err := json.Unmarshal(b, &m); err != nil {
+	if err := json.Unmarshal(body, &m); err != nil {
 		return ledger.Manifest{}, fmt.Errorf("sqlite: decode archived manifest: %w", err)
 	}
-	if m.Batch != p.ID || !m.At.Equal(p.At) {
-		return ledger.Manifest{}, errors.New("sqlite: archival manifest identity mismatch")
+	if m.Schema != swtele.Schema {
+		return ledger.Manifest{}, fmt.Errorf("sqlite: batch %s schema %d: %w", p.ID, m.Schema, ledger.ErrRebuildRequired)
 	}
-	if len(rc) > 0 {
-		if err := json.Unmarshal(rc, &m.Receipts); err != nil {
+	if m.Batch != p.ID || !m.At.Equal(p.At) {
+		return ledger.Manifest{}, fmt.Errorf("%w: %s", ErrBatchConflict, p.ID)
+	}
+	if len(receipts) > 0 {
+		if err := json.Unmarshal(receipts, &m.Receipts); err != nil {
 			return ledger.Manifest{}, fmt.Errorf("sqlite: decode archived receipts: %w", err)
 		}
 	}
 	return m, nil
 }
 
-func replayModels(ctx context.Context, tx *sql.Tx, p BatchPoint) (map[string]*swtele.Device, error) {
-	q := "SELECT m.host,d.digest,d.payload FROM ledger_member m JOIN ledger_model d USING(digest) WHERE batch=?"
-	if p.legacy {
-		q = "SELECT m.host,d.id,d.model FROM hist_member m JOIN hist_device d ON d.id=m.device WHERE batch=?"
+// A target query deliberately restores only a subset of ARP and FDB rows.
+// A nil cardinality index means a complete replay, including the fallback
+// when a targeted query cannot establish port cardinalities.
+func replayDevices(ctx context.Context, tx *sql.Tx, m ledger.Manifest, targets []string) ([]*swtele.Device, map[string]map[string]int, error) {
+	devs, err := replayModels(ctx, tx, m)
+	if err != nil {
+		return nil, nil, err
 	}
-	rows, err := tx.QueryContext(ctx, q, p.ID)
+	counts, err := loadAddressTables(ctx, tx, m.Batch, devs, targets)
+	if err != nil {
+		return nil, nil, err
+	}
+	devices := make([]*swtele.Device, 0, len(devs))
+	for _, host := range m.Devices {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, storageError("verify replay", err)
+		}
+		d := devs[host]
+		if counts == nil {
+			b, err := ledger.MarshalDevice(d)
+			if err != nil {
+				return nil, nil, err
+			}
+			if evidence.DigestOf(b) != m.DeviceDigests[host] {
+				return nil, nil, fmt.Errorf("%w: device %s in %s", ErrBatchConflict, host, m.Batch)
+			}
+		}
+		devices = append(devices, d)
+	}
+	return devices, counts, nil
+}
+
+const memberSources = ` FROM hist_member m JOIN hist_device d ON d.id=m.device
+	JOIN hist_table a ON a.id=m.arp AND a.host=m.host AND a.dimension=?
+	JOIN hist_table f ON f.id=m.fdb AND f.host=m.host AND f.dimension=? AND f.device_id=a.device_id
+	WHERE m.batch=?`
+
+type tableMetadata struct {
+	sampled  sql.NullInt64
+	coverage evidence.Status
+}
+
+func (t tableMetadata) matches(d *swtele.Device, dim evidence.Dimension) bool {
+	at := d.CollectedAt(dim)
+	return t.coverage == d.Coverage.Status(dim) && t.sampled.Valid == !at.IsZero() &&
+		(!t.sampled.Valid || t.sampled.Int64 == at.UnixNano())
+}
+
+func replayModels(ctx context.Context, tx *sql.Tx, m ledger.Manifest) (map[string]*swtele.Device, error) {
+	const q = `SELECT m.host,m.name,d.id,d.model,a.device_id,a.sampled,a.coverage,f.sampled,f.coverage` + memberSources
+	rows, err := tx.QueryContext(ctx, q, swtele.DimARP, swtele.DimMAC, m.Batch)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: archived models: %w", err)
 	}
 	defer rows.Close()
-	devs := map[string]*swtele.Device{}
+	devs := make(map[string]*swtele.Device, len(m.Devices))
 	for rows.Next() {
-		var host, digest string
+		var host, name, digest, id string
+		var arp, fdb tableMetadata
 		var b []byte
-		if err := rows.Scan(&host, &digest, &b); err != nil {
+		if err := rows.Scan(&host, &name, &digest, &b, &id, &arp.sampled, &arp.coverage, &fdb.sampled, &fdb.coverage); err != nil {
 			return nil, fmt.Errorf("sqlite: read model: %w", err)
 		}
 		if string(evidence.DigestOf(b)) != digest {
-			return nil, errors.New("sqlite: archived model digest mismatch")
+			return nil, fmt.Errorf("%w: archived model digest for %s", ErrBatchConflict, host)
 		}
 		var d swtele.Device
 		if err := json.Unmarshal(b, &d); err != nil {
 			return nil, fmt.Errorf("sqlite: decode model: %w", err)
 		}
-		if host != d.Identity.Mgmt.String() {
-			return nil, errors.New("sqlite: archived model identity mismatch")
+		if host != d.Identity.Mgmt.String() || name != d.Name() || id != d.Identity.Normalize().ID ||
+			!arp.matches(&d, swtele.DimARP) || !fdb.matches(&d, swtele.DimMAC) {
+			return nil, fmt.Errorf("%w: archived member metadata for %s", ErrBatchConflict, host)
+		}
+		if err := verifyModel(m, &d); err != nil {
+			return nil, err
 		}
 		devs[host] = &d
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("sqlite: iterate archived models: %w", err)
+	}
+	if len(devs) != len(m.Devices) {
+		return nil, fmt.Errorf("%w: incomplete members of %s", ErrBatchConflict, m.Batch)
+	}
+	for _, host := range m.Devices {
+		if devs[host] == nil {
+			return nil, fmt.Errorf("%w: missing member %s in %s", ErrBatchConflict, host, m.Batch)
+		}
 	}
 	return devs, nil
 }

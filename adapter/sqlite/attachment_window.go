@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"time"
 
@@ -28,6 +29,9 @@ func (h *History) WindowAttachmentsWithFiles(ctx context.Context, ip, mac string
 	if len(pending) == 0 && len(files) == 0 {
 		return h.attachments(ctx, ip, mac, from, to)
 	}
+	if len(pending) > 0 && replay == nil {
+		return nil, errors.New("sqlite: pending endpoint observations require replay")
+	}
 	lo, hi := bounds(from, to)
 	stored, err := scanRows(ctx, h.db, func(row *sql.Rows) (PublishedSighting, error) {
 		var s PublishedSighting
@@ -48,7 +52,14 @@ func (h *History) WindowAttachmentsWithFiles(ctx context.Context, ip, mac string
 	for _, p := range pending {
 		repairing[p.ID] = p
 	}
-	result := slices.Clone(files)
+	selected := func(s locate.Sighting) bool {
+		at := s.ObservedAt.UnixNano()
+		return at >= lo && at < hi && (ip == "" || s.IP.String() == ip) && (mac == "" || s.MAC.String() == mac)
+	}
+	result, err := h.pendingSightings(ctx, files, selected)
+	if err != nil {
+		return nil, err
+	}
 	for _, row := range stored {
 		// The persistent repair also preserves frozen cross-domain evidence.
 		if p, pending := repairing[row.Batch]; !pending || p.keepFrozenAttachment(row.Sighting) {
@@ -61,13 +72,36 @@ func (h *History) WindowAttachmentsWithFiles(ctx context.Context, ip, mac string
 			return nil, err
 		}
 		for _, s := range obs {
-			at := s.ObservedAt.UnixNano()
-			if at >= lo && at < hi && (ip == "" || s.IP.Unmap().String() == ip) && (mac == "" || s.MAC.String() == mac) {
+			s.IP = s.IP.Unmap()
+			if selected(s) {
 				result = append(result, PublishedSighting{Sighting: s, Batch: p.ID, Published: p.At})
 			}
 		}
 	}
 	return OrderedAttachments(result), nil
+}
+
+// A file list can predate a concurrent backfill or prune. Once a checkpoint
+// exists the indexed rows (including their absence after expiry) take priority.
+func (h *History) pendingSightings(ctx context.Context, files []PublishedSighting, selected func(locate.Sighting) bool) ([]PublishedSighting, error) {
+	var ids []string
+	for _, r := range files {
+		if len(ids) == 0 || ids[len(ids)-1] != r.Batch {
+			ids = append(ids, r.Batch)
+		}
+	}
+	indexed, err := h.indexedBatches(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	var pending []PublishedSighting
+	for _, r := range files {
+		r.Sighting.IP = r.Sighting.IP.Unmap()
+		if !indexed[r.Batch] && selected(r.Sighting) {
+			pending = append(pending, r)
+		}
+	}
+	return pending, nil
 }
 
 // Older publications without their external sources can still carry frozen attachments.
@@ -82,7 +116,7 @@ func OrderedAttachments(rows []PublishedSighting) []locate.Sighting {
 		return cmp.Or(a.ObservedAt.Compare(b.ObservedAt), cmp.Compare(a.IP.String(), b.IP.String()), cmp.Compare(a.MAC.String(), b.MAC.String()), cmp.Compare(a.Mgmt, b.Mgmt), cmp.Compare(a.Port, b.Port), cmp.Compare(a.Site, b.Site), cmp.Compare(a.VRF, b.VRF), cmp.Compare(a.VLAN, b.VLAN), cmp.Compare(a.DeviceID, b.DeviceID))
 	}
 	slices.SortStableFunc(rows, func(a, b PublishedSighting) int {
-		return cmp.Or(compareKey(a.Sighting, b.Sighting), a.Published.Compare(b.Published), cmp.Compare(a.Batch, b.Batch))
+		return cmp.Or(compareKey(a.Sighting, b.Sighting), cmp.Compare(a.Batch, b.Batch))
 	})
 	rows = slices.CompactFunc(rows, func(a, b PublishedSighting) bool { return compareKey(a.Sighting, b.Sighting) == 0 })
 	out := make([]locate.Sighting, 0, len(rows))
@@ -104,7 +138,7 @@ func (h *History) pendingAttachmentPoints(ctx context.Context) ([]BatchPoint, er
 		query += " AND " + pendingEndpointProjection
 	}
 	return scanRows(ctx, h.db, func(row *sql.Rows) (BatchPoint, error) {
-		p := BatchPoint{Detail: true, legacy: true}
+		p := BatchPoint{Detail: true}
 		var at int64
 		err := row.Scan(&p.ID, &at, &p.frozenSources)
 		p.At = stamp(at)

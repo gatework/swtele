@@ -76,11 +76,17 @@ func preserveExpiringAssets(ctx context.Context, tx *sql.Tx, cutoff int64) error
 		return err
 	}
 	for _, p := range points {
-		rows, err := legacyAssets(ctx, tx, p.batch, device.Selector{})
+		// This is the last opportunity to prove the original device before
+		// its supporting rows expire. Never freeze a substituted observation.
+		m, err := archivedManifest(ctx, tx, BatchPoint{ID: p.batch, At: stamp(p.at), Detail: true})
 		if err != nil {
 			return err
 		}
-		if err := saveAssetRows(ctx, tx, p.batch, p.at, rows); err != nil {
+		devices, _, err := replayDevices(ctx, tx, m, nil)
+		if err != nil {
+			return err
+		}
+		if err := recordAssetRows(ctx, tx, m, devices); err != nil {
 			return err
 		}
 	}
@@ -108,6 +114,9 @@ func ReadAssets(ctx context.Context, root, batch string, from, to time.Time, sel
 			return fmt.Errorf("sqlite: begin history read: %w", err)
 		}
 		defer func() { _ = tx.Rollback() }()
+		if _, err := checkHistorySchema(ctx, tx); err != nil {
+			return err
+		}
 		return readAssetTables(ctx, tx, batch, from, to, sel, known, &rows)
 	})
 	if err != nil {

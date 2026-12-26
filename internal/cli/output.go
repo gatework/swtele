@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/report/render"
 	"github.com/gatework/netops/term"
 )
 
@@ -159,10 +160,10 @@ func (a *app) emit(o *outFlags, title string, t *report.Table, data any, notes .
 	case "json":
 		return a.writeQuery(data)
 	case "csv":
-		return report.CSV(a.out(), shown)
+		return render.CSV(a.out(), shown)
 	case "markdown", "md":
 		doc := report.Document{Title: title, Sections: []report.Section{{Title: title, Table: shown, Text: notes}}}
-		return report.Markdown(a.out(), doc)
+		return render.Markdown(a.out(), doc)
 	case "table", "text", "":
 		if len(t.Rows) == 0 {
 			fmt.Fprintln(a.out(), "没有符合条件的"+title)
@@ -316,14 +317,14 @@ func parseAge(s string) (time.Duration, error) {
 		return 0, nil
 	}
 	if d, ok := strings.CutSuffix(s, "d"); ok {
-		n, err := strconv.Atoi(d)
-		if err != nil {
+		n, err := strconv.ParseInt(d, 10, 64)
+		if err != nil || n < 0 || n > math.MaxInt64/int64(24*time.Hour) {
 			return 0, invalid("无效的时长 %q（例如 30d、12h）", s)
 		}
 		return time.Duration(n) * 24 * time.Hour, nil
 	}
 	v, err := time.ParseDuration(s)
-	if err != nil {
+	if err != nil || v < 0 {
 		return 0, invalid("无效的时长 %q（例如 30d、12h）", s)
 	}
 	return v, nil
@@ -335,14 +336,15 @@ func parseSpeed(s string) (uint64, error) {
 		return 0, nil
 	}
 	mult := map[byte]float64{'K': 1e3, 'M': 1e6, 'G': 1e9, 'T': 1e12}
-	u := strings.ToUpper(strings.TrimSuffix(strings.ToUpper(s), "B"))
-	m, ok := mult[u[len(u)-1]]
-	if !ok {
+	u := strings.TrimSuffix(strings.ToUpper(s), "B")
+	if len(u) < 2 {
 		return 0, invalid("无效的速率 %q（例如 1G、100M）", s)
 	}
 	v, err := strconv.ParseFloat(u[:len(u)-1], 64)
-	if err != nil {
+	bps := v * mult[u[len(u)-1]]
+	// Reject unknown units, non-finite values and out-of-range conversions.
+	if err != nil || !(bps >= 1 && bps < 1<<64) {
 		return 0, invalid("无效的速率 %q（例如 1G、100M）", s)
 	}
-	return uint64(v * m), nil
+	return uint64(bps), nil
 }

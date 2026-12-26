@@ -13,7 +13,10 @@ import (
 
 	ncbootstrap "github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport/ssh"
+	nbootstrap "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/store/recording"
 
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
@@ -22,6 +25,7 @@ import (
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/operator"
 	"github.com/gatework/netops/ops"
 	nsnap "github.com/gatework/netops/store/snapshot"
 
@@ -61,6 +65,7 @@ type collector struct {
 	workers    int
 	timeout    time.Duration
 	extra      bool
+	routePeers bool
 }
 
 var (
@@ -97,7 +102,12 @@ func newCollector(cfg Config, credentials credentialSource, devices *device.Inve
 		if err != nil {
 			return nil, err
 		}
-		d, err := ncbootstrap.SSH(ssh.Options{KnownHosts: cfg.SSH.KnownHosts, HostKeys: ssh.Policy(cfg.SSH.HostKeyPolicy), Jump: cfg.SSH.Jump, Legacy: cfg.SSH.Legacy, Timeout: duration(cfg.SSH.LoginTimeout, 30*time.Second)}, cfg.SSH.ConnectRetries, connector.Options{Credentials: credentials, Registry: registry,
+		root := (nbootstrap.Env{Home: env["HOME"], Environ: env}).DataRoot()
+		open, err := (recording.Target{Root: root}).Recorder(env)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrCollect, err)
+		}
+		d, err := ncbootstrap.SSH(ssh.Options{KnownHosts: cfg.SSH.KnownHosts, HostKeys: ssh.Policy(cfg.SSH.HostKeyPolicy), Jump: cfg.SSH.Jump, Legacy: cfg.SSH.Legacy, Timeout: duration(cfg.SSH.LoginTimeout, 30*time.Second)}, cfg.SSH.ConnectRetries, connector.Options{Credentials: credentials, Registry: registry, Recorder: terminal.RecordWith(open),
 			Port: cfg.SSH.Port, Timeout: duration(cfg.SSH.CommandTimeout, 5*time.Minute),
 		}, env)
 		if err != nil {
@@ -111,6 +121,9 @@ func newCollector(cfg Config, credentials credentialSource, devices *device.Inve
 
 // CanConnect is consulted by ops only for a device with stale evidence.
 func (c *collector) CanConnect(ctx context.Context, d device.Device) bool {
+	if allow := operator.DeviceAuthorization(ctx); allow != nil && !allow("swtele", d.Clone()) {
+		return false
+	}
 	cr, err := c.creds.Lookup(ctx, d)
 	return err == nil && cr.Valid()
 }
@@ -253,8 +266,12 @@ func (c *collector) collect(ctx context.Context, targets []device.Device, dims [
 	}
 	var mu sync.Mutex
 	current := make(map[netip.Addr]capture.Capture, len(ready))
+	var probes ops.Probes = c
+	if c.routePeers {
+		probes = routePeerProbes{Probes: c, extra: c.extra}
+	}
 	rep, err := ops.Collect(ctx, ops.CollectRequest{
-		Devices: ready, Dimensions: dims, Probes: c, Dialer: c, RequireIdentity: true, Events: collectionEvents(events, len(ready)),
+		Devices: ready, Dimensions: dims, Probes: probes, Dialer: c, RequireIdentity: true, Events: collectionEvents(events, len(ready)),
 		OnReceipt: func(rc cache.Receipt) {
 			// The rolling cache was updated; the ledger has its own commit point.
 			rc.Stored = false

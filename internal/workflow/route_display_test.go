@@ -129,7 +129,7 @@ func TestRouteDisplayVerifiesVendorFieldsWithoutChangingTheDecision(t *testing.T
 			v := &View{Ledger: ledger.New("test", at, []*swtele.Device{frozen}), Manifest: ledger.Manifest{Batch: "test", Source: "snapshot"}}
 			switch name {
 			case "whole input":
-				digest, err := captureDigest(src.capture)
+				digest, err := ledger.InputDigest(src.capture)
 				if err != nil {
 					t.Fatal(err)
 				}

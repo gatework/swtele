@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	op "github.com/gatework/netops/operator"
+	"github.com/gatework/netops/operator/replay"
 	domain "github.com/gatework/swtele/internal/cli"
 )
 
@@ -39,6 +40,8 @@ func operations(s scope) []op.Operation {
 		declareResult(&items[i])
 		configure(s, &items[i])
 	}
+	items = append(items, replay.Operations(items, "swtele", s.environment, s.bound)...)
+	items = append(items, modelOperation(s))
 	if s.bound {
 		return managedAccess(items)
 	}
@@ -67,7 +70,7 @@ func configure(s scope, item *op.Operation) {
 		}
 		args := maps.Clone(in)
 		call := invocation{scope: s}
-		defer call.files.Close()
+		defer func() { call.files.Close() }()
 		if err := call.prepare(ctx, id, args); err != nil {
 			return invalid(id), ctx.Err()
 		}

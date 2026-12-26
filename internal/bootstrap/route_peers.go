@@ -25,55 +25,23 @@ func (r *Resources) RouteCollectionApp() *workflow.App {
 		return r.App
 	}
 	app := *r.App
-	app.Refresher = r.runtime.withRoutePeers()
+	online := *r.runtime
+	online.routePeers = true
+	app.Refresher = &online
 	return &app
 }
 
-func (c *collector) withRoutePeers() *collector {
-	online := *c
-	online.liveDialer = func() (ops.Dialer, error) {
-		dialer, err := c.liveDialer()
-		if err != nil {
-			return nil, err
-		}
-		return routePeerDialer{dialer, c.extra}, nil
-	}
-	return &online
-}
-
-type routePeerDialer struct {
-	ops.Dialer
+// Route peers are a second stage of the same authorized session. Neither a
+// stale nor a failed optional table invalidates the required forwarding reads.
+type routePeerProbes struct {
+	ops.Probes
 	extra bool
 }
 
-func (d routePeerDialer) Open(ctx context.Context, id device.Device, fn func(context.Context, ops.Session) error) (error, error) {
-	commands := vendors.CommandsFor(id.Platform, routePeerDimensions, d.extra)
-	if len(commands) == 0 {
-		return d.Dialer.Open(ctx, id, fn)
-	}
-	return d.Dialer.Open(ctx, id, func(ctx context.Context, s ops.Session) error {
-		return fn(ctx, routePeerSession{s, commands})
-	})
-}
+var _ ops.OptionalProbes = routePeerProbes{}
 
-type routePeerSession struct {
-	ops.Session
-	peers []string
-}
-
-// The required commands run first. An unavailable peer command may leave
-// the peer observation partial, while the successful routing table stays usable.
-func (s routePeerSession) Collect(ctx context.Context, required []string) (capture.Capture, error) {
-	c, err := s.Session.Collect(ctx, required)
-	if err != nil || c.Empty() {
-		return c, err
-	}
-	if err := ctx.Err(); err != nil {
-		return c, err
-	}
-	optional, _ := s.Session.Collect(ctx, s.peers)
-	c.Outputs = append(c.Outputs, optional.Outputs...)
-	return c, ctx.Err()
+func (p routePeerProbes) OptionalCommands(d device.Device) []string {
+	return vendors.CommandsFor(d.Platform, routePeerDimensions, p.extra)
 }
 
 // Only projected, inventory-scoped cache stores may supplement a route read.

@@ -6,12 +6,12 @@ import (
 	"errors"
 	"time"
 
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
 )
 
 // Counts returns the current number of retained rows for each history class.
-func (h *History) Counts(ctx context.Context) (workflow.PruneResult, error) {
-	var out workflow.PruneResult
+func (h *History) Counts(ctx context.Context) (history.PruneResult, error) {
+	var out history.PruneResult
 	err := h.db.QueryRowContext(ctx, `SELECT
 		(SELECT count(*) FROM hist_batch WHERE detail=1), (SELECT count(*) FROM hist_sample),
 		(SELECT count(*) FROM hist_day), (SELECT count(*) FROM hist_change),
@@ -22,10 +22,10 @@ func (h *History) Counts(ctx context.Context) (workflow.PruneResult, error) {
 
 // Prune applies independent retention to the four storage classes. A compact
 // publication checkpoint survives detail expiry so backfill stays idempotent.
-func (h *History) Prune(ctx context.Context, now time.Time, p workflow.Retention, preview bool) (workflow.PruneResult, error) {
-	var out workflow.PruneResult
-	if p == (workflow.Retention{}) {
-		p = workflow.DefaultRetention()
+func (h *History) Prune(ctx context.Context, now time.Time, p history.Retention, preview bool) (history.PruneResult, error) {
+	var out history.PruneResult
+	if p == (history.Retention{}) {
+		p = history.DefaultRetention()
 	}
 	if p.DetailDays < 1 || p.SampleDays < 1 || p.DailyDays < p.SampleDays || p.EndpointDays < 1 {
 		return out, errors.New("sqlite: invalid history retention")
@@ -60,9 +60,6 @@ func (h *History) Prune(ctx context.Context, now time.Time, p workflow.Retention
 			if err := expireDetails(ctx, tx, detail); err != nil {
 				return err
 			}
-		}
-		if err := pruneModels(ctx, tx, detail); err != nil {
-			return err
 		}
 		if out.Daily > 0 {
 			if err := carryCounterBaseline(ctx, tx, daily); err != nil {
@@ -116,9 +113,7 @@ DELETE FROM hist_table WHERE NOT EXISTS(SELECT 1 FROM hist_member WHERE arp=hist
 func carryCounterBaseline(ctx context.Context, tx *sql.Tx, daily int64) error {
 	_, err := tx.ExecContext(ctx, `WITH boundary AS (
        SELECT metric,host,generation,port_key,min(day) AS first FROM hist_day WHERE day>=? GROUP BY metric,host,generation,port_key
-     ) UPDATE hist_day AS d SET carry=COALESCE((SELECT p.summary FROM hist_day p WHERE
-         p.metric=d.metric AND p.host=d.host AND p.generation=d.generation AND p.port_key=d.port_key AND p.day<d.day
-         ORDER BY p.day DESC LIMIT 1),d.carry)
+     ) UPDATE hist_day AS d SET carry=`+priorSummary+`
        WHERE (d.metric,d.host,d.generation,d.port_key,d.day) IN (SELECT * FROM boundary)`, daily)
 	return storageError("retain counter baseline", err)
 }

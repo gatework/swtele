@@ -6,67 +6,66 @@ import (
 	"database/sql"
 	_ "embed"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"maps"
 	"net/netip"
-	"slices"
 	"time"
 
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/locate"
-	"github.com/gatework/swtele/metrics"
 )
 
 //go:embed history_archive.sql
 var schema string
 
-const historySchemaVersion = 5
+const historySchemaVersion = 6
 
 // History shares the caller's database and does not close it.
 type History struct{ db *sql.DB }
 
-// NewHistory creates or verifies the schema in one transaction.
+// NewHistory installs the initial schema, leaving incompatible databases untouched.
 func NewHistory(ctx context.Context, db *sql.DB) (*History, error) {
 	h := &History{db: db}
-	var initialized bool
-	err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='history_schema' AND type='table')").Scan(&initialized)
-	if err != nil {
-		return nil, storageError("check history schema", err)
-	}
-	if initialized {
-		v, err := schemaVersion(ctx, db)
-		if err != nil {
-			return nil, err
-		}
-		if v == historySchemaVersion {
-			return h, h.ensureHistoryViews(ctx)
-		}
-	}
-	err = h.transaction(ctx, false, func(tx *sql.Tx) error {
+	if err := h.transaction(ctx, false, func(tx *sql.Tx) error {
 		return InstallArchiveSchema(ctx, tx)
-	})
-	if err != nil {
+	}); err != nil {
 		return nil, err
 	}
 	return h, h.ensureHistoryViews(ctx)
 }
 
-func schemaVersion(ctx context.Context, q interface {
+type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}) (int, error) {
-	var lo, hi int
-	if err := q.QueryRowContext(ctx, "SELECT min(version),max(version) FROM history_schema").Scan(&lo, &hi); err != nil {
-		return 0, storageError("read history schema version", err)
+}
+
+// Old histories lack the device generation and immutable batch digest. Neither
+// can be recovered reliably after detail expiry, so require an explicit rebuild.
+func checkHistorySchema(ctx context.Context, q rowQuerier) (bool, error) {
+	var versioned, batches, legacy bool
+	err := q.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='history_schema'),
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hist_batch'),
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_history')`).Scan(&versioned, &batches, &legacy)
+	if err != nil {
+		return false, storageError("check history schema", err)
 	}
-	if lo != hi || lo < 1 || hi > historySchemaVersion {
-		return 0, fmt.Errorf("unsupported history schema range %d-%d", lo, hi)
+	if legacy || versioned != batches {
+		return false, fmt.Errorf("sqlite: unversioned or incomplete history: %w", ledger.ErrRebuildRequired)
 	}
-	return lo, nil
+	if !versioned {
+		return false, nil
+	}
+	var n, version int
+	if err := q.QueryRowContext(ctx, "SELECT count(*),coalesce(min(version),0) FROM history_schema").Scan(&n, &version); err != nil {
+		return false, storageError("read history schema version", err)
+	}
+	if n != 1 || version != historySchemaVersion {
+		return true, fmt.Errorf("sqlite: history schema %d, require %d: %w", version, historySchemaVersion, ledger.ErrRebuildRequired)
+	}
+	return true, nil
 }
 
 // Has reports whether a published batch has already been projected, including
@@ -81,41 +80,29 @@ func (h *History) Has(ctx context.Context, batch string) (bool, error) {
 }
 
 // Put indexes one batch atomically. Replaying an indexed batch has no effect.
-func (h *History) Put(ctx context.Context, p workflow.ArchiveBatch) error {
+func (h *History) Put(ctx context.Context, p history.Projection) error {
+	m, err := verifiedManifest(ctx, p.Manifest, p.Ledger)
+	if err != nil {
+		return err
+	}
+	p.Manifest = m
 	return h.transaction(ctx, false, func(tx *sql.Tx) error {
-		m := p.View.Manifest
-		body, err := json.Marshal(m)
-		if err != nil {
-			return storageError("create batch", err)
-		}
-		receipts, err := json.Marshal(m.Receipts)
-		if err != nil {
-			return storageError("create batch", err)
-		}
-		res, err := tx.ExecContext(ctx, "INSERT INTO hist_batch VALUES(?,?,1,?,?) ON CONFLICT(batch) DO NOTHING", m.Batch, m.At.UnixNano(), body, receipts)
-		if err != nil {
-			return storageError("create batch", err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil || n == 0 {
-			return storageError("create batch", err)
-		}
-		if err := recordAssetRows(ctx, tx, m, p.View.Ledger.Devices()); err != nil {
+		created, err := createPublication(ctx, tx, m)
+		if err != nil || !created {
 			return err
 		}
-		inherited, err := inheritMembers(ctx, tx, m)
+		if err := recordAssetRows(ctx, tx, m, p.Ledger.Devices()); err != nil {
+			return err
+		}
+		inherited, err := inheritMembers(ctx, tx, m, p.Ledger)
 		if err != nil {
 			return err
 		}
-		if len(inherited) > 0 {
-			p.Snapshot.Devices = maps.Clone(p.Snapshot.Devices)
-			maps.DeleteFunc(p.Snapshot.Devices, func(host string, _ metrics.Device) bool { return inherited[host] })
-		}
-		for _, d := range p.View.Ledger.Devices() {
+		for _, d := range p.Ledger.Devices() {
 			if inherited[d.Identity.Mgmt.String()] {
 				continue
 			}
-			if err := writeDevice(ctx, tx, m.Batch, d, p.View.Ledger); err != nil {
+			if err := writeDevice(ctx, tx, m.Batch, d, p.Ledger); err != nil {
 				return err
 			}
 		}
@@ -131,11 +118,11 @@ type riskAssessment struct {
 	DeviceID string `json:"device_id,omitempty"`
 }
 
-func writeAnalysis(ctx context.Context, tx *sql.Tx, p workflow.ArchiveBatch) error {
-	m := p.View.Manifest
+func writeAnalysis(ctx context.Context, tx *sql.Tx, p history.Projection) error {
+	m := p.Manifest
 	for _, c := range p.Changes {
-		row := workflow.ArchivedChange{Change: c}
-		if d := p.View.Ledger.Device(c.Mgmt); d != nil {
+		row := history.ArchivedChange{Change: c}
+		if d := p.Ledger.Device(c.Mgmt); d != nil {
 			row.DeviceID = d.Identity.Normalize().ID
 		}
 		b, err := json.Marshal(row)
@@ -162,15 +149,13 @@ func writeAnalysis(ctx context.Context, tx *sql.Tx, p workflow.ArchiveBatch) err
 	return writeEndpoints(ctx, tx, m.Batch, p.Sightings)
 }
 
-// Bump this revision when the deterministic endpoint projection changes.
-const endpointRevision = 5
-
 const hasExternalSources = `coalesce(json_extract(CAST(b.manifest AS TEXT),'$.external_sha256'),'')<>''`
 
-// The schema-1 writer already included external and ambiguous attachments at
-// revision 3. The file-schema-3 writer used the same marker for wired-only rows.
-const pendingEndpointProjection = `NOT EXISTS (SELECT 1 FROM hist_endpoint_revision e WHERE e.batch=b.batch
-	AND (e.revision>=? OR (e.revision=4 AND NOT (` + hasExternalSources + `)) OR (e.revision=3 AND coalesce(json_extract(CAST(b.manifest AS TEXT),'$.schema'),0)<3)))`
+const endpointRevision = locate.EndpointRevision
+
+// Selection changed for wired observations too. Every earlier projection
+// with retained detail needs replay, even without external sources.
+const pendingEndpointProjection = `NOT EXISTS (SELECT 1 FROM hist_endpoint_revision e WHERE e.batch=b.batch AND e.revision>=?)`
 
 // PendingEndpoints lists repairable publications in sampling order.
 func (h *History) PendingEndpoints(ctx context.Context) ([]string, error) {
@@ -206,9 +191,7 @@ func writeEndpoints(ctx context.Context, tx *sql.Tx, batch string, rows []locate
 	// current owner. Historical cutoffs must see it from that publication.
 	const insert = `INSERT INTO hist_endpoint VALUES(?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT DO UPDATE SET batch=excluded.batch, payload=excluded.payload
-		WHERE (SELECT (incoming.at,incoming.batch)<(owner.at,owner.batch)
-			FROM hist_batch incoming, hist_batch owner
-			WHERE incoming.batch=excluded.batch AND owner.batch=hist_endpoint.batch)`
+		WHERE excluded.batch < hist_endpoint.batch`
 	for _, s := range rows {
 		s.IP = s.IP.Unmap()
 		b, err := json.Marshal(s)
@@ -223,15 +206,17 @@ func writeEndpoints(ctx context.Context, tx *sql.Tx, batch string, rows []locate
 	return storageError("mark endpoint revision", err)
 }
 
-func writeDevice(ctx context.Context, tx *sql.Tx, batch string, d *swtele.Device, l *ledger.Ledger) error {
-	host := d.Identity.Mgmt.String()
+func archiveModel(d *swtele.Device) (swtele.Device, []byte, error) {
 	base := *d
-	if base.System.ModelFrom == "neighbor" {
-		base.System.Model, base.System.ModelFrom = "", ""
-	}
 	base.L2.MACs = nil
 	base.L3.ARP = nil
-	b, err := json.Marshal(&base)
+	b, err := ledger.MarshalDevice(&base)
+	return base, b, err
+}
+
+func writeDevice(ctx context.Context, tx *sql.Tx, batch string, d *swtele.Device, l *ledger.Ledger) error {
+	host := d.Identity.Mgmt.String()
+	base, b, err := archiveModel(d)
 	if err != nil {
 		return storageError("insert device facts", err)
 	}
@@ -249,11 +234,11 @@ func writeDevice(ctx context.Context, tx *sql.Tx, batch string, d *swtele.Device
 			return err
 		}
 	}
-	arp, err := writeTable(ctx, tx, d, swtele.DimARP, d.L3.ARP, l)
+	arp, err := writeTable(ctx, tx, d, swtele.DimARP, l)
 	if err != nil {
 		return err
 	}
-	fdb, err := writeTable(ctx, tx, d, swtele.DimMAC, d.L2.MACs, l)
+	fdb, err := writeTable(ctx, tx, d, swtele.DimMAC, l)
 	if err != nil {
 		return err
 	}
@@ -261,14 +246,34 @@ func writeDevice(ctx context.Context, tx *sql.Tx, batch string, d *swtele.Device
 	return storageError("link batch device", err)
 }
 
-func writeTable(ctx context.Context, tx *sql.Tx, d *swtele.Device, dim evidence.Dimension, entries any, l *ledger.Ledger) (string, error) {
+func tableDigest(d *swtele.Device, dim evidence.Dimension) (string, error) {
+	// MarshalDevice omits both nil and empty address slices. They therefore
+	// need the same reference after a file round trip.
+	var entries any
+	if dim == swtele.DimARP && len(d.L3.ARP) > 0 {
+		entries = d.L3.ARP
+	}
+	if dim == swtele.DimMAC && len(d.L2.MACs) > 0 {
+		entries = d.L2.MACs
+	}
+	return addressDigest(swtele.ObservationKey(d.Identity), dim, d.CollectedAt(dim), d.Coverage.Status(dim), entries)
+}
+
+func addressDigest(key string, dim evidence.Dimension, at time.Time, coverage evidence.Status, entries any) (string, error) {
+	b, err := json.Marshal([]any{key, dim, at.UTC(), coverage, entries})
+	if err != nil {
+		return "", storageError("encode address table", err)
+	}
+	return string(evidence.DigestOf(b)), nil
+}
+
+func writeTable(ctx context.Context, tx *sql.Tx, d *swtele.Device, dim evidence.Dimension, l *ledger.Ledger) (string, error) {
 	host := d.Identity.Mgmt.String()
 	at, coverage := d.CollectedAt(dim), d.Coverage.Status(dim)
-	b, err := json.Marshal([]any{host, d.Identity.Normalize().ID, dim, at.UTC(), coverage, entries})
+	id, err := tableDigest(d, dim)
 	if err != nil {
-		return "", storageError("register address table", err)
+		return "", err
 	}
-	id := string(evidence.DigestOf(b))
 	res, err := tx.ExecContext(ctx, "INSERT INTO hist_table VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING", id, host, d.Identity.Normalize().ID, dim, nanos(at), coverage)
 	if err != nil {
 		return "", storageError("register address table", err)
@@ -304,7 +309,9 @@ func addr(a netip.Addr) any {
 	if !a.IsValid() {
 		return nil
 	}
-	return a.Unmap().String()
+	// The device digest includes the original IPv4-mapped spelling. Search
+	// both spellings at lookup time instead of changing the stored model.
+	return a.String()
 }
 func nanos(t time.Time) any {
 	if t.IsZero() {
@@ -350,10 +357,10 @@ func scanRows[T any](ctx context.Context, q querier, scan func(*sql.Rows) (T, er
 }
 
 // Batches lists indexed publications in ascending time order.
-func (h *History) Batches(ctx context.Context, from, to time.Time) ([]workflow.HistoricalBatch, error) {
+func (h *History) Batches(ctx context.Context, from, to time.Time) ([]history.Batch, error) {
 	lo, hi := bounds(from, to)
-	return scanRows(ctx, h.db, func(r *sql.Rows) (workflow.HistoricalBatch, error) {
-		var b workflow.HistoricalBatch
+	return scanRows(ctx, h.db, func(r *sql.Rows) (history.Batch, error) {
+		var b history.Batch
 		var at int64
 		err := r.Scan(&b.Batch, &at, &b.Detail)
 		b.At = stamp(at)
@@ -362,10 +369,10 @@ func (h *History) Batches(ctx context.Context, from, to time.Time) ([]workflow.H
 }
 
 // Risks returns findings and skipped outcomes as originally projected.
-func (h *History) Risks(ctx context.Context, from, to time.Time) ([]workflow.HistoricalRisk, error) {
+func (h *History) Risks(ctx context.Context, from, to time.Time) ([]history.Risk, error) {
 	lo, hi := bounds(from, to)
-	return scanRows(ctx, h.db, func(r *sql.Rows) (workflow.HistoricalRisk, error) {
-		var x workflow.HistoricalRisk
+	return scanRows(ctx, h.db, func(r *sql.Rows) (history.Risk, error) {
+		var x history.Risk
 		var b []byte
 		var at int64
 		var coverage []byte
@@ -384,10 +391,10 @@ func (h *History) Risks(ctx context.Context, from, to time.Time) ([]workflow.His
 }
 
 // Changes reports the stored, coverage-qualified comparisons.
-func (h *History) Changes(ctx context.Context, from, to time.Time) ([]workflow.HistoricalChange, error) {
+func (h *History) Changes(ctx context.Context, from, to time.Time) ([]history.Change, error) {
 	lo, hi := bounds(from, to)
-	return scanRows(ctx, h.db, func(r *sql.Rows) (workflow.HistoricalChange, error) {
-		var x workflow.HistoricalChange
+	return scanRows(ctx, h.db, func(r *sql.Rows) (history.Change, error) {
+		var x history.Change
 		var b []byte
 		var at int64
 		if err := r.Scan(&x.Batch, &x.Previous, &at, &b); err != nil {
@@ -421,68 +428,11 @@ func storageError(operation string, err error) error {
 	return fmt.Errorf("sqlite: %s: %w", operation, err)
 }
 
-// inheritMembers copies only references for unchanged devices. If the
-// parent's detail has expired, the file ledger can seed the entire batch.
-func inheritMembers(ctx context.Context, tx *sql.Tx, m ledger.Manifest) (map[string]bool, error) {
-	if m.Parent == "" || m.Refreshed == nil {
-		return map[string]bool{}, nil
-	}
-	var detail bool
-	err := tx.QueryRowContext(ctx, "SELECT detail FROM hist_batch WHERE batch=?", m.Parent).Scan(&detail)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && !detail {
-		return map[string]bool{}, nil
-	}
-	if err != nil {
-		return nil, storageError("look up inherited batch", err)
-	}
-	fresh := map[string]bool{}
-	for _, host := range m.Refreshed.Hosts {
-		fresh[host] = true
-	}
-	inherited := slices.DeleteFunc(slices.Clone(m.Devices), func(h string) bool { return fresh[h] })
-	hosts, err := json.Marshal(inherited)
-	if err != nil {
-		return nil, storageError("encode inherited membership", err)
-	}
-	r, err := tx.ExecContext(ctx, `INSERT INTO hist_member(batch,host,name,device,arp,fdb)
- SELECT ?,m.host,m.name,m.device,m.arp,m.fdb FROM json_each(?) j JOIN hist_member m ON m.host=j.value AND m.batch=?`, m.Batch, string(hosts), m.Parent)
-	if err != nil {
-		return nil, storageError("inherit version references", err)
-	}
-	n, err := r.RowsAffected()
-	if err != nil {
-		return nil, storageError("verify inherited membership", err)
-	}
-	if n != int64(len(inherited)) {
-		return nil, errors.New("sqlite: inherited device missing from indexed parent")
-	}
-	unchanged := make(map[string]bool, len(inherited))
-	for _, host := range inherited {
-		unchanged[host] = true
-	}
-	return unchanged, nil
-}
-
-// InstallArchiveSchema initializes or upgrades history in the caller's transaction.
+// InstallArchiveSchema initializes history in the caller's transaction.
 func InstallArchiveSchema(ctx context.Context, tx *sql.Tx) error {
-	var initialized bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='history_schema')").Scan(&initialized); err != nil {
-		return storageError("check history schema", err)
+	if installed, err := checkHistorySchema(ctx, tx); installed || err != nil {
+		return err
 	}
-	if initialized {
-		v, err := schemaVersion(ctx, tx)
-		if err != nil || v == historySchemaVersion {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, "UPDATE history_schema SET version=? WHERE version=?", historySchemaVersion, v); err != nil {
-			return storageError("migrate history schema", err)
-		}
-	}
-	if _, err := tx.ExecContext(ctx, schema); err != nil {
-		return storageError("initialize history schema", err)
-	}
-	if initialized {
-		return backfillRouteIndex(ctx, tx)
-	}
-	return nil
+	_, err := tx.ExecContext(ctx, schema)
+	return storageError("initialize history schema", err)
 }

@@ -60,7 +60,11 @@ func TestRefreshEventsCountOnlyScheduledSessions(t *testing.T) {
 			if err != nil || same != next || len(res.Fresh) != 1 || res.Batch != "" {
 				t.Fatalf("cache hit %+v: %v", res, err)
 			}
-			req.Devices = []*swtele.Device{next.Ledger.Device(ds[1].Identity.Mgmt.String())}
+			// A replacement platform cannot inherit an old observation after a failed refresh.
+			if kind == "unsupported platform" && next.Ledger.ByMgmt(ds[1].Identity.Mgmt) != nil {
+				t.Fatal("inherited a device from a different platform")
+			}
+			req.Devices = []*swtele.Device{ds[1]}
 			res, same, err = f.app.Refresh(t.Context(), next, req)
 			if !errors.Is(err, ErrCollect) || same != next || !slices.Equal(res.Failed, []string{ds[1].Identity.Mgmt.String()}) {
 				t.Fatalf("uncollectible target %+v: %v", res, err)

@@ -148,6 +148,10 @@ func (a *app) assessmentCoverage(cmd *cobra.Command, res []workflow.DeviceAssess
 			}
 			skipped++
 			for _, dim := range o.Missing {
+				if dim == check.DimRoutingPeers {
+					missing[string(swtele.DimBGP)], missing[string(swtele.DimOSPF)] = true, true
+					continue
+				}
 				missing[string(dim)] = true
 			}
 		}
@@ -280,15 +284,15 @@ func (a *app) findingsCmd(use, alias, short string, fixed []string, example stri
 			if err := f.validateRules(); err != nil {
 				return err
 			}
-			s, err := a.session(cmd, args, true)
-			if err != nil {
-				return err
-			}
 			floor, err := parseSeverity(f.severity)
 			if err != nil {
 				return err
 			}
 			threshold, err := parseSeverity(a.failOn)
+			if err != nil {
+				return err
+			}
+			s, err := a.session(cmd, args, true)
 			if err != nil {
 				return err
 			}

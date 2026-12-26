@@ -91,7 +91,7 @@ func decodeErrDisabled(doc *clidoc.Doc, st *state) {
 		case blank(l.Text), strings.HasPrefix(l.Text, "Port "):
 		case errRow.MatchString(l.Text):
 			i := port(st, errRow.FindStringSubmatch(l.Text)[1])
-			i.Oper, i.DownCause = swtele.StateDown, swtele.CauseErrDisabled
+			clidoc.CiscoPortStatus(i, "err-disabled")
 		default:
 			continue
 		}

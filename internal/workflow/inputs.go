@@ -3,56 +3,15 @@ package workflow
 import (
 	"cmp"
 	"context"
-	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/device"
-
 	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
-
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/ledger"
 )
-
-// captureDigest binds command order and metadata to the digest of each
-// raw answer. Only the final digest is written to a batch manifest.
-func captureDigest(c capture.Capture) (evidence.Digest, error) {
-	type answer struct {
-		capture.Output
-		Digest  evidence.Digest
-		Prompts *capture.Prompts `json:"recorded_prompts,omitempty"`
-	}
-	input := struct {
-		Host, Prompt string
-		DeviceKey    string `json:"device_key,omitempty"`
-		Answers      []answer
-	}{Host: c.Host.String(), Prompt: c.Prompt, DeviceKey: c.DeviceKey, Answers: make([]answer, 0, len(c.Outputs))}
-	for _, o := range c.Outputs {
-		o.RecordedAt = o.RecordedAt.UTC()
-		a := answer{Output: o, Digest: o.Digest()}
-		// A missing pair is stored as the output prompt on both sides.
-		if p := o.RecordedPrompts; p != nil && (p.Before != o.Prompt || p.After != o.Prompt) {
-			a.Prompts = p
-		}
-		input.Answers = append(input.Answers, a)
-	}
-	b, err := json.Marshal(input)
-	if err != nil {
-		return "", fmt.Errorf("workflow: fingerprint capture: %w", err)
-	}
-	return evidence.DigestOf(b), nil
-}
-
-// MatchesInput verifies the complete raw decoder input against a published batch.
-func MatchesInput(c capture.Capture, digest evidence.Digest) bool {
-	if !digest.Valid() {
-		return false
-	}
-	actual, err := captureDigest(c)
-	return err == nil && actual == digest
-}
 
 // onlineInput retains unattempted commands from the verified parent and
 // replaces every attempted command, including a failed one. Normalize
@@ -115,7 +74,7 @@ func (a *App) parentInput(ctx context.Context, old *swtele.Device, digest eviden
 		if err != nil || c.Empty() || c.Host != old.Identity.Mgmt {
 			continue
 		}
-		if got, err := captureDigest(c); err == nil && got == digest {
+		if ledger.MatchesInput(c, digest) {
 			return c, true
 		}
 	}
@@ -128,7 +87,7 @@ func (a *App) superseded(old *swtele.Device) bool {
 		return false
 	}
 	if current, ok := a.Inventory.ByAddr(old.Identity.Mgmt); ok {
-		return !old.SameInventoryDevice(current)
+		return !old.SameObservation(current)
 	}
 	if a.ManagedAddresses[old.Identity.Mgmt] {
 		return true

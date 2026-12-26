@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 	nsnap "github.com/gatework/netops/store/snapshot"
 )
@@ -74,10 +76,22 @@ func TestImportNumberingAndLegacyNames(t *testing.T) {
 	root := t.TempDir()
 	host := netip.MustParseAddr("192.0.2.1")
 	dir := filepath.Join(root, host.String())
-	if err := nsnap.WriteDir(t.Context(), dir, capture.Capture{Host: host, Outputs: []capture.Output{
-		{Command: "show", Raw: "first"}, {Command: "show", Raw: "second"}, {Command: "show", Raw: "third"},
-	}}); err != nil {
+	// Only unversioned imports can have sparse or arbitrary file names.
+	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
+	}
+	for i, body := range []string{"first", "second", "third"} {
+		stem := filepath.Join(dir, fmt.Sprintf("%02d-show", i+1))
+		metadata, err := json.Marshal(nsnap.Sidecar{Command: "show", Success: true, Bytes: len(body), SHA256: string(evidence.DigestString(body))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stem+".json", metadata, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stem+".txt", []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	src, err := Open(root)
 	if err != nil {

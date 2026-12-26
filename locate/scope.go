@@ -42,6 +42,9 @@ func matchesVRF(requested, observed string) bool {
 }
 
 func arpVRF(r ledger.ARPRef) string {
+	if r.Entry.VRF == "default" {
+		return ""
+	}
 	if r.Entry.VRF != "" {
 		return r.Entry.VRF
 	}

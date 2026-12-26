@@ -25,6 +25,7 @@ import (
 	"github.com/gatework/swtele/adapter/store"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
+	"github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/overlay"
 )
 
@@ -99,7 +100,7 @@ func TestObservationPublicationAndReplay(t *testing.T) {
 	r, src, latest := observationFixture(t)
 	archive := r.App.ArchivePublished
 	interrupted := errors.New("archive offline")
-	r.App.ArchivePublished = func(context.Context, *workflow.View) error { return interrupted }
+	r.App.ArchivePublished = func(context.Context, *workflow.View, []locate.Sighting) error { return interrupted }
 	out, err := r.App.Build(ctx, src, nil, device.Selector{}, ledger.Manifest{})
 	var committed *workflow.BatchCommittedError
 	if !errors.As(err, &committed) || !errors.Is(err, interrupted) || committed.Batch != out.Manifest.Batch {
@@ -118,6 +119,7 @@ func TestObservationPublicationAndReplay(t *testing.T) {
 	}
 	r.App.ArchivePublished = archive
 	r.Config.ObservationSkew = time.Hour
+	r.Config.TrunkLimit = 7
 	lookupObservation(t, r, m, false)
 	if _, err := r.BackfillHistory(ctx); err != nil {
 		t.Fatal(err)
@@ -127,7 +129,7 @@ func TestObservationPublicationAndReplay(t *testing.T) {
 	legacy.ExternalSources = nil
 	lookupObservation(t, r, legacy, true)
 	replay, err := r.App.Build(ctx, src, nil, device.Selector{}, ledger.Manifest{ReplayedFrom: m.Batch})
-	if err != nil || replay.Manifest.Batch == m.Batch || replay.Manifest.ExternalDigest != m.ExternalDigest || replay.Manifest.ObservationSkew != m.ObservationSkew {
+	if err != nil || replay.Manifest.Batch == m.Batch || replay.Manifest.ExternalDigest != m.ExternalDigest || replay.Manifest.ObservationSkew != m.ObservationSkew || replay.Manifest.TrunkLimit != m.TrunkLimit || m.TrunkLimit != 32 {
 		t.Fatalf("replay lost its source batch: %+v %v", replay, err)
 	}
 	lookupObservation(t, r, replay.Manifest, true)

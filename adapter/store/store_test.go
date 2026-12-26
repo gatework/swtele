@@ -274,7 +274,7 @@ func TestIndexedReadOpensOnlySelectedHostsAndDirectPeers(t *testing.T) {
 	}
 }
 
-func TestLegacyTrendIdentityFromManifest(t *testing.T) {
+func TestLegacyTrendRequiresRebuild(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	s, err := store.Open(root)
@@ -299,9 +299,8 @@ func TestLegacyTrendIdentityFromManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, selection := range []map[string]bool{nil, {host: true}} {
-		snap, err := reader.MetricsFor(t.Context(), m.Batch, selection)
-		if err != nil || snap.Devices[host].ID != "recorded-id" || snap.Devices[host].Name != "former" {
-			t.Fatalf("legacy metrics: %+v, %v", snap, err)
+		if _, err := reader.MetricsFor(t.Context(), m.Batch, selection); !errors.Is(err, ledger.ErrRebuildRequired) {
+			t.Fatalf("legacy metrics accepted for %v: %v", selection, err)
 		}
 	}
 	if b, err := os.ReadFile(path); err != nil || string(b) != legacy {

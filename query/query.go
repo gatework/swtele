@@ -51,7 +51,7 @@ func (c Context) prev(d *swtele.Device) *swtele.Device {
 		return nil
 	}
 	prev := c.Prev.ByMgmt(d.Identity.Mgmt)
-	if !prev.SameInventoryDevice(d.Identity) {
+	if !prev.SameObservation(d.Identity) {
 		return nil
 	}
 	return prev

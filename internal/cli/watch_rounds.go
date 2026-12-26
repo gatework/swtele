@@ -4,10 +4,45 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
+	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/job"
 )
+
+// The scheduler treats history failures as warnings. A completed CLI
+// receipt must also say whether that round was saved.
+type watchHistory struct {
+	job.History
+	err error
+}
+
+func (h *watchHistory) Record(ctx context.Context, run job.Run) error {
+	h.err = h.History.Record(ctx, run)
+	if h.err != nil {
+		h.err = failure.Wrap(failure.CodeStorage, "保存巡检回执", h.err)
+	}
+	return h.err
+}
+
+func (h *watchHistory) receipt(run job.Run) job.Run {
+	if h.err == nil {
+		return run
+	}
+	if run.Status == job.StatusSucceeded {
+		run.Status = job.StatusFailed
+	}
+	if !slices.Contains(run.Codes, failure.CodeStorage) {
+		run.Codes = append(slices.Clip(run.Codes), failure.CodeStorage)
+	}
+	if run.Summary != "" {
+		run.Summary += "，"
+	}
+	run.Summary += "巡检回执保存失败"
+	return run
+}
 
 type watchReport struct {
 	Rounds   int       `json:"rounds"`
@@ -17,34 +52,48 @@ type watchReport struct {
 
 // Run the same scheduled job immediately, then serially at its native schedule.
 // RunNow persists each receipt before proceeding to the next interval.
-func (a *app) watchRounds(ctx context.Context, count int, j job.Job, s *job.Scheduler) error {
-	var report watchReport
+func (a *app) watchRounds(ctx context.Context, count int, spec job.Spec, runNow func(context.Context) (job.Run, error)) (err error) {
+	report := watchReport{Receipts: []job.Run{}}
+	var firstFailure error
+	defer func() {
+		if report.Failed != 0 {
+			err = errors.Join(err, fmt.Errorf("巡检失败：%d/%d 轮", report.Failed, report.Rounds), firstFailure)
+		}
+		// A cancelled interval must not erase the receipts already returned by RunNow.
+		if a.json && report.Rounds > 0 {
+			err = errors.Join(err, a.invocation.WriteResult(report, nil))
+		}
+	}()
 	for report.Rounds < count {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		run := s.RunNow(ctx, j)
-		report.Receipts = append(report.Receipts, run)
+		run, cause := runNow(ctx)
+		// Keep the first failure inspectable without printing arbitrary
+		// collector text when the command eventually returns.
+		if cause != nil {
+			cause = collectionDiagnostic(failure.Wrap(failure.Primary(cause), "巡检", cause))
+		}
 		report.Rounds++
 		if run.Status == job.StatusFailed {
 			report.Failed++
+			if firstFailure == nil {
+				firstFailure = cause
+			}
 		}
-		if !a.json {
-			fmt.Fprintln(a.out(), run.Status, run.Summary)
+		if a.json {
+			report.Receipts = append(report.Receipts, run)
+		} else if _, err := fmt.Fprintln(ncli.CheckedWriter(a.out()), run.Status, run.Summary); err != nil {
+			return errors.Join(ctx.Err(), cause, fmt.Errorf("输出巡检结果：%w", err))
+		}
+		if run.Status == job.StatusCancelled {
+			return errors.Join(ctx.Err(), cause)
 		}
 		if report.Rounds < count {
-			if err := waitWatchSchedule(ctx, j.Spec); err != nil {
+			if err := waitWatchSchedule(ctx, spec); err != nil {
 				return err
 			}
 		}
-	}
-	if a.json {
-		if err := a.invocation.WriteResult(report, nil); err != nil {
-			return err
-		}
-	}
-	if report.Failed != 0 {
-		return fmt.Errorf("巡检失败：%d/%d 轮", report.Failed, report.Rounds)
 	}
 	return ctx.Err()
 }

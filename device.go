@@ -14,7 +14,7 @@ import (
 )
 
 // Schema is the storage version for device observations and their batch index.
-const Schema = 3
+const Schema = 4
 
 // Dimensions a device is observed in. Coverage records each one's status
 // so that analyses skip what was not observed instead of reporting a
@@ -107,6 +107,26 @@ func (d *Device) RunningVersion() string {
 		return d.System.Version
 	}
 	return ""
+}
+
+// ObservationKey identifies a stream of comparable samples across publications.
+// It includes the normalized inventory ID, management address, platform and view.
+func ObservationKey(id device.Device) string {
+	return cache.DeviceKey(id, id.Labels["view"])
+}
+
+// SameObservation reports whether this device can supply evidence for id.
+func (d *Device) SameObservation(id device.Device) bool {
+	if d == nil {
+		return false
+	}
+	// Exact matches are common when checking every dimension in a receipt.
+	// Avoid normalizing labels and hashing identical key inputs repeatedly.
+	a := &d.Identity
+	if a.ID == id.ID && a.Mgmt == id.Mgmt && a.Platform == id.Platform && a.Labels["view"] == id.Labels["view"] {
+		return true
+	}
+	return ObservationKey(*a) == ObservationKey(id)
 }
 
 // SameInventoryDevice reports whether an address and stable ID refer to this
@@ -231,7 +251,7 @@ func (d *Device) CollectedAt(dim evidence.Dimension) time.Time {
 // dim on the same inventory device, or zero when either time is unknown
 // or the newer batch reuses old data.
 func (d *Device) SampleInterval(previous *Device, dim evidence.Dimension) time.Duration {
-	if previous == nil || !d.SameInventoryDevice(previous.Identity) {
+	if previous == nil || !d.SameObservation(previous.Identity) {
 		return 0
 	}
 	before, after := previous.CollectedAt(dim), d.CollectedAt(dim)

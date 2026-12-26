@@ -1,33 +1,40 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
-
+	"fmt"
 	"math/big"
-
 	"strconv"
 	"time"
 
 	"github.com/gatework/netops/evidence"
-
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/metrics"
 )
 
-// dayBucket holds the two boundary observations for rollover arithmetic.
+// A run is a consecutive set of samples with the same recorded selection identity.
+// Keep earlier runs so a daily query still honors selector gaps after raw expiry.
 type dayBucket struct {
-	workflow.DailyMetric
-	First   json.Number `json:"first"`
-	FirstAt int64       `json:"first_at"`
-	LastAt  int64       `json:"last_at"`
+	dayRun
+	Earlier []dayRun `json:"earlier,omitempty"`
+}
+
+type dayRun struct {
+	history.DailyMetric
+	Identity json.RawMessage `json:"sample_identity"`
+	First    json.Number     `json:"first"`
+	FirstAt  int64           `json:"first_at"`
+	LastAt   int64           `json:"last_at"`
 }
 
 type sample struct {
-	generation            string
+	generation, deviceID  string
+	identityBody          json.RawMessage
 	identity              string
 	metric                metrics.Metric
 	host, name, port, key string
@@ -36,31 +43,68 @@ type sample struct {
 	value                 json.Number
 }
 
-func writeMetrics(ctx context.Context, tx *sql.Tx, p workflow.ArchiveBatch) error {
+func writeMetrics(ctx context.Context, tx *sql.Tx, p history.Projection) error {
+	return measurementWriter{selected: metrics.Metrics(), save: writeSample}.write(ctx, tx, p)
+}
+
+// A temporary read can restrict the metric, port and observation window while
+// retaining the writer's identity validation and refreshed-host semantics.
+type measurementWriter struct {
+	selected []metrics.Metric
+	port     func(string) bool
+	save     func(context.Context, *sql.Tx, sample) error
+}
+
+func (w measurementWriter) write(ctx context.Context, tx *sql.Tx, p history.Projection) error {
 	s := p.Snapshot
-	identities := map[string]string{}
-	generations := map[string]string{}
-	for _, d := range p.View.Ledger.Devices() {
-		if _, needed := s.Devices[d.Identity.Mgmt.String()]; !needed {
+	if len(s.Devices) == 0 {
+		return nil
+	}
+	if s.Schema != metrics.Schema || s.Batch != p.Manifest.Batch || !s.At.Equal(p.Manifest.At) {
+		return fmt.Errorf("%w: metrics of %s", ErrBatchConflict, s.Batch)
+	}
+	if fresh := p.Manifest.Refreshed; fresh != nil {
+		selectedDevices := make(map[string]metrics.Device, len(fresh.Hosts))
+		for _, host := range fresh.Hosts {
+			if d, ok := s.Devices[host]; ok {
+				selectedDevices[host] = d
+			}
+		}
+		s.Devices = selectedDevices
+	}
+	identities := make(map[string]json.RawMessage, len(s.Devices))
+	for _, d := range p.Ledger.Devices() {
+		host := d.Identity.Mgmt.String()
+		metric, needed := s.Devices[host]
+		if !needed {
 			continue
 		}
-		id := d.SelectionIdentity(d.Identity)
+		id := d.SelectionIdentity(d.Identity).Normalize()
+		if metric.ID != id.ID || metric.DeviceKey != swtele.ObservationKey(id) {
+			return fmt.Errorf("%w: metric identity %s in %s", ErrBatchConflict, host, s.Batch)
+		}
 		b, err := json.Marshal(id)
 		if err != nil {
 			return storageError("register sampling identity", err)
 		}
 		key := string(evidence.DigestOf(b))
-		identities[d.Identity.Mgmt.String()] = key
-		generations[d.Identity.Mgmt.String()] = id.Normalize().ID
-		if _, err := tx.ExecContext(ctx, "INSERT INTO hist_identity VALUES(?,?) ON CONFLICT DO NOTHING", key, b); err != nil {
+		identities[host] = b
+		if _, err := tx.ExecContext(ctx, "INSERT INTO hist_identity(id,device_id,identity) VALUES(?,?,?) ON CONFLICT DO NOTHING", key, id.ID, b); err != nil {
 			return storageError("register sampling identity", err)
 		}
 	}
-	for _, metric := range metrics.Metrics {
-		for _, series := range metrics.Trend([]metrics.Snapshot{s}, metric, nil, nil) {
+	if len(identities) != len(s.Devices) {
+		return fmt.Errorf("%w: unknown metric host in %s", ErrBatchConflict, s.Batch)
+	}
+	for _, metric := range w.selected {
+		for _, series := range metrics.Trend([]metrics.Snapshot{s}, metric, nil, w.port) {
 			for _, p := range series.Points {
-				x := sample{generation: generations[series.Mgmt], identity: identities[series.Mgmt], metric: metric, host: series.Mgmt, name: series.Device, port: series.Port, key: swtele.InterfaceKey(series.Port), batch: s.Batch, at: p.At.UTC(), value: p.Value}
-				if err := writeSample(ctx, tx, x); err != nil {
+				x := sample{
+					generation: series.DeviceKey, deviceID: series.DeviceID, identityBody: identities[series.Mgmt], identity: string(evidence.DigestOf(identities[series.Mgmt])),
+					metric: metric, host: series.Mgmt, name: series.Device, port: series.Port, key: swtele.InterfaceKey(series.Port),
+					batch: s.Batch, at: p.At.UTC(), value: p.Value,
+				}
+				if err := w.save(ctx, tx, x); err != nil {
 					return err
 				}
 			}
@@ -99,7 +143,7 @@ func writeSample(ctx context.Context, tx *sql.Tx, s sample) error {
 	}
 	if bucket.Count > 0 && s.at.UnixNano() < bucket.LastAt {
 		bucket = newBucket(s, day)
-		rows, err := tx.QueryContext(ctx, `SELECT sampled,value,name,port FROM hist_sample WHERE metric=? AND host=? AND generation=? AND port_key=? AND sampled>=? AND sampled<? ORDER BY sampled`, s.metric, s.host, s.generation, s.key, day.UnixNano(), day.Add(24*time.Hour).UnixNano())
+		rows, err := tx.QueryContext(ctx, `SELECT sampled,value,name,port,i.identity FROM hist_sample s JOIN hist_identity i ON i.id=s.identity WHERE metric=? AND host=? AND generation=? AND port_key=? AND sampled>=? AND sampled<? ORDER BY sampled`, s.metric, s.host, s.generation, s.key, day.UnixNano(), day.Add(24*time.Hour).UnixNano())
 		if err != nil {
 			return storageError("rebuild metric bucket", err)
 		}
@@ -107,18 +151,18 @@ func writeSample(ctx context.Context, tx *sql.Tx, s sample) error {
 		for rows.Next() {
 			var at int64
 			var v string
-			if err := rows.Scan(&at, &v, &bucket.Device, &bucket.Port); err != nil {
+			var name, port string
+			var identity []byte
+			if err := rows.Scan(&at, &v, &name, &port, &identity); err != nil {
 				return storageError("rebuild metric bucket", err)
 			}
-			bucket.add(at, json.Number(v))
+			bucket.observe(at, json.Number(v), identity, name, port)
 		}
 		if err := rows.Err(); err != nil {
 			return storageError("rebuild metric bucket", err)
 		}
 	} else {
-		bucket.Device = s.name
-		bucket.Port = s.port
-		bucket.add(s.at.UnixNano(), s.value)
+		bucket.observe(s.at.UnixNano(), s.value, s.identityBody, s.name, s.port)
 	}
 	b, err = json.Marshal(bucket)
 	if err != nil {
@@ -130,11 +174,11 @@ func writeSample(ctx context.Context, tx *sql.Tx, s sample) error {
 }
 
 func newBucket(s sample, day time.Time) dayBucket {
-	return dayBucket{DailyMetric: workflow.DailyMetric{DeviceID: s.generation, Day: day, Mgmt: s.host, Device: s.name, Port: s.port, Metric: s.metric}}
+	return dayBucket{dayRun: dayRun{DailyMetric: history.DailyMetric{DeviceID: s.deviceID, DeviceKey: s.generation, Day: day, Mgmt: s.host, Metric: s.metric}}}
 }
 
 func counter(v json.Number) uint64 { n, _ := strconv.ParseUint(v.String(), 10, 64); return n }
-func increment(b *workflow.DailyMetric, prior, next json.Number, elapsed time.Duration) {
+func increment(b *history.DailyMetric, prior, next json.Number, elapsed time.Duration) {
 	old, n := counter(prior), counter(next)
 	if n < old {
 		b.Resets++
@@ -146,7 +190,16 @@ func increment(b *workflow.DailyMetric, prior, next json.Number, elapsed time.Du
 	total.SetString(b.Growth, 10)
 	b.Growth = total.Add(total, new(big.Int).SetUint64(n-old)).String()
 }
-func (b *dayBucket) add(at int64, v json.Number) {
+func (b *dayBucket) observe(at int64, v json.Number, identity json.RawMessage, name, port string) {
+	if b.Count > 0 && (b.Device != name || !bytes.Equal(identity, b.Identity)) {
+		b.Earlier = append(b.Earlier, b.dayRun)
+		b.dayRun = dayRun{DailyMetric: history.DailyMetric{DeviceID: b.DeviceID, DeviceKey: b.DeviceKey, Day: b.Day, Mgmt: b.Mgmt, Metric: b.Metric}}
+	}
+	b.Identity, b.Device, b.Port = identity, name, port
+	b.add(at, v)
+}
+
+func (b *dayRun) add(at int64, v json.Number) {
 	if b.Count == 0 {
 		b.First, b.Min, b.Max, b.FirstAt = v, v, v, at
 	}

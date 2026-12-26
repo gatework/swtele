@@ -1,6 +1,7 @@
 package vendors_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"testing"
@@ -124,6 +125,7 @@ func TestPANOSRIBActiveAndInstalledSources(t *testing.T) {
 	header := row("destination", "nexthop", "metric", "flags", "age", "interface", "next-AS")
 	body := "VIRTUAL ROUTER: blue (id 1)\n" + header + row("203.0.113.0/24", "vr tenant", "10", "A S", "", "", "") + row("203.0.113.0/24", "192.0.2.1", "20", "S", "", "ethernet1/1", "") + "total routes shown: 2\n"
 	rib := out("lab>", "show routing route", body)
+	rib.RecordedAt = time.Unix(100, 0).UTC()
 	d := decode(t, "panos", "lab>", rib)
 	table := d.L3.Table("blue", "ipv4")
 	if table == nil || !table.Coverage.Complete() || table.Source() != "rib" || len(table.Entries) != 2 || table.Entries[1].Selected.Or(true) || table.Entries[0].NextHops[0].VRF != "tenant" {
@@ -134,5 +136,26 @@ func TestPANOSRIBActiveAndInstalledSources(t *testing.T) {
 	d = decode(t, "panos", "lab>", fib, rib)
 	if got := d.L3.Table("blue", "ipv4"); got == nil || got.Source() != "fib" {
 		t.Fatal("newer RIB replaced installed table")
+	}
+	empty := out("lab>", "show routing fib", "virtual-router name: blue\nnumber of fib entries shown: 0\nid destination nexthop flags interface mtu\n")
+	empty.RecordedAt = fib.RecordedAt
+	d = decode(t, "panos", "lab>", empty, rib)
+	encoded, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replay swtele.Device
+	if err := json.Unmarshal(encoded, &replay); err != nil {
+		t.Fatal(err)
+	}
+	for _, device := range []*swtele.Device{d, &replay} {
+		got := device.L3.Table("blue", "ipv4")
+		if got == nil || got.Source() != "fib" || !got.ObservedAt.Equal(empty.RecordedAt) {
+			t.Fatalf("empty installed table lost: %+v", got)
+		}
+		entries, source := got.LongestMatch(netip.MustParseAddr("203.0.113.1"))
+		if source != "fib" || len(entries) != 0 {
+			t.Fatalf("empty FIB yielded a route: %+v (%s)", entries, source)
+		}
 	}
 }

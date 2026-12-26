@@ -14,12 +14,12 @@ type Round struct {
 	hosts      map[string]bool
 	failures   map[string]string
 	dimensions []evidence.Dimension
-	receipts   map[string]cache.Receipt
+	receipts   map[string]*cache.Receipt
 }
 
 // Round indexes the coverage of this acquisition independently of inherited devices.
 func (m Manifest) Round() Round {
-	r := Round{hosts: map[string]bool{}, failures: map[string]string{}, receipts: map[string]cache.Receipt{}}
+	r := Round{hosts: map[string]bool{}, failures: map[string]string{}, receipts: map[string]*cache.Receipt{}}
 	hosts, failed := m.SourceHosts, m.Failed
 	if hosts == nil {
 		hosts = m.Devices
@@ -36,8 +36,14 @@ func (m Manifest) Round() Round {
 	for _, h := range m.Unsupported {
 		r.failures[h] = "unsupported"
 	}
-	for _, rc := range m.Receipts {
+	for i := range m.Receipts {
+		rc := &m.Receipts[i]
 		h := rc.Device.Mgmt.String()
+		if r.receipts[h] != nil {
+			// An ambiguous identity cannot prove which observation was stored.
+			r.failures[h] = "observation_failed"
+			continue
+		}
 		r.receipts[h] = rc
 		if rc.Failure == failure.CodeUnsupported {
 			r.failures[h] = "unsupported"
@@ -70,12 +76,53 @@ func (r Round) Status(d *swtele.Device, dim evidence.Dimension) evidence.Status 
 	}
 	status := d.Coverage.Status(dim)
 	if rc, ok := r.receipts[h]; ok {
-		for _, dr := range rc.Dimensions {
-			if dr.Dimension == dim {
-				return evidence.Worse(status, dr.Status)
-			}
+		if !d.SameObservation(rc.Device) || !sampled(rc.Source) {
+			return evidence.StatusNotRequested
 		}
-		return evidence.StatusNotRequested
+		observed := receiptStatus(rc, dim)
+		if observed == evidence.StatusNotRequested {
+			return observed
+		}
+		return evidence.Worse(status, observed)
 	}
 	return status
+}
+
+func receiptStatus(rc *cache.Receipt, dim evidence.Dimension) evidence.Status {
+	status := evidence.StatusNotRequested
+	found := false
+	for _, dr := range rc.Dimensions {
+		if dr.Dimension != dim {
+			continue
+		}
+		if found {
+			return evidence.StatusNotRequested
+		}
+		found, status = true, DimensionStatus(dr)
+	}
+	return status
+}
+
+// DimensionStatus limits a receipt to evidence admitted for this round.
+// Command outcomes take precedence over a contradictory success summary.
+func DimensionStatus(dr cache.DimensionReceipt) evidence.Status {
+	if !sampled(dr.Source) || !dr.Status.Valid() {
+		return evidence.StatusNotRequested
+	}
+	status := dr.Status
+	for _, cmd := range dr.Commands {
+		switch {
+		case cmd.Source == cache.SourceUnavailable:
+			status = evidence.Worse(status, evidence.StatusPartial)
+		case !sampled(cmd.Source):
+			return evidence.StatusNotRequested
+		case cmd.Failure != "":
+			status = evidence.Worse(status, evidence.StatusPartial)
+		}
+	}
+	return status
+}
+
+func sampled(source cache.Source) bool {
+	return source == cache.SourceCollected || source == cache.SourceReused || source == ""
 }

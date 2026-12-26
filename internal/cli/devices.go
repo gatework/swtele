@@ -270,8 +270,8 @@ func (a *app) printDevice(cmd *cobra.Command, s *session, d *swtele.Device) erro
 	}
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "  采集于 %s（%s），%s；%s\n", s.clk.time(d.Observed), s.clk.zone(), s.sourceLabel(), coverageLine(d))
-	if c := d.Config; c != nil {
-		fmt.Fprintf(w, "  配置备份于 %s\n", s.clk.time(c.At))
+	if at := query.BackupTime(d); !at.IsZero() {
+		fmt.Fprintf(w, "  配置备份于 %s\n", s.clk.time(at))
 	}
 	printPlatform(w, d)
 	printStack(w, d)
@@ -364,7 +364,7 @@ func printStack(w io.Writer, d *swtele.Device) {
 }
 
 func printPortSummary(w io.Writer, s *session, d *swtele.Device) {
-	var up, down, shut, optics, alarms int
+	var up, down, shut, other, optics, alarms int
 	speeds := map[string]int{}
 	for _, i := range d.Interfaces.All() {
 		if i.Kind != swtele.KindPhysical {
@@ -376,8 +376,10 @@ func printPortSummary(w io.Writer, s *session, d *swtele.Device) {
 		case i.Up():
 			up++
 			speeds[speed(i.Speed)]++
-		default:
+		case i.Oper == swtele.StateDown:
 			down++
+		default:
+			other++
 		}
 		if i.Optics != nil && i.Optics.Present {
 			optics++
@@ -395,7 +397,15 @@ func printPortSummary(w io.Writer, s *session, d *swtele.Device) {
 	for _, k := range keys {
 		dist = append(dist, fmt.Sprintf("%s×%d", k, speeds[k]))
 	}
-	fmt.Fprintf(w, "  端口：物理口 %d（up %d，down %d，管理关闭 %d）", up+down+shut, up, down, shut)
+	fmt.Fprintf(
+		w,
+		"  端口：物理口 %d（up %d，down %d，管理关闭 %d，其他 %d）",
+		up+down+shut+other,
+		up,
+		down,
+		shut,
+		other,
+	)
 	if len(dist) > 0 {
 		fmt.Fprintf(w, "，up 口速率 %s", strings.Join(dist, " "))
 	}

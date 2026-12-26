@@ -19,7 +19,7 @@ import (
 	"github.com/gatework/swtele/metrics"
 )
 
-// BenchmarkSingleDeviceTrend runs the complete CLI against three schema-3 batches.
+// BenchmarkSingleDeviceTrend runs the complete CLI against three current-format batches.
 // The legacy case uses the released indented metrics file with no companion index.
 func BenchmarkSingleDeviceTrend(b *testing.B) {
 	const hosts, ports, batches = 128, 24, 3

@@ -16,6 +16,7 @@ import (
 	nstore "github.com/gatework/netops/store"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/locate"
 )
 
@@ -49,9 +50,21 @@ func OpenReadOnly(root string) (*Store, error) {
 	return &Store{root: st, readOnly: true}, nil
 }
 
-// Record merges the sightings of batch, observed at at, and returns the
+// A cursor and the records it certifies are installed with a single write.
+// A skipped publication leaves a gap until history is reconstructed.
+type journal struct {
+	Revision int              `json:"revision"`
+	Batch    string           `json:"batch"`
+	Gap      bool             `json:"gap,omitempty"`
+	Records  []*locate.Record `json:"records"`
+	// A repair before this instant omits observations beyond its cutoff.
+	// A later batch must replay them even if it refreshes no endpoints.
+	DeferredUntil time.Time `json:"deferred_until,omitzero"`
+}
+
+// Record merges the sightings of a published batch and returns the
 // endpoints that moved. Records unseen for longer than keep are dropped.
-func (s *Store) Record(ctx context.Context, batch string, at time.Time, seen []locate.Sighting, keep time.Duration) ([]locate.Move, error) {
+func (s *Store) Record(ctx context.Context, m ledger.Manifest, seen []locate.Sighting, keep time.Duration) ([]locate.Move, error) {
 	if s.readOnly {
 		return nil, fs.ErrPermission
 	}
@@ -60,61 +73,84 @@ func (s *Store) Record(ctx context.Context, batch string, at time.Time, seen []l
 		return nil, fmt.Errorf("sightings: %w", err)
 	}
 	defer func() { _ = lock.Close() }()
-	all, published, err := s.load(ctx)
+	all, j, err := s.load(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if !published {
-		all = make(map[locate.EndpointKey]*locate.Record)
+	if m.Batch == "" {
+		return nil, errors.New("sightings: missing batch")
 	}
-	var moves []locate.Move
-	changed := !published
-	for _, x := range seen {
-		if x.Confidence != "" && x.Confidence != locate.Exact && x.Confidence != locate.Shared {
-			continue
-		}
-		if x.ObservedAt.IsZero() {
-			// Callers of the legacy store can supply an explicit observation time for the round.
-			x.ObservedAt = at
-		}
-		k := x.Key()
-		r := all[k]
-		if x.ObservedAt.IsZero() || r != nil && !x.ObservedAt.After(r.Last) {
-			continue
-		}
-		changed = true
-		if r == nil {
-			r = new(locate.Record)
-			all[k] = r
-		}
-		if r.Observe(x, batch) {
-			moves = append(moves, locate.Move{IP: r.IP, MAC: r.MAC, From: r.Moves[0], To: r.Place})
-			r.Moves = r.Moves[:min(len(r.Moves), maxMoves)]
-		}
-	}
-	if keep > 0 {
-		for k, r := range all {
-			if at.Sub(r.Last) > keep {
-				delete(all, k)
-				changed = true
-			}
-		}
-	}
-	if !changed {
+	if j.Batch >= m.Batch {
 		return nil, nil
 	}
-	if err := s.save(ctx, all); err != nil {
+	j.Gap = j.Gap || j.Batch != m.Previous || !j.DeferredUntil.IsZero()
+	j.Batch = m.Batch
+	moves := j.merge(all, seen, m.At, keep)
+	if err := s.save(ctx, j, all); err != nil {
 		return nil, err
+	}
+	if j.Gap {
+		return nil, nil
 	}
 	return moves, nil
 }
 
-// Find returns the records whose IP or MAC equals query (a MAC in any
-// spelling is matched by its canonical form). A nil slice means the journal has
-// not been published. An existing journal with no matches returns an empty slice.
-func (s *Store) Find(ctx context.Context, ip, mac string) ([]locate.Record, error) {
-	all, published, err := s.load(ctx)
-	if err != nil || !published {
+func (j *journal) merge(all map[locate.EndpointKey]*locate.Record, seen []locate.Sighting, at time.Time, keep time.Duration) []locate.Move {
+	var moves []locate.Move
+	for _, x := range seen {
+		if x.ObservedAt.IsZero() {
+			continue
+		}
+		if x.ObservedAt.After(at) {
+			j.deferUntil(x.ObservedAt)
+			continue
+		}
+		x.IP = x.IP.Unmap()
+		k := x.Key()
+		r := all[k]
+		// An incremental append cannot reconstruct an out-of-order arrival.
+		// Fall back to replay until the journal has been rebuilt.
+		if r != nil && x.ObservedAt.Before(r.Last) {
+			j.Gap = true
+			continue
+		}
+		if r != nil && x.ObservedAt.Equal(r.Last) {
+			continue
+		}
+		if r == nil {
+			r = new(locate.Record)
+			all[k] = r
+		}
+		if r.Observe(x, j.Batch) {
+			moves = append(moves, locate.Move{IP: r.IP, MAC: r.MAC, From: r.Moves[0], To: r.Place})
+			r.Moves = r.Moves[:min(len(r.Moves), maxMoves)]
+		}
+	}
+	for k, r := range all {
+		// A clock rollback also affects endpoints absent from this round.
+		// The archive can replay their last observation before the cutoff.
+		if r.Last.After(at) {
+			j.deferUntil(r.Last)
+		}
+		if keep > 0 && at.Sub(r.Last) > keep {
+			delete(all, k)
+		}
+	}
+	return moves
+}
+
+func (j *journal) deferUntil(observed time.Time) {
+	j.Gap = true
+	if observed.After(j.DeferredUntil) {
+		j.DeferredUntil = observed
+	}
+}
+
+// Records returns nil when the journal cannot prove coverage through batch.
+// Passing no IP or MAC selects all records.
+func (s *Store) Records(ctx context.Context, batch, ip, mac string) ([]locate.Record, error) {
+	all, j, err := s.load(ctx)
+	if err != nil || j.Batch == "" || j.Revision != locate.EndpointRevision || batch != "" && (batch != j.Batch || j.Gap) {
 		return nil, err
 	}
 	if parsed, err := swtele.ParseMAC(mac); err == nil {
@@ -122,7 +158,7 @@ func (s *Store) Find(ctx context.Context, ip, mac string) ([]locate.Record, erro
 	}
 	out := []locate.Record{}
 	for _, r := range all {
-		if ip != "" && r.IP == ip || mac != "" && r.MAC == mac {
+		if (ip == "" || r.IP == ip) && (mac == "" || r.MAC == mac) {
 			out = append(out, *r)
 		}
 	}
@@ -130,27 +166,47 @@ func (s *Store) Find(ctx context.Context, ip, mac string) ([]locate.Record, erro
 	return out, nil
 }
 
-// All returns every record, most recently seen first, or nil for an absent journal.
-func (s *Store) All(ctx context.Context) ([]locate.Record, error) {
-	all, published, err := s.load(ctx)
-	if err != nil || !published {
-		return nil, err
+// Restore atomically installs reconstructed history without rolling back a newer writer.
+func (s *Store) Restore(ctx context.Context, m ledger.Manifest, records []locate.Record, keep time.Duration) error {
+	if s.readOnly {
+		return fs.ErrPermission
 	}
-	out := make([]locate.Record, 0, len(all))
-	for _, r := range all {
-		out = append(out, *r)
+	lock, err := s.root.Lock(ctx, "sightings", 30*time.Second)
+	if err != nil {
+		return fmt.Errorf("sightings: %w", err)
 	}
-	slices.SortFunc(out, recentFirst)
-	return out, nil
+	defer func() { _ = lock.Close() }()
+	_, j, err := s.load(ctx)
+	if err != nil {
+		return err
+	}
+	if j.Batch > m.Batch || j.Batch == m.Batch && !j.Gap {
+		return nil
+	}
+	all := make(map[locate.EndpointKey]*locate.Record, len(records))
+	for _, r := range records {
+		if keep > 0 && m.At.Sub(r.Last) > keep {
+			continue
+		}
+		r.Moves = r.Moves[:min(len(r.Moves), maxMoves)]
+		all[r.Key()] = &r
+	}
+	restored := journal{Batch: m.Batch}
+	if j.DeferredUntil.After(m.At) {
+		restored.DeferredUntil = j.DeferredUntil
+	}
+	return s.save(ctx, restored, all)
 }
 
-func (s *Store) save(ctx context.Context, all map[locate.EndpointKey]*locate.Record) error {
+func (s *Store) save(ctx context.Context, j journal, all map[locate.EndpointKey]*locate.Record) error {
 	list := make([]*locate.Record, 0, len(all))
 	for _, r := range all {
 		list = append(list, r)
 	}
 	slices.SortFunc(list, orderKeys)
-	body, err := json.Marshal(list)
+	j.Revision = locate.EndpointRevision
+	j.Records = list
+	body, err := json.Marshal(j)
 	if err != nil {
 		return fmt.Errorf("sightings: encode records: %w", err)
 	}
@@ -169,24 +225,31 @@ func orderKeys(a, b *locate.Record) int {
 
 func recentFirst(a, b locate.Record) int { return cmp.Or(b.Last.Compare(a.Last), orderKeys(&a, &b)) }
 
-func (s *Store) load(ctx context.Context) (map[locate.EndpointKey]*locate.Record, bool, error) {
+func (s *Store) load(ctx context.Context) (map[locate.EndpointKey]*locate.Record, journal, error) {
+	var j journal
 	if s.root == nil {
-		return nil, false, nil
+		return nil, j, nil
 	}
-	var list []*locate.Record
-	err := s.root.ReadJSON(ctx, file, limit, &list)
-	if errors.Is(err, nstore.ErrNotFound) {
-		return nil, false, nil
+	err := s.root.ReadJSON(ctx, file, limit, &j)
+	if err != nil && !errors.Is(err, nstore.ErrNotFound) {
+		return nil, j, fmt.Errorf("sightings: %w", err)
 	}
-	if err != nil {
-		return nil, false, fmt.Errorf("sightings: %w", err)
+	if j.Revision > locate.EndpointRevision {
+		return nil, j, fmt.Errorf("sightings: unknown endpoint revision %d: %w", j.Revision, ledger.ErrRebuildRequired)
 	}
-	out := make(map[locate.EndpointKey]*locate.Record, len(list))
-	for _, r := range list {
+	if j.Batch != "" && j.Revision != locate.EndpointRevision {
+		// Keep the cursor to guard against a stale writer. Only Restore may
+		// certify that all older observations were replayed under the new rules.
+		j.Gap = true
+		j.Records = nil
+	}
+	out := make(map[locate.EndpointKey]*locate.Record, len(j.Records))
+	for _, r := range j.Records {
 		if r == nil {
-			return nil, false, errors.New("sightings: null endpoint record")
+			return nil, j, errors.New("sightings: null endpoint record")
 		}
 		out[r.Key()] = r
 	}
-	return out, true, nil
+	j.Records = nil
+	return out, j, nil
 }

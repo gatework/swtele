@@ -13,10 +13,9 @@ import (
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/ledger"
-
 	"github.com/gatework/swtele/adapter/sqlite"
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/overlay"
 )
 
@@ -57,7 +56,7 @@ func TestHistoryArchiveCommands(t *testing.T) {
 	}
 	checkFacts := func() {
 		t.Helper()
-		var arp, fdb []workflow.AddressEvidence
+		var arp, fdb []history.AddressEvidence
 		l.run(t, 0, &arp, "ledger", "arp", "--device", "edge", "--batch", ids[0], "--vrf", "blue")
 		l.run(t, 0, &fdb, "ledger", "fdb", "--ip", ip.String(), "--vlan", "27", "--from", at.Format(time.RFC3339), "--to", at.Add(time.Hour).Format(time.RFC3339))
 		if len(arp) != 1 || arp[0].ARP.IP != ip || arp[0].Coverage != evidence.StatusComplete || !arp[0].ObservedAt.Equal(at) || len(fdb) != 1 || fdb[0].FDB.MAC != hw || fdb[0].Batch != ids[0] {
@@ -102,7 +101,7 @@ func TestHistoryArchiveCommands(t *testing.T) {
 	if _, err := os.Stat(l.database()); !os.IsNotExist(err) {
 		t.Fatalf("query created a database: %v", err)
 	}
-	var filled workflow.BackfillResult
+	var filled history.BackfillResult
 	l.run(t, 0, &filled, "ledger", "backfill")
 	if filled.Indexed != 2 {
 		t.Fatalf("backfill: %+v", filled)
@@ -115,17 +114,17 @@ func TestHistoryArchiveCommands(t *testing.T) {
 	if after := readPath(); !bytes.Equal(before, after) {
 		t.Fatal("indexed path differs from file path")
 	}
-	var empty []workflow.AddressEvidence
+	var empty []history.AddressEvidence
 	l.run(t, 0, &empty, "ledger", "fdb", "--batch", ids[0], "--device", "edge", "--ip", "192.0.2.99")
 	if len(empty) != 0 {
 		t.Fatalf("unexpected FDB match: %v", empty)
 	}
-	var changes []workflow.HistoricalChange
+	var changes []history.Change
 	l.run(t, 0, &changes, "ledger", "changes", "--batch", ids[1], "--kind", "version")
 	if len(changes) != 1 || changes[0].Previous != ids[0] || changes[0].Before != "old" || changes[0].After != "new" {
 		t.Fatalf("changes: %+v", changes)
 	}
-	var risks []workflow.HistoricalRisk
+	var risks []history.Risk
 	l.run(t, 0, &risks, "risk", "history", "--batch", ids[0])
 	if len(risks) != 1 || risks[0].Policy == "" || risks[0].PolicySource != "publication" || risks[0].Scope != "observed" {
 		t.Fatalf("risk rows %+v", risks)
@@ -143,7 +142,7 @@ func TestHistoryArchiveCommands(t *testing.T) {
 		t.Fatal("external evidence crossed batch boundary")
 	}
 	var prune struct {
-		workflow.PruneResult
+		history.PruneResult
 		DryRun bool `json:"dry_run"`
 	}
 	l.run(t, 0, &prune, "ledger", "prune", "--dry-run")
@@ -192,10 +191,10 @@ func TestAddressTableCoverageAndReporter(t *testing.T) {
 	old := storeBatch(oldAt, other)
 	current := storeBatch(at, mac)
 	type document struct {
-		Result    []workflow.AddressEvidence
+		Result    []history.AddressEvidence
 		Freshness struct {
 			Mode    string
-			Tables  []workflow.TableEvidence
+			Tables  []history.TableEvidence
 			Expired []string `json:"expired_batches"`
 		}
 	}
@@ -266,10 +265,10 @@ func TestAddressTableCoverageAndReporter(t *testing.T) {
 	if _, err := os.Stat(l.database()); !os.IsNotExist(err) {
 		t.Fatalf("offline file queries created database: %v", err)
 	}
-	var fill workflow.BackfillResult
+	var fill history.BackfillResult
 	l.run(t, 0, &fill, "ledger", "backfill")
 	t.Run("SQLite", check)
-	var prune workflow.PruneResult
+	var prune history.PruneResult
 	l.run(t, 0, &prune, "ledger", "prune")
 	win := query(t, 1, "ledger", "fdb", "--device", "switch", "--ip", target.String(), "--from", oldAt.Add(-time.Hour).Format(time.RFC3339))
 	if len(win.Result) != 1 || win.Result[0].Batch != current || len(win.Freshness.Tables) != 1 || win.Freshness.Tables[0].Batch != current || len(win.Freshness.Expired) != 1 || win.Freshness.Expired[0] != old {
@@ -286,7 +285,7 @@ func TestIndexedPathRejectsAnotherManifest(t *testing.T) {
 	l := newRiskLedger(t)
 	host := netip.MustParseAddr("192.0.2.1")
 	batch := l.save(t, swtele.New(device.Device{ID: "edge", Mgmt: host}, time.Now().UTC()))
-	var result workflow.BackfillResult
+	var result history.BackfillResult
 	l.run(t, 0, &result, "ledger", "backfill")
 
 	db, err := sqlite.OpenWriter(t.Context(), l.database())

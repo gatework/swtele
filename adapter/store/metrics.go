@@ -9,13 +9,11 @@ import (
 	"io/fs"
 	"maps"
 	"slices"
-
 	"time"
 
 	nstore "github.com/gatework/netops/store"
 
 	"github.com/gatework/swtele"
-
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/metrics"
 )
@@ -71,10 +69,11 @@ func (s *Store) Metrics(ctx context.Context, batch string) (metrics.Snapshot, er
 }
 
 func (s *Store) metricsLocked(ctx context.Context, batch string) (metrics.Snapshot, error) {
-	if _, err := s.readManifest(ctx, batch); err != nil {
+	mf, err := s.readManifest(ctx, batch)
+	if err != nil {
 		return metrics.Snapshot{}, err
 	}
-	m, err := s.readMetrics(ctx, batch)
+	m, err := s.readMetrics(ctx, mf)
 	if !errors.Is(err, ErrNoMetrics) {
 		return m, err
 	}
@@ -88,7 +87,8 @@ func (s *Store) metricsLocked(ctx context.Context, batch string) (metrics.Snapsh
 	return m, s.writeMetrics(ctx, m)
 }
 
-func (s *Store) readMetrics(ctx context.Context, batch string) (metrics.Snapshot, error) {
+func (s *Store) readMetrics(ctx context.Context, mf ledger.Manifest) (metrics.Snapshot, error) {
+	batch := mf.Batch
 	var m metrics.Snapshot
 	body, err := s.root.Read(ctx, "ledger/"+batch+"/metrics.json", metricsLimit)
 	if errors.Is(err, nstore.ErrNotFound) {
@@ -113,34 +113,27 @@ func (s *Store) readMetrics(ctx context.Context, batch string) (metrics.Snapshot
 		return m, fmt.Errorf("store: metrics batch %q does not match %q", header.Batch, batch)
 	case header.At.IsZero() || header.Devices == nil:
 		return m, fmt.Errorf("store: incomplete metrics envelope in %s", batch)
-	case header.Schema != 2 && header.Schema != metrics.Schema:
-		return m, fmt.Errorf("store: unsupported metrics schema %d in %s", header.Schema, batch)
+	case header.Schema != metrics.Schema:
+		return m, fmt.Errorf("%w: metrics schema %d in %s", ledger.ErrRebuildRequired, header.Schema, batch)
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&m); err != nil {
 		return m, fmt.Errorf("store: decode metrics of %s: %w", batch, err)
 	}
-	if m.Schema == 2 {
-		mf, err := s.readManifest(ctx, batch)
-		if err != nil {
-			return m, err
-		}
-		for host, d := range m.Devices {
-			d.ID = mf.Index[host].Identity.Normalize().ID
-			m.Devices[host] = d
-		}
-		m.Schema = metrics.Schema
-	}
-	return m, validateMetrics(m)
+	return m, validateMetrics(m, mf, true)
 }
 
-func validateMetrics(m metrics.Snapshot) error {
-	if m.Schema != metrics.Schema || m.Batch == "" || m.At.IsZero() || m.Devices == nil {
-		return fmt.Errorf("store: incomplete metrics snapshot for %q", m.Batch)
+func validateMetrics(m metrics.Snapshot, mf ledger.Manifest, full bool) error {
+	if m.Schema != metrics.Schema || m.Batch != mf.Batch || !m.At.Equal(mf.At) || m.Devices == nil || full && len(m.Devices) != len(mf.Devices) {
+		return fmt.Errorf("store: metrics snapshot does not match manifest of %q", m.Batch)
 	}
 	for host, d := range m.Devices {
-		if host == "" || d.Collected == nil {
+		member, ok := mf.Index[host]
+		if !ok || d.ID != member.Identity.Normalize().ID || d.DeviceKey != swtele.ObservationKey(member.Identity) {
+			return fmt.Errorf("store: inconsistent metrics identity for %s in %s", host, m.Batch)
+		}
+		if d.Collected == nil {
 			return fmt.Errorf("store: missing metrics sample times in %s", m.Batch)
 		}
 	}
@@ -160,9 +153,6 @@ func (s *Store) SaveMetrics(ctx context.Context, m metrics.Snapshot) error {
 	if s.readOnly {
 		return fs.ErrPermission
 	}
-	if err := validateMetrics(m); err != nil {
-		return err
-	}
 	lock, err := s.lockPublished(ctx)
 	if err != nil {
 		return fmt.Errorf("store: %w", err)
@@ -172,8 +162,8 @@ func (s *Store) SaveMetrics(ctx context.Context, m metrics.Snapshot) error {
 	if err != nil {
 		return err
 	}
-	if mf.Batch != m.Batch || !mf.At.Equal(m.At) {
-		return fmt.Errorf("store: metrics snapshot does not match manifest of %q", m.Batch)
+	if err := validateMetrics(m, mf, true); err != nil {
+		return err
 	}
 	return s.writeMetrics(ctx, m)
 }
@@ -184,10 +174,10 @@ func (s *Store) writeMetrics(ctx context.Context, m metrics.Snapshot) error {
 
 // derivedMetrics runs inside publication. A parent with an old cache can
 // be read from its ledger without writing into the parent's directory.
-func (s *Store) derivedMetrics(ctx context.Context, parent, name string, at time.Time, fresh []*swtele.Device, refresh *ledger.Refreshed) (metrics.Snapshot, error) {
+func (s *Store) derivedMetrics(ctx context.Context, parent ledger.Manifest, name string, at time.Time, fresh []*swtele.Device, refresh *ledger.Refreshed) (metrics.Snapshot, error) {
 	base, err := s.readMetrics(ctx, parent)
 	if errors.Is(err, ErrNoMetrics) {
-		base, err = s.rebuildMetrics(ctx, parent)
+		base, err = s.rebuildMetrics(ctx, parent.Batch)
 	}
 	if err != nil {
 		return metrics.Snapshot{}, err

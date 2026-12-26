@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/batch"
 	nboot "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/job"
 	"github.com/gatework/netops/notify"
@@ -25,14 +27,15 @@ import (
 	"github.com/gatework/swtele/overlay"
 )
 
-// ObservationSource names a Fabric or Wireless command export. Paths are
+// ObservationSource names a Fabric or Wireless collection or command export. Paths are
 // relative to the settings document and a latest link is resolved once per read.
 type ObservationSource struct {
-	Name       string       `yaml:"name"`
-	Kind       overlay.Kind `yaml:"kind"`
-	Path       string       `yaml:"path,omitempty"`
-	Settings   string       `yaml:"settings,omitempty"`
-	Executable string       `yaml:"executable,omitempty"`
+	CollectionID string       `yaml:"collection_id,omitempty"`
+	Name         string       `yaml:"name"`
+	Kind         overlay.Kind `yaml:"kind"`
+	Path         string       `yaml:"path,omitempty"`
+	Settings     string       `yaml:"settings,omitempty"`
+	Executable   string       `yaml:"executable,omitempty"`
 }
 
 // ValidateSettings checks collection limits and observation sources without I/O.
@@ -71,6 +74,9 @@ func validateSettings(cfg *Config) error {
 	}
 	seen := make(map[string]bool, len(cfg.ObservationSources))
 	for _, src := range cfg.ObservationSources {
+		if src.CollectionID != "" && (!validCollectionID(src.Kind, src.CollectionID) || src.Path != "" || src.Settings != "" || src.Executable != "") {
+			return errors.Join(nboot.ErrConfig, nboot.FieldError("observation_sources"))
+		}
 		if strings.TrimSpace(src.Name) == "" || strings.TrimSpace(src.Path) != src.Path || strings.TrimSpace(src.Settings) != src.Settings || strings.TrimSpace(src.Executable) != src.Executable || src.Path != "" && (src.Settings != "" || src.Executable != "") || seen[src.Name] || src.Kind != overlay.Fabric && src.Kind != overlay.Wireless {
 			return errors.Join(nboot.ErrConfig, nboot.FieldError("observation_sources"))
 		}
@@ -123,6 +129,12 @@ func validateOperations(cfg *Config) error {
 	return nil
 }
 
+// SetLocationPolicy pins the effective correlation settings for a new observation.
+func (cfg Config) SetLocationPolicy(m *ledger.Manifest) {
+	m.TrunkLimit = cmp.Or(cfg.TrunkLimit, 32)
+	m.ObservationSkew = cmp.Or(cfg.ObservationSkew, 30*time.Minute)
+}
+
 func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) error {
 	// A scoped refresh carries the exact external evidence of its baseline.
 	// A full collection stages freshly prepared sources through CollectionRound.
@@ -140,6 +152,7 @@ func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) 
 			return err
 		}
 		m.External, m.ExternalDigest, m.ObservationSkew = sources.body, parent.ExternalDigest, parent.ObservationSkew
+		m.TrunkLimit = parent.TrunkLimit
 		m.ExternalSources = sources.versions
 		m.CollectionSources = parent.CollectionSources
 		if m.ReplayedFrom == "" {
@@ -152,12 +165,31 @@ func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) 
 		}
 		return nil
 	}
-	m.ObservationSkew = cmp.Or(r.Config.ObservationSkew, 30*time.Minute)
-	if len(r.Config.ObservationSources) == 0 {
+	r.Config.SetLocationPolicy(m)
+	if r.settings.NativeOnly || len(r.Config.ObservationSources) == 0 {
 		return nil
 	}
+	return r.freezeConfiguredSources(ctx, m)
+}
+
+func (r *Resources) freezeConfiguredSources(ctx context.Context, m *ledger.Manifest) error {
 	sources := make([]overlay.Snapshot, 0, len(r.Config.ObservationSources))
 	for _, src := range r.Config.ObservationSources {
+		if src.CollectionID != "" {
+			selected := make(map[netip.Addr]device.Device, len(m.Index))
+			for _, e := range m.Index {
+				selected[e.Identity.Mgmt.Unmap()] = e.Identity
+			}
+			round := r.NewCollectionRound(nil, nil)
+			rec := ledger.CollectionSource{Name: src.Name, Kind: string(src.Kind), CollectionID: src.CollectionID}
+			round.consumeCollection(ctx, &rec, selected, time.Time{}, time.Now().UTC(), false, false)
+			if rec.Status == "failed" {
+				return fmt.Errorf("bootstrap: freeze observation source %s: %s", src.Name, rec.Reason)
+			}
+			m.CollectionSources = append(m.CollectionSources, rec)
+			sources = append(sources, round.snapshots...)
+			continue
+		}
 		if src.Path == "" {
 			continue
 		}

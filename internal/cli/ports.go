@@ -276,14 +276,33 @@ func printEndpoints(a *app, s *session, d *swtele.Device, i *swtele.Interface) {
 			fmt.Fprintf(w, "  ……另有 %d 个，见 swtele endpoints %s --port %s\n", len(macs)-10, d.Identity.Mgmt, i.Name)
 			break
 		}
-		var ips []string
-		for _, r := range s.v.Ledger.ARPByMAC(e.MAC) {
-			if ip := r.Entry.IP.String(); !slices.Contains(ips, ip) {
-				ips = append(ips, ip)
-			}
-		}
+		ips := s.attachedIPs(d, e)
 		fmt.Fprintf(w, "  %s VLAN %d %s\n", e.MAC, e.VLAN, strings.Join(ips, "、"))
 	}
+}
+
+// A learning port can carry transit traffic. Display an IP only when the
+// scoped MAC and the individual IP agree on this attachment and sample window.
+func (s *session) attachedIPs(d *swtele.Device, e swtele.MACEntry) []string {
+	opts := s.v.LocationOptions()
+	opts.Site, opts.VLAN = d.Identity.Site, e.VLAN
+	location := s.v.Locate(e.MAC.String(), opts)
+	port, ok := location.Attachment()
+	if !ok || port.Mgmt != d.Identity.Mgmt.String() || swtele.InterfaceKey(port.Interface) != swtele.InterfaceKey(e.Port) {
+		return nil
+	}
+	ips := make([]string, 0, len(location.Bindings))
+	for _, b := range location.Bindings {
+		if !b.IP.IsValid() || slices.Contains(ips, b.IP.String()) {
+			continue
+		}
+		l := s.v.Locate(b.IP.String(), opts)
+		p, ok := l.Attachment()
+		if ok && l.MAC == e.MAC && p.Mgmt == port.Mgmt && p.Interface == port.Interface && p.VLAN == e.VLAN {
+			ips = append(ips, b.IP.String())
+		}
+	}
+	return ips
 }
 
 var driftNames = map[string]string{"mode": "端口模式", "vlans": "允许 VLAN", "admin": "管理状态", "aggregate": "聚合归属"}

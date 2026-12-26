@@ -8,7 +8,6 @@ import (
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
-
 	"github.com/gatework/swtele"
 )
 
@@ -62,11 +61,17 @@ func retainForwarding(full, parent, current *swtele.Device, receipt *cache.Recei
 			if dr.Dimension == dim && dr.Status != evidence.StatusUnsupported {
 				full.L3.Forwarding = nil
 				delete(full.Collected, dim)
+				full.Coverage = full.Coverage.With(dim, evidence.StatusFailed)
 				return
 			}
 		}
 	}
-	if parent == nil || !full.SameInventoryDevice(parent.Identity) {
+	if parent == nil || !full.SameObservation(parent.Identity) {
+		if full != current && full.Coverage.Status(dim) != evidence.StatusNotRequested {
+			full.L3.Forwarding = nil
+			delete(full.Collected, dim)
+			full.Coverage = full.Coverage.With(dim, evidence.StatusNotRequested)
+		}
 		return
 	}
 	if len(parent.L3.Forwarding) != 0 || parent.Coverage.Status(dim) != evidence.StatusNotRequested {
@@ -97,7 +102,7 @@ func retainRouteLookups(full, parent, current *swtele.Device, rc *cache.Receipt)
 			}
 		}
 	}
-	sameParent := parent != nil && full.SameInventoryDevice(parent.Identity)
+	sameParent := parent != nil && full.SameObservation(parent.Identity)
 	if sameParent && !missingScope && (requested == "" || len(current.L3.Lookups) > 0) {
 		for _, o := range parent.L3.Lookups {
 			latest.RecordLookup(o)

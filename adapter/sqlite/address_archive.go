@@ -11,26 +11,30 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/ledger"
 )
 
 // Lookup returns every matching ARP record and forwarding entry of a batch.
 // An IP query follows each resolved IP-to-MAC binding, including conflicts.
-func (h *History) Lookup(ctx context.Context, batch string, ip netip.Addr, mac swtele.MAC) ([]workflow.AddressEvidence, error) {
+func (h *History) Lookup(ctx context.Context, batch string, ip netip.Addr, mac swtele.MAC) ([]history.AddressEvidence, error) {
 	if !ip.IsValid() && mac.IsZero() {
 		return nil, errors.New("sqlite: an IP or MAC is required")
 	}
-	out := []workflow.AddressEvidence{}
+	out := []history.AddressEvidence{}
 	err := h.transaction(ctx, true, func(tx *sql.Tx) error {
 		if err := checkDetailed(ctx, tx, batch); err != nil {
 			return err
 		}
-		return visitAddresses(ctx, tx, batch, ip, mac, func(x workflow.AddressEvidence) { out = append(out, x) })
+		return visitAddresses(ctx, tx, batch, ip, mac, func(x history.AddressEvidence) { out = append(out, x) })
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func checkDetailed(ctx context.Context, tx *sql.Tx, batch string) error {
@@ -43,15 +47,15 @@ func checkDetailed(ctx context.Context, tx *sql.Tx, batch string) error {
 }
 
 // DeviceEntries returns one reporting device's complete table in its original order.
-func (h *History) DeviceEntries(ctx context.Context, batch, device string, dim evidence.Dimension) ([]workflow.AddressEvidence, error) {
+func (h *History) DeviceEntries(ctx context.Context, batch, device string, dim evidence.Dimension) ([]history.AddressEvidence, error) {
 	_, rows, err := h.DeviceTable(ctx, batch, device, dim, netip.Addr{}, swtele.MAC{})
 	return rows, err
 }
 
 // DeviceTable resolves the reporter before filtering its rows. Coverage remains
 // available for an empty result, including when the device rejected the command.
-func (h *History) DeviceTable(ctx context.Context, batch, device string, dim evidence.Dimension, ip netip.Addr, mac swtele.MAC) (workflow.TableEvidence, []workflow.AddressEvidence, error) {
-	meta := workflow.TableEvidence{Batch: batch}
+func (h *History) DeviceTable(ctx context.Context, batch, device string, dim evidence.Dimension, ip netip.Addr, mac swtele.MAC) (history.TableEvidence, []history.AddressEvidence, error) {
+	meta := history.TableEvidence{Batch: batch}
 	var table string
 	switch dim {
 	case swtele.DimARP:
@@ -65,30 +69,34 @@ func (h *History) DeviceTable(ctx context.Context, batch, device string, dim evi
 	if a, err := netip.ParseAddr(device); err == nil {
 		device = a.Unmap().String()
 	}
-	out := []workflow.AddressEvidence{}
+	out := []history.AddressEvidence{}
 	err := h.transaction(ctx, true, func(tx *sql.Tx) error {
 		if err := checkDetailed(ctx, tx, batch); err != nil {
 			return err
 		}
 		const resolve = `WITH matches AS (
-    SELECT m.host,m.name,t.id,t.device_id,t.sampled,t.coverage,
+    SELECT m.host,m.name,t.id,t.device_id,t.sampled,t.coverage,t.host AS reporter,t.dimension,
     CASE WHEN m.host=?2 THEN 1 WHEN t.device_id=?2 THEN 2 ELSE 3 END AS priority
     FROM hist_member m JOIN hist_table t ON t.id=m.%s
     WHERE m.batch=?1 AND (m.host=?2 OR t.device_id=?2 OR m.name=?2 COLLATE NOCASE)
-   ) SELECT id,host,name,device_id,sampled,coverage,count(*) OVER ()
+   ) SELECT id,host,name,device_id,sampled,coverage,reporter,dimension,count(*) OVER ()
      FROM matches WHERE priority=(SELECT min(priority) FROM matches) LIMIT 1`
 		var n int
-		var source string
+		var source, reporter string
+		var dimension evidence.Dimension
 		var at sql.NullInt64
-		err := tx.QueryRowContext(ctx, fmt.Sprintf(resolve, table), batch, device).Scan(&source, &meta.Mgmt, &meta.Name, &meta.DeviceID, &at, &meta.Coverage, &n)
+		err := tx.QueryRowContext(ctx, fmt.Sprintf(resolve, table), batch, device).Scan(&source, &meta.Mgmt, &meta.Name, &meta.DeviceID, &at, &meta.Coverage, &reporter, &dimension, &n)
 		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("%w: %s", workflow.ErrNoDevice, device)
+			return fmt.Errorf("%w: %s", ledger.ErrNoDevice, device)
 		}
 		if err != nil {
 			return storageError("find historical device", err)
 		}
 		if n > 1 {
 			return fmt.Errorf("设备名称 %q 在批次 %s 中不唯一，请用管理地址", device, batch)
+		}
+		if reporter != meta.Mgmt || dimension != dim {
+			return fmt.Errorf("%w: address table for %s in %s", ErrBatchConflict, meta.Mgmt, batch)
 		}
 		if at.Valid {
 			meta.ObservedAt = stamp(at.Int64)
@@ -97,49 +105,104 @@ func (h *History) DeviceTable(ctx context.Context, batch, device string, dim evi
 		args := []any{batch, source}
 		if ip.IsValid() {
 			if dim == swtele.DimARP {
-				query += " AND a.ip=?"
+				query += " AND a.ip IN (?,?)"
 			} else {
 				// The IP may be resolved by a different device's ARP table.
 				query += ` AND a.mac IN (SELECT binding.mac FROM hist_member reporter
       JOIN hist_address binding ON binding.source=reporter.arp
-      WHERE reporter.batch=? AND binding.ip=? AND binding.incomplete=0 AND binding.mac<>'')`
+      WHERE reporter.batch=? AND binding.ip IN (?,?) AND binding.incomplete=0 AND binding.mac<>'')`
 				args = append(args, batch)
 			}
-			args = append(args, ip.Unmap().String())
+			key := ip.Unmap().String()
+			args = append(args, key, mappedIP(key))
 		}
 		if !mac.IsZero() {
 			query += " AND a.mac=?"
 			args = append(args, mac.String())
 		}
-		return readAddresses(ctx, tx, query+" ORDER BY a.ordinal", args, batch, func(x workflow.AddressEvidence) { out = append(out, x) }, nil)
+		if err := readAddresses(ctx, tx, query+" ORDER BY a.ordinal", args, batch, func(x history.AddressEvidence) { out = append(out, x) }, nil); err != nil {
+			return err
+		}
+		if ip.IsValid() || !mac.IsZero() {
+			return nil
+		}
+		return verifyAddressTable(ctx, tx, meta, dim, source, out)
 	})
-	return meta, out, err
+	if err != nil {
+		return history.TableEvidence{}, nil, err
+	}
+	return meta, out, nil
 }
 
-const addressFields = `SELECT m.host,t.device_id,m.name,t.sampled,t.coverage,t.dimension,a.ip,a.mac,a.port,a.vlan,a.vrf,a.kind,a.remote,a.incomplete,a.age,0 `
+// A complete table must match the recorded source, even when no rows remain.
+// Only this reporter's identity is needed. A filtered seek cannot make this
+// check and must not expand into a full table scan.
+func verifyAddressTable(ctx context.Context, tx *sql.Tx, meta history.TableEvidence, dim evidence.Dimension, source string, rows []history.AddressEvidence) error {
+	const q = `SELECT d.id,d.model FROM hist_member m JOIN hist_device d ON d.id=m.device
+		WHERE m.batch=? AND m.host=?`
+	var digest evidence.Digest
+	var body []byte
+	if err := tx.QueryRowContext(ctx, q, meta.Batch, meta.Mgmt).Scan(&digest, &body); err != nil {
+		return storageError("read address reporter", err)
+	}
+	var reporter struct {
+		Identity device.Device `json:"identity"`
+	}
+	if evidence.DigestOf(body) != digest || json.Unmarshal(body, &reporter) != nil ||
+		reporter.Identity.Mgmt.String() != meta.Mgmt || reporter.Identity.Normalize().ID != meta.DeviceID {
+		return fmt.Errorf("%w: address reporter %s in %s", ErrBatchConflict, meta.Mgmt, meta.Batch)
+	}
+	var entries []any
+	if len(rows) > 0 {
+		entries = make([]any, len(rows))
+		for i, row := range rows {
+			if dim == swtele.DimARP {
+				entries[i] = row.ARP
+			} else {
+				entries[i] = row.FDB
+			}
+		}
+	}
+	got, err := addressDigest(swtele.ObservationKey(reporter.Identity), dim, meta.ObservedAt, meta.Coverage, entries)
+	if err != nil {
+		return err
+	}
+	if got != source {
+		return fmt.Errorf("%w: %s table for %s in %s", ErrBatchConflict, dim, meta.Mgmt, meta.Batch)
+	}
+	return nil
+}
+
+// Preserve malformed hits for readAddress to reject. Filtering them out would
+// make a damaged table look like a successful search with no matches.
+const addressFields = `SELECT m.host,t.device_id,m.name,t.sampled,t.coverage,
+    CASE WHEN t.host=m.host AND m.arp<>m.fdb AND
+        ((t.id=m.arp AND t.dimension='arp') OR (t.id=m.fdb AND t.dimension='mac'))
+        THEN t.dimension ELSE '' END,a.ip,a.mac,a.port,a.vlan,a.vrf,a.kind,a.remote,a.incomplete,a.age,0 `
 const allAddresses = addressFields + ` FROM hist_member m JOIN hist_table t ON t.id=m.%s JOIN hist_address a ON a.source=t.id WHERE m.batch=?`
 
 // Select one version per reporting host, then seek to the composite
 // (address,source) key. This also bounds searches for frequently seen MACs
 // which can recur in thousands of historical versions.
-const addressByIP = addressFields + ` FROM hist_member m CROSS JOIN hist_address a INDEXED BY hist_lookup_ip ON a.source=m.arp AND a.ip=?
+const addressByIP = addressFields + ` FROM hist_member m CROSS JOIN hist_address a INDEXED BY hist_lookup_ip ON a.source=m.arp AND a.ip IN (?,?)
  CROSS JOIN hist_table t ON t.id=a.source WHERE m.batch=? ORDER BY m.host,a.ordinal`
 const addressByMAC = addressFields + ` FROM json_each(?) needle CROSS JOIN hist_member m
  CROSS JOIN hist_address a INDEXED BY hist_lookup_mac ON a.source=m.%s AND a.mac=needle.value
  CROSS JOIN hist_table t ON t.id=a.source WHERE m.batch=? ORDER BY m.host,a.ordinal`
 
-func visitAddresses(ctx context.Context, tx *sql.Tx, batch string, ip netip.Addr, mac swtele.MAC, visit func(workflow.AddressEvidence)) error {
+func visitAddresses(ctx context.Context, tx *sql.Tx, batch string, ip netip.Addr, mac swtele.MAC, visit func(history.AddressEvidence)) error {
 	tables := []string{"arp", "fdb"}
 	var macs []string
 	switch {
 	case ip.IsValid():
-		matched := func(x workflow.AddressEvidence) {
+		matched := func(x history.AddressEvidence) {
 			visit(x)
 			if !x.ARP.Incomplete && !x.ARP.MAC.IsZero() {
 				macs = append(macs, x.ARP.MAC.String())
 			}
 		}
-		if err := readAddresses(ctx, tx, addressByIP, []any{ip.Unmap().String(), batch}, batch, matched, nil); err != nil {
+		key := ip.Unmap().String()
+		if err := readAddresses(ctx, tx, addressByIP, []any{key, mappedIP(key), batch}, batch, matched, nil); err != nil {
 			return err
 		}
 		if len(macs) == 0 {
@@ -170,7 +233,7 @@ func visitAddresses(ctx context.Context, tx *sql.Tx, batch string, ip netip.Addr
 	return nil
 }
 
-func readAddresses(ctx context.Context, tx *sql.Tx, query string, args []any, batch string, visit func(workflow.AddressEvidence), counts map[string]map[string]int) error {
+func readAddresses(ctx context.Context, tx *sql.Tx, query string, args []any, batch string, visit func(history.AddressEvidence), counts map[string]map[string]int) error {
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("sqlite: select addresses: %w", err)
@@ -197,8 +260,8 @@ func readAddresses(ctx context.Context, tx *sql.Tx, query string, args []any, ba
 	return nil
 }
 
-func readAddress(r *sql.Rows, cardinality *int) (workflow.AddressEvidence, error) {
-	var x workflow.AddressEvidence
+func readAddress(r *sql.Rows, cardinality *int) (history.AddressEvidence, error) {
+	var x history.AddressEvidence
 	var at, age sql.NullInt64
 	var ip, vrf, remote sql.NullString
 	var incomplete sql.NullBool
@@ -231,7 +294,7 @@ func readAddress(r *sql.Rows, cardinality *int) (workflow.AddressEvidence, error
 			a.Age = swtele.Some(time.Duration(age.Int64))
 		}
 		x.ARP = &a
-	} else {
+	} else if dim == string(swtele.DimMAC) {
 		e := swtele.MACEntry{MAC: mac, VLAN: vlan, Port: port, Kind: swtele.MACKind(kind)}
 		if remote.Valid {
 			var err error
@@ -241,6 +304,8 @@ func readAddress(r *sql.Rows, cardinality *int) (workflow.AddressEvidence, error
 			}
 		}
 		x.FDB = &e
+	} else {
+		return x, fmt.Errorf("%w: invalid address table for %s", ErrBatchConflict, x.Mgmt)
 	}
 	return x, nil
 }

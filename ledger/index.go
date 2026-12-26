@@ -80,7 +80,8 @@ func IndexDevice(d *swtele.Device) DeviceIndex {
 	return e
 }
 
-func (e DeviceIndex) selectionDevice() *swtele.Device {
+// SelectionDevice reconstructs just the inventory and observed aliases used by Device.Matches.
+func (e DeviceIndex) SelectionDevice() *swtele.Device {
 	d := &swtele.Device{Identity: e.Identity}
 	d.System.Hostname, d.System.Model = e.Hostname, e.Model
 	if e.LearnedModel != "" {
@@ -156,7 +157,7 @@ func (m Manifest) SelectedHosts(s Selection) map[string]bool {
 		if s.Hosts != nil && !s.Hosts[h] {
 			continue
 		}
-		d := e.selectionDevice()
+		d := e.SelectionDevice()
 		if !slices.ContainsFunc(s.Selectors, func(sel device.Selector) bool { return !d.Matches(sel, e.Identity) }) {
 			selected[h] = true
 		}

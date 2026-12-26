@@ -2,14 +2,15 @@ package store
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io/fs"
+
+	"github.com/gatework/netops/evidence"
 )
 
 // PruneArchived retains the latest publication and never unlinks an unindexed batch,
 // including a concurrent publication that appeared after the backfill scan.
-func (s *Store) PruneArchived(ctx context.Context, keep int, preview bool, indexed map[string]bool) (int, error) {
+func (s *Store) PruneArchived(ctx context.Context, keep int, preview bool, indexed map[string]evidence.Digest) (int, error) {
 	if keep <= 0 || (s.root == nil && preview) {
 		return 0, nil
 	}
@@ -21,12 +22,8 @@ func (s *Store) PruneArchived(ctx context.Context, keep int, preview bool, index
 		return 0, err
 	}
 	defer lock.Close()
-	all, err := s.batches()
+	all, latest, err := s.committedBatches(ctx, "")
 	if err != nil {
-		return 0, err
-	}
-	latest, err := s.readLatest(ctx)
-	if err != nil && !errors.Is(err, ErrNoBatch) {
 		return 0, err
 	}
 	var expired []string
@@ -37,8 +34,17 @@ func (s *Store) PruneArchived(ctx context.Context, keep int, preview bool, index
 		if id == latest {
 			continue
 		}
-		if !indexed[id] {
+		if !indexed[id].Valid() {
 			return 0, fmt.Errorf("store: batch %s has not been archived; retry prune", id)
+		}
+		// The archive scan ran before acquiring this lock. Match the file
+		// being unlinked to its checkpoint, including after detail expiry.
+		body, err := s.root.Read(ctx, "ledger/"+id+"/manifest.json", manifestLimit)
+		if err != nil {
+			return 0, fmt.Errorf("store: verify batch %s before pruning: %w", id, err)
+		}
+		if evidence.DigestOf(body) != indexed[id] {
+			return 0, fmt.Errorf("store: batch %s differs from its archive", id)
 		}
 		expired = append(expired, id)
 	}

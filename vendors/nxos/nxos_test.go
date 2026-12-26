@@ -197,3 +197,17 @@ func TestBGPConfiguredAndCapablePeerCounts(t *testing.T) {
 		}
 	}
 }
+
+func TestPortChannelCoverageDistinguishesTruncation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		tail     string
+		complete bool
+	}{{" --", true}, {"", false}, {" Eth1/9(P) garbage", false}, {" Eth1/9(P) Ethernet1/9(P)", false}, {"\n  Eth1/9(P)", true}} {
+		c := capture.Capture{Prompt: "leaf1#", Outputs: []capture.Output{out("show port-channel summary", pc+"102 Po102(SU) Eth LACP"+tc.tail+"\n")}}
+		d, err := nxos.Decode(t.Context(), device.Device{}, c, nxos.Options{})
+		if err != nil || d.Coverage.Status(swtele.DimAggregates).Complete() != tc.complete {
+			t.Errorf("tail %q: %v, %v", tc.tail, d.Coverage.Status(swtele.DimAggregates), err)
+		}
+	}
+}

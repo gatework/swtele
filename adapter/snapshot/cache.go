@@ -48,5 +48,5 @@ func (c *Cache) Load(ctx context.Context, host netip.Addr) (capture.Capture, err
 	if !ok {
 		return capture.Capture{}, fmt.Errorf("snapshot: %s: %w", host, fs.ErrNotExist)
 	}
-	return restoreStoredOrder(input), nil
+	return input, nil
 }

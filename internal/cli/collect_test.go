@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/netip"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,13 +24,15 @@ import (
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
+	"github.com/gatework/swtele/locate"
 )
 
 // oneHostRound supplies only the selected device's new answers.
 type oneHostRound struct {
-	failed []string
-	source workflow.Source
-	input  capture.Capture
+	failed  []string
+	partial []string
+	source  workflow.Source
+	input   capture.Capture
 }
 
 func (o oneHostRound) Source() workflow.Source { return o.source }
@@ -36,7 +42,7 @@ func (o oneHostRound) Collect(_ context.Context, _ device.Selector, _ *ledger.Le
 		events.Started(o.input.Host)
 		events.Finished(o.input.Host, true)
 	}
-	return workflow.CollectResult{Devices: 1 + len(o.failed), Failed: o.failed, Collected: 1, Captures: []capture.Capture{o.input}}, nil
+	return workflow.CollectResult{Devices: 1 + len(o.failed), Failed: o.failed, Partial: o.partial, Collected: 1, Captures: []capture.Capture{o.input}}, nil
 }
 func (o oneHostRound) Refresh(ctx context.Context, _ []netip.Addr, _ []evidence.Dimension, events workflow.CollectionEvents) (workflow.CollectResult, error) {
 	return o.Collect(ctx, device.Selector{}, nil, events)
@@ -156,6 +162,44 @@ func (o oneHostRound) Targets(sel device.Selector, _ *ledger.Ledger) ([]device.D
 	return nil, nil
 }
 
+type shortProgressOutput struct{ writes int }
+
+func (w *shortProgressOutput) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes == 1 {
+		return len(p), nil
+	}
+	return len(p) - 1, nil
+}
+
+func TestProgressFinalWritePreservesPublishedBatch(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{{"collect"}, {"device", "192.0.2.1", "--collect"}} {
+		t.Run(args[0], func(t *testing.T) {
+			t.Parallel()
+			diag := &shortProgressOutput{}
+			a := &app{env: Env{Home: t.TempDir(), Now: time.Now, Stdout: io.Discard, Stderr: diag}}
+			r, err := a.load(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			round := refreshInputs(t, time.Now().Add(-time.Hour))
+			r.App.Collector, r.App.Refresher = round, round
+			cmd := a.root()
+			a.invocation = ncli.Configure(cmd)
+			cmd.SetArgs(args)
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(diag)
+			err = cmd.ExecuteContext(t.Context())
+			committed, ok := errors.AsType[*workflow.BatchCommittedError](err)
+			batch, readErr := r.App.Ledgers.Latest(t.Context())
+			if !errors.Is(err, io.ErrShortWrite) || !ok || readErr != nil || committed.Batch != batch {
+				t.Fatalf("progress writes %d, result %v, latest %q: %v", diag.writes, err, batch, readErr)
+			}
+		})
+	}
+}
+
 func TestWatchReportsPublishedPartialBatch(t *testing.T) {
 	t.Parallel()
 	var out bytes.Buffer
@@ -191,5 +235,161 @@ func TestWatchReportsPublishedPartialBatch(t *testing.T) {
 		if rec.Status != "failed" || !strings.Contains(rec.Summary, part) || !strings.Contains(rec.Reason, "采集失败") {
 			t.Fatalf("published batch missing from partial watch: %+v", rec)
 		}
+	}
+}
+
+func TestCollectionRedactsPostPublicationFailure(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{{"collect"}, {"watch", "--once"}, {"watch", "--rounds=1"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			t.Parallel()
+			archiveErr := errors.New("private-archive-detail")
+			a := &app{env: Env{Home: t.TempDir(), Now: time.Now, Stdout: io.Discard, Stderr: io.Discard}}
+			r, err := a.load(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.App.Collector = refreshInputs(t, time.Now().Add(-time.Hour))
+			r.App.ArchivePublished = func(context.Context, *workflow.View, []locate.Sighting) error { return archiveErr }
+			cmd := a.root()
+			a.invocation = ncli.Configure(cmd)
+			cmd.SetArgs(args)
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			err = cmd.ExecuteContext(t.Context())
+			committed, ok := errors.AsType[*workflow.BatchCommittedError](err)
+			if !ok || !errors.Is(err, archiveErr) || strings.Contains(errText(err), archiveErr.Error()) || !strings.Contains(errText(err), committed.Batch) {
+				t.Fatalf("lost batch or exposed private detail: %v", err)
+			}
+		})
+	}
+}
+
+func TestCollectTextDistinguishesPartialEvidence(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	a := &app{env: Env{Home: t.TempDir(), Now: time.Now, Stdout: &out, Stderr: io.Discard}}
+	r, err := a.load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	round := refreshInputs(t, time.Now().Add(-time.Hour))
+	round.partial = []string{"192.0.2.1"}
+	r.App.Collector = round
+	cmd := a.root()
+	a.invocation = ncli.Configure(cmd)
+	cmd.SetArgs([]string{"collect"})
+	cmd.SetOut(&out)
+	cmd.SetErr(io.Discard)
+	err = cmd.ExecuteContext(t.Context())
+	if err == nil || strings.Contains(out.String(), "成功 1 台") || !strings.Contains(out.String(), "证据不完整 1 台") {
+		t.Fatalf("partial collection looked successful: %v, %s", err, &out)
+	}
+}
+
+func TestCollectionScopeMatchesPreview(t *testing.T) {
+	t.Parallel()
+	l := newRiskLedger(t)
+	ctx := t.Context()
+	config := filepath.Join(l.home, ".gatework")
+	if err := os.MkdirAll(config, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const devices = `devices:
+  - {id: one, name: new-a, site: east, mgmt: 192.0.2.1, platform: nxos}
+  - {id: two, name: new-b, site: east, mgmt: 192.0.2.2, platform: nxos}
+  - {id: changed, name: new-c, site: east, mgmt: 192.0.2.3, platform: nxos}
+`
+	for file, body := range map[string]string{"devices.yml": devices, "swtele.yml": "inventory: devices.yml\n"} {
+		if err := os.WriteFile(filepath.Join(config, file), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	old := make([]*swtele.Device, 0, 3)
+	for idx, id := range []string{"one", "two", "three"} {
+		addr := netip.AddrFrom4([4]byte{192, 0, 2, byte(idx + 1)})
+		d := swtele.New(device.Device{ID: id, Name: "old-" + id, Site: "west", Mgmt: addr, Platform: "nxos"}, at)
+		d.System.Hostname = "seen-" + id
+		d.Config = &swtele.DeviceConfig{Hostname: "config-" + id}
+		old = append(old, d)
+	}
+	l.save(t, old...)
+	a := &app{env: Env{Home: l.home, Now: time.Now}}
+	r, err := a.load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := r.App.CollectionBase(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "exclude observed alias",
+			args: []string{"--select", "site=east", "--exclude", "hostname=seen-one"},
+			want: []string{"two", "changed"},
+		},
+		{
+			name: "exclude backup alias",
+			args: []string{"site=east", "--select", "platform=nxos", "--exclude", "hostname=config-two"},
+			want: []string{"one", "changed"},
+		},
+		{
+			name: "old alias and current site",
+			args: []string{"hostname=seen-one", "--select", "site=east"},
+			want: []string{"one"},
+		},
+		{name: "address reused", args: []string{"site=east", "--select", "hostname=seen-three"}},
+		{name: "nothing left", args: []string{"hostname=new-b", "--exclude", "hostname=seen-two"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd, _, err := OperatorCommands().Find([]string{"collect"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.ParseFlags(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := selectDevices(cmd, cmd.Flags().Args())
+			if err != nil {
+				t.Fatal(err)
+			}
+			sel, err := r.CollectionSelector(t.Context(), parsed.positional, parsed.flags)
+			if len(tc.want) == 0 {
+				if err == nil {
+					t.Fatal("empty intersection must not expand to the entire inventory")
+				}
+				if _, err := r.PlanCollection(t.Context(), parsed.positional, parsed.flags); err == nil {
+					t.Fatal("empty preview must fail")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			targets, err := r.App.Refresher.Targets(sel, parent.Ledger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var plan bootstrap.CollectionPlan
+			args := append([]string{"collect", "--dry-run"}, tc.args...)
+			l.run(t, ExitOK, &plan, args...)
+			actual, preview := []string{}, []string{}
+			for _, d := range targets {
+				actual = append(actual, d.ID)
+			}
+			for _, d := range plan.Devices {
+				preview = append(preview, d.Device.ID)
+			}
+			if !slices.Equal(actual, tc.want) || !slices.Equal(preview, tc.want) {
+				t.Fatalf("actual %v preview %v, want %v", actual, preview, tc.want)
+			}
+		})
 	}
 }

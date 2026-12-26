@@ -38,6 +38,7 @@ type PortConfig struct {
 type ConfigurationBackup struct {
 	At        time.Time       `json:"observed_at"`
 	Digest    evidence.Digest `json:"sha256"`
+	Bytes     int             `json:"bytes"`
 	DeviceKey string          `json:"device_key"`
 	Procedure evidence.Digest `json:"procedure_sha256"`
 }

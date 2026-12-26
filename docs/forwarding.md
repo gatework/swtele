@@ -111,12 +111,15 @@ JSON 中每条下一跳分别保存 `preference` 和 `metric`，对应表中的 
 
 从设备实际运行的 FIB 或已选 RIB 导出可选的 `forwarding.json`。在构建批次时用 `--forwarding FILE` 指定它。顶层键是对应设备的管理地址，每个设备可以有多个 VRF。每个设备、VRF 与地址族的组合只出现一次。支持 `ipv4` 和 `ipv6`。显式提供的设备表集覆盖该设备从原始回显解析的表集。
 
+表级字段 `source` 可取 `fib` 或 `rib`。已知来源的空表也应填写此项，以便明确区分没有已安装路径和没有已选路由。缺省时根据条目的 `installed` 或 `selected` 证据判断。来源与条目矛盾会使导入失败。
+
 ```json
 {
   "192.0.2.1": [
     {
       "vrf": "blue",
       "family": "ipv4",
+      "source": "fib",
       "observed_at": "2026-05-01T08:01:00Z",
       "coverage": "complete",
       "entries": [
@@ -180,6 +183,6 @@ swtele path 192.0.2.10 203.0.113.10 --batch BATCH_ID --detail
 
 导入时，规范化的转发表和原采样时间随设备保存在批次中，每台有转发表的设备在清单中记录 `forwarding_sha256`。读取历史批次时核对这个摘要，原始输入文件移走后仍可复查。导入新快照可更新整张表。在线刷新其他维度时，已有路由表和单地址点查保留原采样时间。点查按设备、VRF、目的地址、RIB 或 CEF 来源分别更新。某一来源的新拒绝或明确无路由会取代该来源的旧答案。接口和路由表的采样时间相隔过久时，查询会在相应分支提示时间差。
 
-SQLite schema 5 在批次归档时索引前缀。查询 IP 可按该地址的祖先前缀找最长匹配，查询 CIDR 还会读取网段内的更具体前缀。每台设备的 VRF、地址族、采样时间、覆盖状态和 RIB/FIB 来源单独保存，重复观测到的同一组路由条目共用索引记录。读取命中条目时会核对其内容的 SHA-256。尚无索引的历史批次可从原台账重放。要为保留的旧批次建立索引，可执行 `swtele ledger backfill`。详细历史到期后，保留窗口内仍有设备引用的路由条目可继续查询。
+SQLite schema 6 在批次归档时索引前缀。查询 IP 可按该地址的祖先前缀找最长匹配，查询 CIDR 还会读取网段内的更具体前缀。每台设备的 VRF、地址族、采样时间、覆盖状态和 RIB/FIB 来源单独保存，重复观测到的同一组路由条目共用索引记录。读取命中条目时会核对其内容的 SHA-256。尚无索引的历史批次可从原台账重放。要为尚未入库的同版本批次建立索引，可执行 `swtele ledger backfill`。详细历史到期后，保留窗口内仍有设备引用的路由条目可继续查询。
 
 Cisco 对 RIB 点查中路由描述块的定义，以及 CEF 输出中 attached、receive 和 nexthop 的说明，分别见 [IOS IP Routing Command Reference](https://www.cisco.com/c/en/us/td/docs/ios/iproute_pi/command/reference/iri_book/iri_pi2.html) 和 [IOS IP Switching Command Reference](https://www.cisco.com/c/en/us/td/docs/ios-xml/ios/ipswitch/command/isw-cr-book/isw-s1.html)。

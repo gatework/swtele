@@ -18,8 +18,8 @@ import (
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
-
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
@@ -75,7 +75,7 @@ type session struct {
 
 type queryFreshness struct {
 	PeerTables      []query.PeerTableEvidence `json:"peer_tables,omitempty"`
-	Tables          []workflow.TableEvidence  `json:"tables,omitempty"`
+	Tables          []history.TableEvidence   `json:"tables,omitempty"`
 	Expired         []string                  `json:"expired_batches,omitempty"`
 	Assessment      *ruleCoverage             `json:"assessment,omitempty"`
 	Mode            string                    `json:"mode"`
@@ -438,6 +438,7 @@ func (a *app) runtimeSession(cmd *cobra.Command, s *session, sel selection, sp *
 		a.readErr = err
 	}
 	v := &workflow.View{}
+	s.r.Config.SetLocationPolicy(&v.Manifest)
 	v.Ledger, v.Graph = runtimeTopology(string(mode), a.env.Now().UTC(), devs, s.r.Inventory.All())
 	if withPrev && mode != cache.ModeLive {
 		// A previous ledger is only a comparison sample, never a source of
@@ -519,25 +520,4 @@ func ledgerFreshness(s *session, selected []*swtele.Device, sp *refreshSpec) *qu
 		out.Devices = append(out.Devices, f)
 	}
 	return out
-}
-
-// collectionSelectors intersects the flags with positional selectors before collection.
-func collectionSelectors(cmd *cobra.Command, args []string, inv *device.Inventory) (device.Selector, error) {
-	sel, err := selectDevices(cmd, args)
-	if err != nil || sel.flags.Empty() {
-		return sel.positional, err
-	}
-	if sel.positional.Empty() {
-		return sel.flags, nil
-	}
-	var hosts []string
-	for _, d := range inv.Select(sel.flags) {
-		if sel.positional.Match(d) {
-			hosts = append(hosts, d.Mgmt.String())
-		}
-	}
-	if len(hosts) == 0 {
-		return device.Selector{}, errors.New("清单中没有匹配的设备")
-	}
-	return device.ParseSelector(hosts...)
 }

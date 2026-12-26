@@ -288,8 +288,7 @@ func ifLine(text string, i *swtele.Interface) bool {
 		}
 	}
 	if items, ok := counterItems(text); ok {
-		counters(i, items)
-		return true
+		return counters(i, items)
 	}
 	return ifIgnored.MatchString(text)
 }
@@ -311,21 +310,26 @@ func counterItems(text string) ([]counterItem, bool) {
 	return out, len(out) > 0
 }
 
-func counters(i *swtele.Interface, items []counterItem) {
+func counters(i *swtele.Interface, items []counterItem) bool {
 	c := &i.Counters
+	// IOS prints packet counts and octets on the same line. An absent
+	// direction must not turn the other direction into the first sample.
+	var direction *swtele.Direction
 	for _, it := range items {
 		v := clidoc.Uint(it.value)
 		switch it.label {
 		case "packets input":
-			c.In.Packets = v
+			direction = &c.In
+			direction.Packets = v
 		case "packets output":
-			c.Out.Packets = v
+			direction = &c.Out
+			direction.Packets = v
 		case "bytes":
-			if !c.In.Octets.OK {
-				c.In.Octets = v
-			} else {
-				c.Out.Octets = v
+			if direction == nil {
+				return false
 			}
+			direction.Octets = v
+			direction = nil
 		case "runts":
 			c.Runts = v
 		case "giants":
@@ -358,4 +362,5 @@ func counters(i *swtele.Interface, items []counterItem) {
 			c.Underruns = v
 		}
 	}
+	return true
 }

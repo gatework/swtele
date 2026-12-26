@@ -59,8 +59,8 @@ func (t *ForwardingTable) LongestMatch(target netip.Addr) ([]ForwardingEntry, st
 
 // Source identifies the authoritative entries using evidence from the whole table.
 func (t *ForwardingTable) Source() string {
-	if t.IndexedSource != "" {
-		return t.IndexedSource
+	if source := cmp.Or(t.IndexedSource, t.ObservedSource); source != "" {
+		return source
 	}
 	for _, e := range t.Entries {
 		if e.Installed.OK {
@@ -93,7 +93,7 @@ func (t *ForwardingTable) MatchPrefix(target netip.Prefix) (cover, more []Forwar
 	if !target.IsValid() || !t.Coverage.Complete() || RouteFamily(target.Addr()) != t.Family {
 		return nil, nil, ""
 	}
-	source = cmp.Or(t.IndexedSource, "rib")
+	source = cmp.Or(t.IndexedSource, t.ObservedSource, "rib")
 	bits := -1
 	var candidates bool
 	for _, e := range t.Entries {

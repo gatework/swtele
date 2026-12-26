@@ -11,16 +11,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/evidence"
-
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/report"
-
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/delta"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/internal/bootstrap"
-	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/overlay"
 )
@@ -53,7 +51,9 @@ func (w *dateRange) times(zone *time.Location) (time.Time, time.Time, error) {
 
 func (a *app) backfillCmd() *cobra.Command {
 	return &cobra.Command{Use: "backfill", Short: "从保留的台账恢复结构化历史", Args: cobra.NoArgs, PreRunE: archiveAllBatches, RunE: func(cmd *cobra.Command, _ []string) error {
-		r, err := a.load(cmd.Context())
+		// Backfill uses the published identities and receipts. It must also
+		// work while the live inventory and device credentials are offline.
+		r, err := a.openResources(cmd.Context(), bootstrap.Settings{Pinned: true})
 		if err != nil {
 			return err
 		}
@@ -104,10 +104,10 @@ func (a *app) pruneCmd() *cobra.Command {
 		}
 		if a.json {
 			return a.invocation.WriteResult(struct {
-				workflow.PruneResult
-				Preview   bool                 `json:"dry_run"`
-				Retention workflow.Retention   `json:"retention"`
-				Kept      workflow.PruneResult `json:"kept"`
+				history.PruneResult
+				Preview   bool                `json:"dry_run"`
+				Retention history.Retention   `json:"retention"`
+				Kept      history.PruneResult `json:"kept"`
 			}{counts, preview, r.ArchiveRetention(), kept}, nil)
 		}
 		action, fill, remain := "已删除", "已补录或修复", "当前保留"
@@ -119,7 +119,7 @@ func (a *app) pruneCmd() *cobra.Command {
 		fmt.Fprintf(a.out(), "%s %d 个批次\n", fill, counts.BackfillBatches)
 		for _, line := range []struct {
 			label  string
-			counts workflow.PruneResult
+			counts history.PruneResult
 		}{{action, counts}, {remain, kept}} {
 			c := line.counts
 			fmt.Fprintf(a.out(), "%s：文件批次 %d，外部观测 %d，明细批次 %d，指标样本 %d，日汇总 %d，变化 %d，评估 %d，终端观测 %d\n", line.label, c.FileBatches, c.ExternalPublications, c.Details, c.Samples, c.Daily, c.Changes, c.Risks, c.Endpoints)
@@ -205,7 +205,7 @@ func (a *app) archivedFactsCmd(kind string) *cobra.Command {
 }
 
 // addressCoverage keeps a missing observation distinguishable from a measured empty table.
-func (a *app) addressCoverage(batches []workflow.HistoricalBatch, tables []workflow.TableEvidence) []string {
+func (a *app) addressCoverage(batches []history.Batch, tables []history.TableEvidence) []string {
 	var expired []string
 	counts := map[string]int{}
 	for i := range tables {
@@ -262,14 +262,14 @@ func (a *app) historicalAnalysisCmd(risks bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rows = slices.DeleteFunc(rows, func(row workflow.HistoricalRisk) bool { return a.batch != "" && row.Batch != a.batch })
+			rows = slices.DeleteFunc(rows, func(row history.Risk) bool { return a.batch != "" && row.Batch != a.batch })
 			return emitArchiveRisks(a, &o, rows)
 		}
 		rows, err := r.Archive().Changes(cmd.Context(), from, to)
 		if err != nil {
 			return err
 		}
-		rows = slices.DeleteFunc(rows, func(row workflow.HistoricalChange) bool {
+		rows = slices.DeleteFunc(rows, func(row history.Change) bool {
 			return a.batch != "" && row.Batch != a.batch || len(kinds) > 0 && !slices.Contains(kinds, string(row.Kind))
 		})
 		t := &report.Table{Columns: []string{"基线", "批次", "设备", "类别", "变化", "对象", "之前", "之后"}}
@@ -465,7 +465,7 @@ var macKindText = map[swtele.MACKind]string{
 	swtele.MACRemote: "远端", swtele.MACSystem: "设备本机", swtele.MACOther: "其他",
 }
 
-func appendAddress(t *report.Table, clk clock, kind, vrf string, vlan int, addr netip.Addr, hw swtele.MAC, row workflow.AddressEvidence) bool {
+func appendAddress(t *report.Table, clk clock, kind, vrf string, vlan int, addr netip.Addr, hw swtele.MAC, row history.AddressEvidence) bool {
 	when := clk.time(row.ObservedAt)
 	device := cmp.Or(row.Name, row.Mgmt)
 	if device != row.Mgmt {
@@ -511,7 +511,7 @@ func evpnTable(rows []overlay.Binding, clk clock) *report.Table {
 }
 
 // A single-batch query must distinguish expired evidence from an empty device table.
-func factBatches(ctx context.Context, archive bootstrap.ArchiveReader, batch string, from, to time.Time) ([]workflow.HistoricalBatch, error) {
+func factBatches(ctx context.Context, archive bootstrap.ArchiveReader, batch string, from, to time.Time) ([]history.Batch, error) {
 	if !from.IsZero() || !to.IsZero() {
 		if batch != "" {
 			return nil, invalid("--batch 与 --from/--to 不能组合")
@@ -526,23 +526,23 @@ func factBatches(ctx context.Context, archive bootstrap.ArchiveReader, batch str
 		if batch != "" {
 			return nil, invalid("未知批次 %s", batch)
 		}
-		return []workflow.HistoricalBatch{}, nil
+		return []history.Batch{}, nil
 	}
 	if !b.Detail {
 		return nil, &prunedBatchError{batch: b.Batch}
 	}
-	return []workflow.HistoricalBatch{b}, nil
+	return []history.Batch{b}, nil
 }
 
-func addressRows(ctx context.Context, r *bootstrap.Resources, batches []workflow.HistoricalBatch, kind, device, vrf string, vlan int, addr netip.Addr, hw swtele.MAC) (*report.Table, []workflow.AddressEvidence, []workflow.TableEvidence, error) {
+func addressRows(ctx context.Context, r *bootstrap.Resources, batches []history.Batch, kind, device, vrf string, vlan int, addr netip.Addr, hw swtele.MAC) (*report.Table, []history.AddressEvidence, []history.TableEvidence, error) {
 	t := &report.Table{Columns: []string{"批次", "设备", "采样时间", "覆盖", "IP", "MAC", "端口", "VLAN", "VRF", "类型"}}
-	rows := []workflow.AddressEvidence{}
-	var tables []workflow.TableEvidence
+	rows := []history.AddressEvidence{}
+	var tables []history.TableEvidence
 	for _, b := range batches {
 		if !b.Detail {
 			continue
 		}
-		var found []workflow.AddressEvidence
+		var found []history.AddressEvidence
 		var err error
 		if device == "" {
 			found, err = r.Archive().Lookup(ctx, b.Batch, addr, hw)
@@ -551,12 +551,12 @@ func addressRows(ctx context.Context, r *bootstrap.Resources, batches []workflow
 			if kind == "fdb" {
 				dim = swtele.DimMAC
 			}
-			var meta workflow.TableEvidence
+			var meta history.TableEvidence
 			meta, found, err = r.Archive().DeviceTable(ctx, b.Batch, device, dim, addr, hw)
 			if err == nil {
 				tables = append(tables, meta)
 			}
-			if len(batches) > 1 && errors.Is(err, workflow.ErrNoDevice) {
+			if len(batches) > 1 && errors.Is(err, ledger.ErrNoDevice) {
 				continue
 			}
 		}
@@ -604,7 +604,7 @@ func archiveChangeName(kind delta.Kind) string {
 	}
 }
 
-func emitArchiveRisks(a *app, o *outFlags, rows []workflow.HistoricalRisk) error {
+func emitArchiveRisks(a *app, o *outFlags, rows []history.Risk) error {
 	t := &report.Table{Columns: []string{"批次", "采集设备", "本轮范围", "发现数", "策略来源", "策略摘要"}}
 	for _, row := range rows {
 		count := "—"

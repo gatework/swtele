@@ -5,6 +5,7 @@ declared:
   - ./operator
   - .
   - ./ledger
+  - ./history
   - ./topology
   - ./locate
   - ./check
@@ -44,7 +45,7 @@ rules:
            github.com/gatework/netops/inventory/..., github.com/gatework/netops/bootstrap/...]
 
   - name: domain packages do no I/O
-    packages: [., ./overlay/..., ./catalog/..., ./ledger/..., ./topology/..., ./locate/..., ./check/..., ./delta/..., ./capacity/..., ./query/..., ./path/..., ./metrics/..., ./vendors/..., ./internal/workflow/...]
+    packages: [., ./overlay/..., ./catalog/..., ./ledger/..., ./topology/..., ./locate/..., ./check/..., ./delta/..., ./capacity/..., ./query/..., ./path/..., ./metrics/..., ./history/..., ./vendors/..., ./internal/workflow/...]
     deny: [os, os/exec, io/fs, net, net/http/..., database/sql/..., path/filepath, syscall,
            github.com/gatework/netops/store/..., github.com/gatework/netops/inventory/...]
 
@@ -58,7 +59,11 @@ rules:
 
   - name: adapters use model and port contracts
     packages: [./adapter/...]
-    only_local: [., ./ledger, ./catalog, ./overlay, ./locate, ./metrics, ./internal/workflow]
+    only_local: [., ./ledger, ./catalog, ./overlay, ./locate, ./metrics, ./history]
+
+  - name: history contracts depend only on the observations they describe
+    packages: [./history/...]
+    only_local: [., ./ledger, ./metrics, ./delta, ./locate]
 
   - name: the ledger reads the model only
     packages: [./ledger/...]
@@ -102,15 +107,21 @@ rules:
 
   - name: workflows use injected ports, not adapters or vendors
     packages: [./internal/workflow/...]
-    only_local: [., ./ledger, ./topology, ./locate, ./check, ./delta, ./capacity, ./query, ./path, ./metrics]
+    only_local: [., ./ledger, ./topology, ./locate, ./check, ./delta, ./capacity, ./query, ./path, ./metrics, ./history]
 
   - name: the command line does not reach adapters or vendors directly
     packages: [./internal/cli/...]
     deny: [./adapter/..., ./vendors/...]
 
   - name: only bootstrap reaches the transport
-    packages: [., ./catalog/..., ./overlay/..., ./ledger/..., ./topology/..., ./locate/..., ./path/..., ./check/..., ./delta/..., ./capacity/..., ./metrics/..., ./query/..., ./vendors/..., ./adapter/..., ./internal/workflow/...]
-    deny: [github.com/gatework/net-connector/..., github.com/gatework/expect/...]
+    packages: [., ./catalog/..., ./overlay/..., ./ledger/..., ./topology/..., ./locate/..., ./path/..., ./check/..., ./delta/..., ./capacity/..., ./metrics/..., ./history/..., ./query/..., ./vendors/..., ./adapter/..., ./internal/workflow/...]
+    # profiles exposes pure syntax and decoders. All transport layers remain forbidden.
+    deny: [github.com/gatework/net-connector, github.com/gatework/net-connector/bootstrap/...,
+           github.com/gatework/net-connector/connector/..., github.com/gatework/net-connector/connectortest/...,
+           github.com/gatework/net-connector/driver/..., github.com/gatework/net-connector/script/...,
+           github.com/gatework/net-connector/terminal/..., github.com/gatework/net-connector/transfer/...,
+           github.com/gatework/net-connector/transport/..., github.com/gatework/net-connector/vendors/...,
+           github.com/gatework/expect/...]
     transitive: true
 
   - name: the command line reaches the transport only through bootstrap

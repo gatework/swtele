@@ -10,52 +10,57 @@ import (
 	"io/fs"
 	"time"
 
+	"github.com/gatework/netops/evidence"
 	nstore "github.com/gatework/netops/store"
-
 	"github.com/gatework/swtele/adapter/observations"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/adapter/store"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
+	"github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/metrics"
 )
 
 // ArchiveRetention resolves independent retention periods.
-func (r *Resources) ArchiveRetention() workflow.Retention {
+func (r *Resources) ArchiveRetention() history.Retention {
 	return r.Config.retention()
 }
 
-func (cfg Config) retention() workflow.Retention {
+func (cfg Config) retention() history.Retention {
 	p := cfg.HistoryRetention
-	d := workflow.DefaultRetention()
-	return workflow.Retention{DetailDays: cmp.Or(p.DetailDays, d.DetailDays), SampleDays: cmp.Or(p.SampleDays, d.SampleDays), DailyDays: cmp.Or(p.DailyDays, d.DailyDays), EndpointDays: cmp.Or(p.EndpointDays, cfg.HistoryDays, d.EndpointDays)}
+	d := history.DefaultRetention()
+	return history.Retention{DetailDays: cmp.Or(p.DetailDays, d.DetailDays), SampleDays: cmp.Or(p.SampleDays, d.SampleDays), DailyDays: cmp.Or(p.DailyDays, d.DailyDays), EndpointDays: cmp.Or(p.EndpointDays, cfg.HistoryDays, d.EndpointDays)}
 }
 
-// BackfillHistory indexes unprojected retained publications in chronological order.
-func (r *Resources) BackfillHistory(ctx context.Context) (workflow.BackfillResult, error) {
-	var result workflow.BackfillResult
+// BackfillHistory indexes unprojected retained batches in publication order.
+func (r *Resources) BackfillHistory(ctx context.Context) (history.BackfillResult, error) {
+	var result history.BackfillResult
 	err := r.writeArchive(ctx, func(h *sqlite.History, _ *sql.DB) error {
 		var err error
 		result, _, err = r.syncArchive(ctx, h, false)
 		return err
 	})
+	if err == nil {
+		err = r.repairJournal(ctx)
+	}
 	return result, err
 }
 
 // PruneHistory indexes pending batches before pruning their file and SQLite evidence.
-func (r *Resources) PruneHistory(ctx context.Context, now time.Time, preview bool) (workflow.PruneResult, error) {
-	var out workflow.PruneResult
+func (r *Resources) PruneHistory(ctx context.Context, now time.Time, preview bool) (history.PruneResult, error) {
+	var out history.PruneResult
 	p := r.ArchiveRetention()
 	st, ok := r.App.Ledgers.(*store.Store)
 	if !ok {
 		return out, errors.New("bootstrap: cannot prune non-file ledger")
 	}
 	apply := func(h *sqlite.History, db *sql.DB) error {
-		backfill, indexed, err := r.syncArchive(ctx, h, preview)
+		backfill, retained, err := r.syncArchive(ctx, h, preview)
 		if err != nil {
 			return err
 		}
-		files, err := st.PruneArchived(ctx, r.App.Retain, preview, indexed)
+		files, err := pruneVerified(ctx, st, h, retained, r.App.Retain, preview)
 		if err != nil {
 			return err
 		}
@@ -111,10 +116,14 @@ func (r *Resources) backfillPoint(ctx context.Context, h *sqlite.History, p arch
 			return err
 		}
 	}
-	return r.projectArchive(ctx, h, v, parent, "backfill")
+	rows, err := r.archiveEndpointRows(ctx, v, "", "", time.Time{})
+	if err != nil {
+		return err
+	}
+	return r.projectArchive(ctx, h, v, parent, "backfill", rows)
 }
 
-func (r *Resources) repairArchive(ctx context.Context, h *sqlite.History, byID map[string]archivePoint, preview bool, result *workflow.BackfillResult) error {
+func (r *Resources) repairArchive(ctx context.Context, h *sqlite.History, byID map[string]archivePoint, preview bool, result *history.BackfillResult) error {
 	if h == nil {
 		return nil
 	}
@@ -166,7 +175,10 @@ func (r *Resources) configureArchive(readOnly bool) error {
 	}
 	r.App.PublishedPolicy = body
 	r.App.FreezeExternal = r.freezeObservations
-	r.App.ArchivePublished = func(ctx context.Context, v *workflow.View) error {
+	r.App.ProjectEndpoints = func(ctx context.Context, v *workflow.View) ([]locate.Sighting, error) {
+		return r.archiveEndpointRows(ctx, v, "", "", time.Time{})
+	}
+	r.App.ArchivePublished = func(ctx context.Context, v *workflow.View, rows []locate.Sighting) error {
 		m := v.Manifest
 		previous := cmp.Or(m.Parent, m.Previous)
 		if previous == "" {
@@ -187,7 +199,9 @@ func (r *Resources) configureArchive(readOnly bool) error {
 				}
 			}
 		}
-		return r.writeArchive(ctx, func(h *sqlite.History, _ *sql.DB) error { return r.projectArchive(ctx, h, v, parent, "publication") })
+		return r.writeArchive(ctx, func(h *sqlite.History, _ *sql.DB) error {
+			return r.projectArchive(ctx, h, v, parent, "publication", rows)
+		})
 	}
 	return nil
 }
@@ -207,7 +221,7 @@ func (r *Resources) archiveParent(ctx context.Context, id string) (*workflow.Vie
 	return nil, ledger.ErrNoBatch
 }
 
-func (r *Resources) projectArchive(ctx context.Context, h *sqlite.History, v, parent *workflow.View, source string) error {
+func (r *Resources) projectArchive(ctx context.Context, h *sqlite.History, v, parent *workflow.View, source string, rows []locate.Sighting) error {
 	if v.Manifest.ExternalDigest != "" || len(v.Manifest.ExternalSources) != 0 {
 		if err := r.restoreArchiveSources(ctx, v.Manifest); err != nil {
 			return err
@@ -218,19 +232,16 @@ func (r *Resources) projectArchive(ctx context.Context, h *sqlite.History, v, pa
 	if err != nil {
 		return err
 	}
-	projection.Sightings, err = r.archiveEndpointRows(ctx, v, "", "", time.Time{})
-	if err != nil {
-		return err
-	}
+	projection.Sightings = rows
 	return h.Put(ctx, projection)
 }
 
-func (r *Resources) writeArchive(ctx context.Context, action func(*sqlite.History, *sql.DB) error) error {
+func (r *Resources) writeArchive(ctx context.Context, action func(*sqlite.History, *sql.DB) error) (err error) {
 	db, err := sqlite.OpenWriter(ctx, r.database())
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() { err = errors.Join(err, db.Close()) }()
 	h, err := sqlite.NewHistory(ctx, db)
 	if err != nil {
 		return err
@@ -238,13 +249,41 @@ func (r *Resources) writeArchive(ctx context.Context, action func(*sqlite.Histor
 	return action(h, db)
 }
 
-func (r *Resources) syncArchive(ctx context.Context, h *sqlite.History, preview bool) (workflow.BackfillResult, map[string]bool, error) {
-	var result workflow.BackfillResult
+// pruneVerified restricts the deletion set to the exact publications whose
+// archived detail we can reproduce. PruneArchived rechecks their manifest
+// digests under the writer lock, rejecting newly eligible files on a race.
+func pruneVerified(ctx context.Context, st *store.Store, h *sqlite.History, files []archivePoint, keep int, preview bool) (int, error) {
+	if keep <= 0 || len(files) <= keep {
+		return 0, nil
+	}
+	expired := files[:len(files)-keep]
+	verified := make(map[string]evidence.Digest, len(expired))
+	for _, p := range expired {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if preview && !p.indexed {
+			// A preview cannot install the projection. Verify the inputs that
+			// would be used to create it, without opening a writable database.
+			if _, _, err := st.Load(ctx, p.ID); err != nil {
+				return 0, err
+			}
+		} else if err := h.VerifyDetail(ctx, p.BatchPoint); err != nil {
+			return 0, err
+		}
+		verified[p.ID] = p.Digest
+	}
+	return st.PruneArchived(ctx, keep, preview, verified)
+}
+
+// syncArchive returns the retained files in publication order.
+func (r *Resources) syncArchive(ctx context.Context, h *sqlite.History, preview bool) (history.BackfillResult, []archivePoint, error) {
+	var result history.BackfillResult
 	points, err := r.Archive().points(ctx)
 	if err != nil {
 		return result, nil, err
 	}
-	done := map[string]bool{}
+	var files []archivePoint
 	byID := map[string]archivePoint{}
 	prior := ""
 	for _, p := range points {
@@ -253,7 +292,15 @@ func (r *Resources) syncArchive(ctx context.Context, h *sqlite.History, preview 
 		}
 		byID[p.ID] = p
 		if p.indexed {
+			if h == nil {
+				// A concurrent publisher initialized history after preview
+				// selected a file-only read. Never project against a nil handle.
+				return result, nil, sqlite.ErrGenerationChanged
+			}
 			if p.file {
+				if err := h.VerifyPublication(ctx, p.BatchPoint); err != nil {
+					return result, nil, err
+				}
 				result.Skipped++
 			}
 		} else {
@@ -264,13 +311,15 @@ func (r *Resources) syncArchive(ctx context.Context, h *sqlite.History, preview 
 			}
 			result.Indexed++
 		}
-		done[p.ID] = true
+		if p.file {
+			files = append(files, p)
+		}
 		prior = p.ID
 	}
 	if err := r.repairArchive(ctx, h, byID, preview, &result); err != nil {
 		return result, nil, err
 	}
-	return result, done, nil
+	return result, files, nil
 }
 
 // restoreArchiveSources replays only the digest-checked sidecar frozen with this batch.
