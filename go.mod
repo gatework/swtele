@@ -3,10 +3,10 @@ module github.com/gatework/swtele
 go 1.26.0
 
 require (
-	github.com/gatework/fabric v0.26.0
+	github.com/gatework/fabric v0.26.1
 	github.com/gatework/net-connector v0.27.0
-	github.com/gatework/netops v1.2.0
-	github.com/gatework/wireless v0.20.0
+	github.com/gatework/netops v1.2.1
+	github.com/gatework/wireless v0.20.1
 	github.com/spf13/cobra v1.10.2
 	modernc.org/sqlite v1.62.0
 )
