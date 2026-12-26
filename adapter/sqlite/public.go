@@ -14,7 +14,7 @@ import (
 var historyViews = []struct{ table, name, selectSQL, fields string }{
 	{"hist_batch", "v1_swtele_batches", "SELECT batch,at,detail FROM hist_batch", "batch TEXT,at INTEGER,detail INTEGER"},
 	{"hist_table", "v1_swtele_coverage", `SELECT m.batch,t.host,t.device_id,t.dimension,t.sampled,t.coverage FROM hist_member m JOIN hist_table t ON t.id=m.arp OR t.id=m.fdb`, "batch TEXT,host TEXT,device_id TEXT,dimension TEXT,sampled INTEGER,coverage TEXT"},
-	{"hist_sample", "v1_swtele_metrics", "SELECT batch,metric,host,generation,port,sampled,value FROM hist_sample", "batch TEXT,metric TEXT,host TEXT,generation TEXT,port TEXT,sampled INTEGER,value TEXT"},
+	{"hist_sample", "v1_swtele_metrics", "SELECT batch,metric,host,generation,port,sampled,value,i.device_id FROM hist_sample s JOIN hist_identity i ON i.id=s.identity", "batch TEXT,metric TEXT,host TEXT,generation TEXT,port TEXT,sampled INTEGER,value TEXT,device_id TEXT"},
 	{"hist_risk", "v1_swtele_risks", `SELECT r.batch,r.at,r.host,r.policy,r.scope,v.value->>'$.rule' AS rule,v.value->>'$.state' AS state,v.value->>'$.reason' AS reason,CAST(v.value->>'$.findings' AS INTEGER) AS findings FROM hist_risk r JOIN json_each(CAST(r.assessment AS TEXT),'$.rules') v`, "batch TEXT,at INTEGER,host TEXT,policy TEXT,scope TEXT,rule TEXT,state TEXT,reason TEXT,findings INTEGER"},
 	{"hist_change", "v1_swtele_changes", "SELECT batch,previous,at,host,kind FROM hist_change", "batch TEXT,previous TEXT,at INTEGER,host TEXT,kind TEXT"},
 	{"hist_route_entry", "v1_swtele_routes", `SELECT m.batch,m.host,t.vrf,t.family,t.sampled,t.coverage,t.source,e.ordinal,
@@ -29,8 +29,11 @@ var historyViews = []struct{ table, name, selectSQL, fields string }{
 }
 
 // RegisterHistoryViews installs public, scalar projections over the retained
-// Swtele archive. Legacy schema versions can lack an optional domain table.
+// Swtele archive.
 func RegisterHistoryViews(ctx context.Context, tx *sql.Tx) error {
+	if present, err := checkHistorySchema(ctx, tx); !present || err != nil {
+		return err
+	}
 	for _, v := range historyViews {
 		var exists bool
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)", v.table).Scan(&exists); err != nil {

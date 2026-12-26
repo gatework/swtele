@@ -27,6 +27,7 @@ func (r *routerRIB) finish(doc *clidoc.Doc, d *swtele.Device, count string) {
 	}
 	for _, family := range []string{"ipv4", "ipv6"} {
 		table := clidoc.RouteTable(r.name, family)
+		table.ObservedSource = "rib"
 		for _, entry := range r.entries {
 			if swtele.RouteFamily(entry.Prefix.Addr()) == family {
 				table.Entries = append(table.Entries, entry)

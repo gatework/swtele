@@ -18,7 +18,7 @@ import (
 
 type platformPlan struct {
 	runtime     []string
-	reader      driver.ConfigReader
+	reader      driver.ConfigPlan
 	config      []string
 	conditional []vendors.DependentRead
 	byDim       map[evidence.Dimension][]string
@@ -36,26 +36,27 @@ type planKey struct {
 
 var nativeProfiles = sync.OnceValue(func() map[planKey]*platformPlan {
 	profiles := map[planKey]*platformPlan{}
+	addModel := func(key planKey, model string) {
+		key.model = model
+		if profiles[key] == nil {
+			profiles[key] = buildNativeProfile(key)
+		}
+	}
 	for _, alias := range vendors.Platforms() {
+		platform := vendors.DriverPlatform(alias)
 		for _, extra := range []bool{false, true} {
-			key := planKey{driver: vendors.DriverPlatform(alias), extra: extra}
-			if profiles[key] == nil {
-				profiles[key] = buildNativeProfile(key)
-				for _, read := range vendors.DependentReads(key.driver) {
-					if len(read.ExceptModels) > 0 {
-						unknown := key
-						unknown.model = discoverModel
-						if profiles[unknown] == nil {
-							profiles[unknown] = buildNativeProfile(unknown)
-						}
-					}
-					for _, model := range read.ExceptModels {
-						modelKey := key
-						modelKey.model = model
-						if profiles[modelKey] == nil {
-							profiles[modelKey] = buildNativeProfile(modelKey)
-						}
-					}
+			key := planKey{driver: platform, extra: extra}
+			if profiles[key] != nil {
+				continue
+			}
+			profiles[key] = buildNativeProfile(key)
+			for _, read := range vendors.DependentReads(platform) {
+				if len(read.ExceptModels) == 0 {
+					continue
+				}
+				addModel(key, discoverModel)
+				for _, model := range read.ExceptModels {
+					addModel(key, model)
 				}
 			}
 		}
@@ -120,11 +121,9 @@ func buildNativeProfile(key planKey) *platformPlan {
 	p.dims = slices.Sorted(maps.Keys(allDims))
 	if reg, err := collectionDrivers(); err == nil {
 		if drv, err := reg.Lookup(key.driver); err == nil {
-			p.reader, _ = driver.As[driver.ConfigReader](drv)
-			if p.reader != nil {
-				for _, step := range p.reader.ConfigSteps() {
-					p.config = append(p.config, step.Text)
-				}
+			if reader, err := driver.ReadConfigPlan(drv); err == nil {
+				p.reader = reader
+				p.config = reader.Commands()
 			}
 		}
 	}

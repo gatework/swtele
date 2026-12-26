@@ -15,8 +15,9 @@ import (
 //go:embed results.json
 var declarations []byte
 
-var outputShapes = sync.OnceValue(func() map[string]map[string]any {
-	var shapes map[string]map[string]any
+// Cache only the encoded contracts. Every operation owns its nested maps.
+var outputShapes = sync.OnceValue(func() map[string]json.RawMessage {
+	var shapes map[string]json.RawMessage
 	if err := json.Unmarshal(declarations, &shapes); err != nil {
 		panic(err)
 	}
@@ -32,9 +33,13 @@ func declareResult(item *op.Operation) {
 	for _, suffix := range []string{".live", ".collect", ".export"} {
 		id = strings.TrimSuffix(id, suffix)
 	}
-	shape := outputShapes()[id]
-	if shape == nil {
+	raw := outputShapes()[id]
+	if raw == nil {
 		panic("missing result contract for " + item.ID)
+	}
+	var shape map[string]any
+	if err := json.Unmarshal(raw, &shape); err != nil {
+		panic(err)
 	}
 	item.OutputSchema = op.WithResultSchema(shape)
 }

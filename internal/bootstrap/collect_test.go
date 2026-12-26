@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/netops/assess"
 	nboot "github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
@@ -23,6 +22,7 @@ import (
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/store/recording"
 	nsnap "github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/swtele"
@@ -298,7 +298,7 @@ func TestCollectorParsesRecordingSettingsOnlyForLiveWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.liveDialer(); !errors.Is(err, record.ErrConfig) {
+	if _, err = c.liveDialer(); !errors.Is(err, recording.ErrConfig) {
 		t.Fatalf("live dialer error = %v", err)
 	}
 }

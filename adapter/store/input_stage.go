@@ -8,38 +8,77 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
+	"time"
+
+	"github.com/gofrs/flock"
 
 	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/store/disk"
 	"github.com/gatework/netops/store/snapshot"
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
 )
 
-// StageInputs creates a private generation for an in-flight collection. The
-// writer holds the publication lock only while installing verified generations.
-func (s *Store) StageInputs(ctx context.Context) (workflow.InputStage, error) {
+const (
+	stagePrefix = ".collect-inputs-"
+	stageMarker = ".swtele-stage-v1"
+	stageLock   = "input-stages"
+)
+
+// StageInputs reclaims abandoned generations before starting a collection.
+// The short directory lock covers creation, inspection and removal. A separate
+// lease stays with each collector, independent of the ledger publication lock.
+func (s *Store) StageInputs(ctx context.Context) (*InputStage, error) {
 	if s.readOnly {
 		return nil, os.ErrPermission
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("store: stage raw inputs: %w", err)
-	}
-	dir, err := os.MkdirTemp(s.Root(), ".collect-inputs-")
+	guard, err := s.root.Lock(ctx, stageLock, 30*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("store: stage raw inputs: %w", err)
 	}
-	return &inputStage{store: s, dir: dir, seen: map[netip.Addr]bool{}}, nil
+	defer guard.Close()
+	parent, err := os.OpenRoot(s.Root())
+	if err != nil {
+		return nil, fmt.Errorf("store: open staging area: %w", err)
+	}
+	defer parent.Close()
+	if err := cleanInputStages(ctx, parent); err != nil {
+		return nil, fmt.Errorf("store: clean input stages: %w", err)
+	}
+	dir, err := os.MkdirTemp(s.Root(), stagePrefix)
+	if err != nil {
+		return nil, fmt.Errorf("store: stage raw inputs: %w", err)
+	}
+	stage := &InputStage{store: s, dir: dir, seen: map[netip.Addr]bool{}}
+	if err := stage.claim(ctx, parent); err != nil {
+		// No input has been accepted. Do not recursively remove a stage
+		// whose lease could not be acquired.
+		_ = parent.Remove(filepath.Base(dir))
+		return nil, fmt.Errorf("store: claim input stage: %w", err)
+	}
+	return stage, nil
 }
 
-type inputStage struct {
+// InputStage holds a single collection’s private raw inputs. Close it after publication or cancellation.
+type InputStage struct {
+	mu    sync.Mutex
+	lease *flock.Flock
+	owner os.FileInfo
+
 	store *Store
 	dir   string
 	seen  map[netip.Addr]bool
 	hosts []netip.Addr
 }
 
-func (s *inputStage) Put(ctx context.Context, raw capture.Capture) error {
+// Put stages one host exactly once.
+func (s *InputStage) Put(ctx context.Context, raw capture.Capture) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lease == nil {
+		return os.ErrClosed
+	}
 	h := raw.Host.Unmap()
 	if !h.IsValid() || !filepath.IsLocal(h.String()) || filepath.Base(h.String()) != h.String() || s.seen[h] {
 		return errors.New("store: invalid or repeated staged input")
@@ -52,7 +91,13 @@ func (s *inputStage) Put(ctx context.Context, raw capture.Capture) error {
 	return nil
 }
 
-func (s *inputStage) Publish(ctx context.Context, expected string, m ledger.Manifest, devs []*swtele.Device) (ledger.Manifest, error) {
+// Publish installs the staged inputs with the verified batch.
+func (s *InputStage) Publish(ctx context.Context, expected string, m ledger.Manifest, devs []*swtele.Device) (ledger.Manifest, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lease == nil {
+		return ledger.Manifest{}, os.ErrClosed
+	}
 	return s.store.publish(ctx, expected, m, devs, func(ctx context.Context) error {
 		slices.SortFunc(s.hosts, netip.Addr.Compare)
 		for _, h := range s.hosts {
@@ -64,9 +109,51 @@ func (s *inputStage) Publish(ctx context.Context, expected string, m ledger.Mani
 	})
 }
 
-func (s *inputStage) Close() error {
-	if err := os.RemoveAll(s.dir); err != nil {
+// Close discards the private staging directory.
+func (s *InputStage) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lease == nil {
+		return nil
+	}
+	lease := s.lease
+	s.lease = nil
+	guard, err := s.store.root.Lock(context.Background(), stageLock, 30*time.Second)
+	if err != nil {
+		return fmt.Errorf("store: release input stage: %w", errors.Join(err, lease.Close()))
+	}
+	defer guard.Close()
+	parent, err := os.OpenRoot(s.store.Root())
+	if err != nil {
+		return fmt.Errorf("store: open staging area: %w", errors.Join(err, lease.Close()))
+	}
+	defer parent.Close()
+	if err := releaseStage(context.Background(), parent, s.owner, lease); err != nil {
 		return fmt.Errorf("store: remove input stage: %w", err)
 	}
+	return nil
+}
+
+func (s *InputStage) claim(ctx context.Context, parent *os.Root) error {
+	info, err := parent.Lstat(filepath.Base(s.dir))
+	if err != nil {
+		return fmt.Errorf("inspect new input stage: %w", err)
+	}
+	if !info.IsDir() {
+		return errStageChanged
+	}
+	path := filepath.Join(s.dir, stageMarker)
+	if _, err := disk.WriteFile(ctx, path, []byte(info.Name())); err != nil {
+		return err
+	}
+	lease := flock.New(path, flock.SetFlag(os.O_RDWR))
+	ok, err := lease.TryLock()
+	if err != nil {
+		return fmt.Errorf("lock new input stage: %w", err)
+	}
+	if !ok {
+		return errors.New("new input stage already in use")
+	}
+	s.lease, s.owner = lease, info
 	return nil
 }

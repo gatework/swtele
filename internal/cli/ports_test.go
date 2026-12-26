@@ -221,3 +221,59 @@ func TestPortAndOpticFiltersRejectInvalidBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestPortDetailsScopeEndpointAddresses(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	s, err := store.Open(nboot.Env{App: "swtele", Home: home}.DataDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	d := portDevice(at, at, false)
+	d.Identity.Site = "east"
+	d.Backup = &swtele.ConfigurationBackup{At: at}
+	d.Observe(swtele.DimConfigBackup, evidence.StatusComplete)
+	d.Interfaces.Get("GE1/0/2").Oper = swtele.StateMonitoring
+	d.Interfaces.Get("GE1/0/3").Oper = swtele.StateStandby
+	for _, dim := range []evidence.Dimension{swtele.DimMAC, swtele.DimARP, swtele.DimNeighbors} {
+		d.Observe(dim, evidence.StatusComplete)
+		d.Collect(dim, at)
+	}
+	mac := swtele.MAC{2, 0, 0, 0, 0, 9}
+	d.L3.ARP = []swtele.ARPEntry{
+		{IP: netip.MustParseAddr("192.0.2.11"), MAC: mac, VLAN: 10},
+		{IP: netip.MustParseAddr("192.0.2.12"), MAC: mac, VLAN: 20},
+	}
+	d.L2.MACs = []swtele.MACEntry{
+		{MAC: mac, Port: "GE1/0/1", VLAN: 10, Kind: swtele.MACDynamic},
+		{MAC: mac, Port: "GE1/0/2", VLAN: 20, Kind: swtele.MACDynamic},
+	}
+	if _, err := s.Save(t.Context(), at, "test", []*swtele.Device{d}, nil); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		var out, diag bytes.Buffer
+		code := cli.Run(t.Context(), args, cli.Env{Home: home, Stdout: &out, Stderr: &diag})
+		if code != 0 {
+			t.Fatalf("%v: exit %d: %s", args, code, &diag)
+		}
+		return out.String()
+	}
+	const selectedPort = "GigabitEthernet1/0/1"
+	for _, body := range []string{
+		run("port", "sw1", "--port", selectedPort),
+		run("endpoints", "sw1", "--port", selectedPort, "--json"),
+	} {
+		if !strings.Contains(body, "192.0.2.11") || strings.Contains(body, "192.0.2.12") {
+			t.Fatalf("wrong endpoint addresses: %s", body)
+		}
+	}
+	summary := run("device", "sw1")
+	for _, want := range []string{"配置备份于 2026", "物理口 4（up 1，down 0，管理关闭 1，其他 2）"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("missing %s: %s", want, summary)
+		}
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"net/netip"
 	"path/filepath"
@@ -14,6 +13,7 @@ import (
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/operator"
 	"github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/swtele"
@@ -61,21 +61,30 @@ func (round *CollectionRound) Workflow(events *workflow.CollectionEvents) *workf
 	events.RoundInputs = round.deviceInputs
 	app.FreezeExternal = func(_ context.Context, m *ledger.Manifest) error {
 		m.CollectionSources = round.sources
-		m.ObservationSkew = cmp.Or(r.Config.ObservationSkew, 30*time.Minute)
+		r.Config.SetLocationPolicy(m)
 		return stageObservations(m, round.snapshots)
 	}
 	return &app
 }
 
 func (round *CollectionRound) prepare(ctx context.Context, targets []device.Device, dry bool) error {
+	allow := operator.DeviceAuthorization(ctx)
 	selected := make(map[netip.Addr]device.Device, len(targets))
 	for _, d := range targets {
+		if allow != nil && !allow("swtele", d.Clone()) {
+			return errors.New("swtele: collection target outside authorized scope")
+		}
 		selected[d.Mgmt.Unmap()] = d
+	}
+	// A subprocess cannot inherit a per-device authorization callback.
+	// A managed collection with an explicit scope therefore stays native.
+	if allow != nil {
+		return ctx.Err()
 	}
 	sources := round.res.producerSources()
 	for _, src := range sources {
 		rec := ledger.CollectionSource{Name: src.Name, Kind: string(src.Kind), Status: "planned"}
-		if src.Path != "" {
+		if src.Path != "" || src.CollectionID != "" {
 			round.readStatic(ctx, src, selected, dry, &rec)
 		} else {
 			round.run(ctx, src, selected, dry, &rec)
@@ -124,6 +133,16 @@ func finishSource(rec *ledger.CollectionSource, usable int, problems map[string]
 }
 
 func (round *CollectionRound) readStatic(ctx context.Context, src ObservationSource, selected map[netip.Addr]device.Device, dry bool, rec *ledger.CollectionSource) {
+	if src.CollectionID != "" {
+		rec.CollectionID = src.CollectionID
+		now := time.Now().UTC()
+		oldest := now.Add(-cmp.Or(round.res.Config.ObservationSkew, 30*time.Minute))
+		if round.res.settings.Offline || round.res.settings.Pinned {
+			oldest = time.Time{}
+		}
+		round.consumeCollection(ctx, rec, selected, oldest, now, false, dry)
+		return
+	}
 	dir, err := filepath.EvalSymlinks(src.Path)
 	if err != nil {
 		rec.Status, rec.Reason = "failed", "export_unavailable"
@@ -224,14 +243,26 @@ func (round *CollectionRound) run(ctx context.Context, src ObservationSource, se
 	start := time.Now().UTC()
 	response, runErr := round.produce(ctx, src, root, rec.Hosts)
 	end := time.Now().UTC()
-	dir, ok := fixedExport(root, response.Path)
-	if !ok {
-		rec.Failed = slices.Clone(rec.Hosts)
-		rec.Status, rec.Reason = "failed", producerReason(runErr, "producer_export_missing")
-		return
+	if response.CollectionID != "" {
+		// Once a producer identifies its immutable collection, a failed handoff
+		// must not silently substitute the directory or the most recent run.
+		if !validCollectionID(src.Kind, response.CollectionID) {
+			rec.Failed = slices.Clone(rec.Hosts)
+			rec.Status, rec.Reason = "failed", "invalid_producer_collection"
+			return
+		}
+		rec.CollectionID = response.CollectionID
+		round.consumeCollection(ctx, rec, chosen, start, end, true, false)
+	} else {
+		dir, ok := fixedExport(root, response.Path)
+		if !ok {
+			rec.Failed = slices.Clone(rec.Hosts)
+			rec.Status, rec.Reason = "failed", producerReason(runErr, "producer_export_missing")
+			return
+		}
+		rec.Batch = filepath.Join("sources", string(src.Kind), filepath.Base(root), filepath.Base(dir))
+		round.consumeExport(ctx, rec, src.Kind, dir, response, chosen, selected, start, end)
 	}
-	rec.Batch = filepath.Join("sources", string(src.Kind), filepath.Base(root), filepath.Base(dir))
-	round.consumeExport(ctx, rec, src.Kind, dir, response, chosen, selected, start, end)
 	if runErr != nil && rec.Status == "complete" {
 		rec.Status, rec.Reason = "partial", "producer_partial"
 	}
@@ -323,7 +354,7 @@ func (round *CollectionRound) readProducerMember(ctx context.Context, snap *over
 			}
 		}
 		if len(nativeProofs) != 0 {
-			round.inputs[key] = append(round.inputs[key], producerInput{dir: dir, kind: snap.Kind, commands: nativeProofs})
+			round.inputs[key] = append(round.inputs[key], producerInput{path: dir, kind: snap.Kind, commands: nativeProofs})
 		}
 	}
 	projected, complete := observations.AppendDevice(ctx, snap, c)
@@ -349,8 +380,68 @@ type PlannedDevice struct {
 	Status string        `json:"status"`
 }
 
+// CollectionSelector intersects positional arguments and flags against the current inventory.
+// A single selector can be evaluated directly by the collector against its publication parent.
+func (r *Resources) CollectionSelector(
+	ctx context.Context,
+	positional device.Selector,
+	flags device.Selector,
+) (device.Selector, error) {
+	if flags.Empty() {
+		return positional, nil
+	}
+	if positional.Empty() {
+		return flags, nil
+	}
+	targets, _, err := r.collectionTargets(ctx, positional, flags)
+	if err != nil {
+		return device.Selector{}, err
+	}
+	hosts := make([]string, len(targets))
+	for i, d := range targets {
+		hosts[i] = d.Mgmt.String()
+	}
+	return device.ParseSelector(hosts...)
+}
+
+// Filter current inventory members before opening their full device files. Filtering
+// the old inventory first would discard exclusions on aliases and miss renamed devices.
+func (r *Resources) collectionTargets(
+	ctx context.Context,
+	selectors ...device.Selector,
+) ([]device.Device, string, error) {
+	if r.runtime == nil {
+		return nil, "", workflow.ErrNoCollector
+	}
+	var m ledger.Manifest
+	batch, err := r.App.Ledgers.Latest(ctx)
+	if err != nil && !errors.Is(err, ledger.ErrNoBatch) {
+		return nil, "", err
+	}
+	if err == nil {
+		m, err = r.App.Ledgers.Manifest(ctx, batch)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	targets := make([]device.Device, 0)
+	for _, d := range r.runtime.inv.all {
+		var old *swtele.Device
+		if e, ok := m.Index[d.Mgmt.String()]; ok {
+			old = e.SelectionDevice()
+		}
+		if !slices.ContainsFunc(selectors, func(sel device.Selector) bool { return !old.Matches(sel, d) }) {
+			targets = append(targets, d.Clone())
+		}
+	}
+	if len(targets) == 0 {
+		return nil, "", errors.New("清单中没有匹配的设备")
+	}
+	return targets, m.Batch, ctx.Err()
+}
+
 // PlanCollection resolves native reads and configured source memberships without opening a device.
-func (r *Resources) PlanCollection(ctx context.Context, sel device.Selector) (CollectionPlan, error) {
+func (r *Resources) PlanCollection(ctx context.Context, selectors ...device.Selector) (CollectionPlan, error) {
 	plan := CollectionPlan{Devices: []PlannedDevice{}, Sources: []ledger.CollectionSource{}}
 	if r.syncsInventory() && (r.runtime == nil || len(r.runtime.inv.all) == 0) {
 		plan.Sources = append(plan.Sources, ledger.CollectionSource{Name: "netdisco", Kind: "inventory", Status: "planned", Reason: "inventory_sync"})
@@ -361,19 +452,20 @@ func (r *Resources) PlanCollection(ctx context.Context, sel device.Selector) (Co
 		plan.Sources = appendUnconfigured(plan.Sources, sources)
 		return plan, ctx.Err()
 	}
-	if r.runtime == nil {
-		return plan, workflow.ErrNoCollector
-	}
-	previous, _, err := r.App.Ledgers.LoadSelected(ctx, "", ledger.Selection{Selectors: []device.Selector{sel}})
-	if err != nil && !errors.Is(err, ledger.ErrNoBatch) {
-		return plan, err
-	}
-	targets, err := r.runtime.Targets(sel, previous)
+	targets, batch, err := r.collectionTargets(ctx, selectors...)
 	if err != nil {
 		return plan, err
 	}
-	if len(targets) == 0 {
-		return plan, fmt.Errorf("清单中没有匹配的设备")
+	var previous *ledger.Ledger
+	if batch != "" {
+		hosts := make(map[string]bool, len(targets))
+		for _, d := range targets {
+			hosts[d.Mgmt.String()] = true
+		}
+		previous, _, err = r.App.Ledgers.LoadSelected(ctx, batch, ledger.Selection{Hosts: hosts})
+		if err != nil {
+			return plan, err
+		}
 	}
 	for _, d := range targets {
 		var old *swtele.Device

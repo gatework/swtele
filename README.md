@@ -11,13 +11,17 @@ swtele 是网络设备运行态台账。它解析 H3C Comware、Cisco NX-OS、Ci
 - 设备运行版本、在线时间、时钟与 NTP 状态
 - IRF/MAD、聚合、STP 与路由邻居的风险发现
 
+[六平台解析能力与已知边界](docs/vendor-coverage.md) · [设计](docs/design.md) · [缺陷与回归用例](docs/review-v0.md) · [联调验证与运行手册](docs/operations.md) · [MCP 操作、权限与固定批次示例](docs/mcp-readiness.md)
+
 ## 安装
 
-使用 Go 1.26 或更高版本安装。
+使用 Go 1.26 或更高版本，在仓库根目录独立构建。
 
 ```sh
-make build
+GOWORK=off make build
 ```
+
+构建产物为 `bin/swtele`。升级前请阅读[存储重建说明](docs/adr/0003-publication-identity.md)。旧设备和指标文件、历史库须在独立环境用原始快照重建。跨仓开发时可用 `make check-integration` 和 `make build-integration` 联调同级源码，见[运行手册](docs/operations.md)。
 
 ## 使用
 
@@ -86,6 +90,10 @@ observation_sources:
 observation_skew: 30m
 ```
 
+需要独立采集时使用 `swtele collect --native-only`，可与 `--dry-run`、`--select` 和 `--exclude` 组合。该模式跳过外部生产方和静态导入。受管调用提供逐设备授权时也只执行原生采集，授权不传递给其他进程。
+
+同一环境的 Fabric 和 Wireless 回执提供 `collection_id` 时，按该 ID 从私有环境库载入 `gatework.observation.v2`。逐台检查设备身份、命令回执、观测维度和原始采样时间。缺失或损坏的投影只影响对应设备，保留其他设备的有效观测。ID 无效时报告错误，不改读目录或最新批次。也可通过 `{name: dc-east, kind: fabric, collection_id: fabric-EXAMPLE}` 固定已有采集，请将示例 ID 替换为本环境的实际回执。固定采集只提供观测，不能代替本轮原生命令。
+
 已有导出目录可以通过 `{name: dc-east, kind: fabric, path: exports/fabric/latest}` 读取。外部证据随台账冻结，并保留逐源摘要、原始采样时间和覆盖状态。`observation_skew` 给出跨来源关联的最大时间差，默认 30 分钟。使用 `swtele ledger evpn --batch ID` 和 `swtele path access 192.0.2.10 --batch ID` 可复查同一批次。`swtele ledger backfill` 可从保留的批次恢复历史索引。
 
 `collect.backed_up` 统计本轮已核验并保存的设备配置数，`import.configured` 统计已解析为配置意图的设备数。
@@ -134,7 +142,7 @@ swtele assets software SW01 --detail --batch BATCH --json
 
 `swtele risk --batch AFTER --resolved --rule optics.rx_power --json` 依据该批次与父批次（独立构建取前一批次）判断收光告警是否解除。`--new` 反向核对。缺少同一端口、同一通道的有效测量时，`freshness.not_comparable` 给出批次、对象、通道和原因。比较结果不完整时退出码为 1，JSON 保留可用结果。
 
-设备台账使用 schema 3。升级时保留原始资料，运行 `cache import DIR` 后用返回的快照 ID 执行 `ledger build`。旧批次可在 `ledger list` 中识别。未配置命名环境且已有台账时，普通查询默认读取最新批次。升级步骤及脚本迁移见 [v0.9.0 发布说明](docs/releases/v0.9.0.md)。
+设备台账和指标文件使用 schema 4，SQLite 历史库使用 schema 6。新版本拒绝打开旧格式的观测历史。保留原库、配置和原始快照，在独立环境按时间顺序执行 `cache import DIR`、`ledger build --snapshot ID`，再用 `ledger list` 核对结果。重建步骤和格式变更见[发布与观测身份决策](docs/adr/0003-publication-identity.md)。Go 调用方见[下游迁移与补丁](docs/downstream.md)。
 
 ### 清单、网络登记与资产历史
 
@@ -166,10 +174,10 @@ swtele trend --environment lab --batch BATCH --select id=leaf --metric cpu --bat
 
 `assets history` 按批次返回设备身份、型号、版本、序列号和光模块观测。时间窗口含起点、排除终点。`system_coverage` 和 `optics_coverage` 分别描述系统和光模块维度，`unobserved` 表示本轮没有测到资产维度。保留下来的文件批次可直接查询。批次写入或回填时，SQLite 在同一事务中保存历史明细与资产观测，详细台账轮转后仍可查到已经归档的资产。
 
-`--offline` 下查询文件台账和 SQLite 历史不会初始化数据目录、重建磁盘索引或写入 SQLite 旁文件。活动 WAL 的已提交观测仍可读取。单设备 `trend` 优先通过可选索引读取所选设备的指标片段，旧文件自动走完整指标文档。文件数、字节数和分配次数见[单设备 trend 基准](qa/trend.md)。
+`--offline` 下查询文件台账和 SQLite 历史不会初始化数据目录、重建磁盘索引或写入 SQLite 旁文件。活动 WAL 的已提交观测仍可读取。单设备 `trend` 优先通过可选索引读取所选设备的指标片段，同版本文件缺少索引时读取完整指标文档。文件数、字节数和分配次数见[单设备 trend 基准](qa/trend.md)。
 
-`history IP或MAC` 查询当前环境持久保存的接入轨迹，查无匹配时返回空结果。仅在尚未生成轨迹文件时读取最新保留批次。`--batch ID` 返回该批次当时可见的记录。
+`history IP或MAC` 查询接入轨迹。当前轨迹文件缺失、落后或中间缺少发布记录时，查询会从已归档的证据和保留的批次重放。指定 `--batch ID` 将结果限定在该次发布时可见的记录。只读查询不会修复文件，显式执行 `swtele ledger backfill` 会补录当前格式的发布并重建缺失的轨迹。
 
-SQLite 历史库可离线读取 schema 1 至 5。schema 4 索引设备和端口的原始采样与按日汇总。schema 5 增加路由前缀索引，用于按 IP 或 CIDR 查询。写入新批次或执行 `swtele ledger backfill` 会给保留的历史观测建索引。各批次保留原采样时间，内容相同的路由表共享前缀记录。文件台账有独立的格式版本。
+时间窗口按采样时刻筛选。按日汇总使用 UTC，按站点或名称筛选时采用每次采样记录的身份，排除区间会中断计数器基线。有待回填批次时，按查询范围在临时 SQLite 库中合并指标。运行账户需要可用的临时空间。大规模待补录数据建议先执行 `swtele ledger backfill`。按 IP 或 CIDR 查询时，历史库会复用内容相同的路由前缀记录。
 
 设备等逐行列表的 JSON 默认返回全部命中项。`--sort` 使用表格列名，`--desc-order` 反向排序。显式 `--limit N` 截取排序后的结果，`--limit 0` 返回全部。设备、端口、错包、光模块及拓扑列表的 v2 结果按显示对象给出摘要。用 `device --select id=leaf-01 --json` 取得完整设备模型。健康分缺少观测时返回 `null`。`risk` 的默认 v2 结果按规则和级别统计，`--detail` 或指定 `--rule` 可逐条查看原始发现。软件、硬件和光模块资产按组返回数量及相关字段。按设备或端口查看成员明细可用 `devices`、`port` 或 `optics`。

@@ -16,7 +16,7 @@ func TestParseMAC(t *testing.T) {
 			t.Errorf("ParseMAC(%q) = %v, %v", in, m, err)
 		}
 	}
-	for _, in := range []string{"", "INCOMPLETE", "7c7a-3c7b", "zz7a-3c7b-31e2"} {
+	for _, in := range []string{"", "INCOMPLETE", "7c7a-3c7b", "zz7a-3c7b-31e2", "7c7a.3c7b-31e2"} {
 		if _, err := swtele.ParseMAC(in); err == nil {
 			t.Errorf("ParseMAC(%q) accepted", in)
 		}

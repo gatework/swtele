@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -29,7 +30,7 @@ func (r *Resources) EndpointObservations(ctx context.Context, v *workflow.View) 
 	if err != nil {
 		return nil, err
 	}
-	opts := locate.Options{TrunkLimit: r.Config.TrunkLimit, MaxSkew: cmp.Or(v.Manifest.ObservationSkew, 30*time.Minute)}
+	opts := v.LocationOptions()
 	return overlay.EndpointObservations(ctx, v.Ledger, v.Graph, opts, snaps)
 }
 
@@ -44,28 +45,54 @@ func (r *Resources) archiveEndpointRows(ctx context.Context, v *workflow.View, i
 	} else {
 		addr, _ := netip.ParseAddr(ip)
 		hw, _ := swtele.ParseMAC(mac)
-		opts := locate.Options{TrunkLimit: r.Config.TrunkLimit, MaxSkew: cmp.Or(v.Manifest.ObservationSkew, 30*time.Minute)}
+		opts := v.LocationOptions()
 		rows = locate.New(v.Ledger, v.Graph, opts).ObservationsFor(addr, hw)
 	}
 	return observedWindow(v, rows, cutoff), nil
 }
 
-// EndpointRecords returns current journal records or reconstructs the history of a fixed publication.
-// Only an absent journal falls back to the latest retained publication.
+// EndpointRecords uses the journal only when it covers the selected head.
+// Historical reads and interrupted publications replay their retained evidence.
 func (r *Resources) EndpointRecords(ctx context.Context, batch, ip, mac string) ([]locate.Record, error) {
 	if batch == "" && r.App.History != nil {
-		var records []locate.Record
-		var err error
-		if ip == "" && mac == "" {
-			records, err = r.App.History.All(ctx)
-		} else {
-			records, err = r.App.History.Find(ctx, ip, mac)
+		latest, err := r.App.Ledgers.Latest(ctx)
+		if err != nil && !errors.Is(err, ledger.ErrNoBatch) {
+			return nil, err
 		}
-		if err != nil || records != nil {
-			return records, err
+		if latest != "" {
+			batch = latest
+			records, err := r.App.History.Records(ctx, batch, ip, mac)
+			if err != nil || records != nil {
+				return records, err
+			}
 		}
 	}
 	return r.Archive().recordsThrough(ctx, batch, ip, mac)
+}
+
+func (r *Resources) repairJournal(ctx context.Context) error {
+	if r.App.History == nil {
+		return nil
+	}
+	id, err := r.App.Ledgers.Latest(ctx)
+	if errors.Is(err, ledger.ErrNoBatch) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if records, err := r.App.History.Records(ctx, id, "", ""); err != nil || records != nil {
+		return err
+	}
+	m, err := r.App.Ledgers.Manifest(ctx, id)
+	if err != nil {
+		return err
+	}
+	records, err := r.Archive().recordsThrough(ctx, id, "", "")
+	if err != nil {
+		return err
+	}
+	return r.App.History.Restore(ctx, m, records, r.App.Keep)
 }
 
 func (a ArchiveReader) recordsThrough(ctx context.Context, batch, ip, mac string) ([]locate.Record, error) {
@@ -98,6 +125,8 @@ func (a ArchiveReader) recordsThrough(ctx context.Context, batch, ip, mac string
 	if err != nil {
 		return nil, err
 	}
+	// Publication order bounds what was knowable. The sample cutoff below
+	// independently excludes observations dated after this publication.
 	for _, p := range points[:index+1] {
 		if !p.Detail || p.indexed && !replay[p.ID] {
 			continue
@@ -132,7 +161,7 @@ func (a ArchiveReader) replayEndpoints(ctx context.Context, p archivePoint, ip, 
 func endpointHistory(rows []sqlite.PublishedSighting) []locate.Record {
 	slices.SortStableFunc(rows, func(a, b sqlite.PublishedSighting) int {
 		x, y := a.Sighting, b.Sighting
-		return cmp.Or(x.ObservedAt.Compare(y.ObservedAt), a.Published.Compare(b.Published), cmp.Compare(a.Batch, b.Batch), x.IP.Compare(y.IP), cmp.Compare(x.MAC.String(), y.MAC.String()), cmp.Compare(x.Mgmt, y.Mgmt), cmp.Compare(x.Port, y.Port))
+		return cmp.Or(x.ObservedAt.Compare(y.ObservedAt), cmp.Compare(a.Batch, b.Batch), x.IP.Compare(y.IP), cmp.Compare(x.MAC.String(), y.MAC.String()), cmp.Compare(x.Mgmt, y.Mgmt), cmp.Compare(x.Port, y.Port))
 	})
 	indices := map[locate.EndpointKey]int{}
 	out := []locate.Record{}

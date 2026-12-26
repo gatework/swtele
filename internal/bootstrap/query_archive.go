@@ -16,13 +16,14 @@ import (
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/overlay"
 	"github.com/gatework/swtele/topology"
 )
 
-// ArchiveReader resolves legacy indexed evidence, current SQLite publications and retained file batches.
+// ArchiveReader resolves SQLite publications and retained file batches.
 type ArchiveReader struct{ r *Resources }
 
 // Archive opens access to the environment’s published evidence.
@@ -34,17 +35,18 @@ type archivePoint struct {
 }
 
 // Batches lists publications in a half-open time range.
-func (a ArchiveReader) Batches(ctx context.Context, from, to time.Time) ([]workflow.HistoricalBatch, error) {
+func (a ArchiveReader) Batches(ctx context.Context, from, to time.Time) ([]history.Batch, error) {
 	points, err := a.points(ctx)
 	if err != nil {
 		return nil, err
 	}
-	rows := []workflow.HistoricalBatch{}
+	sortByTime(points)
+	rows := []history.Batch{}
 	for _, p := range points {
 		if !from.IsZero() && p.At.Before(from) || !to.IsZero() && !p.At.Before(to) {
 			continue
 		}
-		rows = append(rows, workflow.HistoricalBatch{Batch: p.ID, At: p.At, Detail: p.Detail})
+		rows = append(rows, history.Batch{Batch: p.ID, At: p.At, Detail: p.Detail})
 	}
 	return rows, nil
 }
@@ -58,7 +60,7 @@ func archiveRead[T any](ctx context.Context, root string, query func(*sqlite.His
 // AddressView replays the verified projection for this file manifest. An
 // unindexed or expired projection lets the caller read the exact file batch.
 func (r *Resources) AddressView(ctx context.Context, m ledger.Manifest, targets []string) (*workflow.View, error) {
-	b, err := archiveRead(ctx, r.database(), func(h *sqlite.History) (workflow.HistoricalBatch, error) {
+	b, err := archiveRead(ctx, r.database(), func(h *sqlite.History) (history.Batch, error) {
 		row, _, err := h.SelectBatch(ctx, m.Batch, time.Time{})
 		return row, err
 	})
@@ -88,53 +90,57 @@ func (r *Resources) AddressView(ctx context.Context, m ledger.Manifest, targets 
 }
 
 // SelectBatch selects an explicit publication or the latest one at a cutoff.
-func (a ArchiveReader) SelectBatch(ctx context.Context, batch string, at time.Time) (workflow.HistoricalBatch, bool, error) {
-	rows, err := a.Batches(ctx, time.Time{}, time.Time{})
+func (a ArchiveReader) SelectBatch(ctx context.Context, batch string, at time.Time) (history.Batch, bool, error) {
+	points, err := a.points(ctx)
 	if err != nil {
-		return workflow.HistoricalBatch{}, false, err
+		return history.Batch{}, false, err
 	}
-	for _, row := range slices.Backward(rows) {
-		if (batch == "" || row.Batch == batch) && (at.IsZero() || !row.At.After(at)) {
-			return row, true, nil
+	// By default use publication order, even when the clock moved back.
+	if !at.IsZero() {
+		sortByTime(points)
+	}
+	for _, p := range slices.Backward(points) {
+		if (batch == "" || p.ID == batch) && (at.IsZero() || !p.At.After(at)) {
+			return history.Batch{Batch: p.ID, At: p.At, Detail: p.Detail}, true, nil
 		}
 	}
-	return workflow.HistoricalBatch{}, false, nil
+	return history.Batch{}, false, nil
 }
 
 // Lookup reads ARP and FDB evidence for an address in one publication.
-func (a ArchiveReader) Lookup(ctx context.Context, id string, ip netip.Addr, mac swtele.MAC) ([]workflow.AddressEvidence, error) {
+func (a ArchiveReader) Lookup(ctx context.Context, id string, ip netip.Addr, mac swtele.MAC) ([]history.AddressEvidence, error) {
 	_, rows, err := a.address(ctx, id, "", "", ip, mac)
 	return rows, err
 }
 
 // DeviceEntries reads one reporting device’s archived address table.
-func (a ArchiveReader) DeviceEntries(ctx context.Context, id, device string, dim evidence.Dimension) ([]workflow.AddressEvidence, error) {
+func (a ArchiveReader) DeviceEntries(ctx context.Context, id, device string, dim evidence.Dimension) ([]history.AddressEvidence, error) {
 	_, rows, err := a.DeviceTable(ctx, id, device, dim, netip.Addr{}, swtele.MAC{})
 	return rows, err
 }
 
 // DeviceTable resolves the reporting member before applying address filters.
 // Its observation survives a filter that matches no rows.
-func (a ArchiveReader) DeviceTable(ctx context.Context, id, device string, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC) (workflow.TableEvidence, []workflow.AddressEvidence, error) {
+func (a ArchiveReader) DeviceTable(ctx context.Context, id, device string, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC) (history.TableEvidence, []history.AddressEvidence, error) {
 	if dim != swtele.DimARP && dim != swtele.DimMAC {
-		return workflow.TableEvidence{}, nil, fmt.Errorf("未知地址表 %q", dim)
+		return history.TableEvidence{}, nil, fmt.Errorf("未知地址表 %q", dim)
 	}
 	return a.address(ctx, id, device, dim, ip, hw)
 }
 
 // Risks returns the recorded assessments without running current rules.
-func (a ArchiveReader) Risks(ctx context.Context, from, to time.Time) ([]workflow.HistoricalRisk, error) {
-	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) ([]workflow.HistoricalRisk, error) { return h.Risks(ctx, from, to) })
+func (a ArchiveReader) Risks(ctx context.Context, from, to time.Time) ([]history.Risk, error) {
+	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) ([]history.Risk, error) { return h.Risks(ctx, from, to) })
 }
 
 // Changes returns the differences saved at publication or backfill.
-func (a ArchiveReader) Changes(ctx context.Context, from, to time.Time) ([]workflow.HistoricalChange, error) {
-	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) ([]workflow.HistoricalChange, error) { return h.Changes(ctx, from, to) })
+func (a ArchiveReader) Changes(ctx context.Context, from, to time.Time) ([]history.Change, error) {
+	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) ([]history.Change, error) { return h.Changes(ctx, from, to) })
 }
 
 // Counts counts retained archive rows by class.
-func (a ArchiveReader) Counts(ctx context.Context) (workflow.PruneResult, error) {
-	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) (workflow.PruneResult, error) { return h.Counts(ctx) })
+func (a ArchiveReader) Counts(ctx context.Context) (history.PruneResult, error) {
+	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) (history.PruneResult, error) { return h.Counts(ctx) })
 }
 
 // RequireAnalysis distinguishes missing projections from a successfully archived empty result.
@@ -151,43 +157,53 @@ func (a ArchiveReader) RequireAnalysis(ctx context.Context, batch string, from, 
 	return nil
 }
 
+// points returns publication order. The store reserves increasing IDs even
+// when the wall clock moves backwards. Only time queries should reorder them.
 func (a ArchiveReader) points(ctx context.Context) ([]archivePoint, error) {
 	points, err := sqlite.BatchPoints(ctx, a.r.database())
 	if err != nil {
 		return nil, err
 	}
-	indexed, err := archiveRead(ctx, a.r.database(), func(h *sqlite.History) ([]workflow.HistoricalBatch, error) {
-		return h.Batches(ctx, time.Time{}, time.Time{})
-	})
-	if err != nil {
-		return nil, err
-	}
-	projected := map[string]bool{}
-	for _, p := range indexed {
-		projected[p.Batch] = true
-	}
 	files, err := a.r.App.Ledgers.BatchesContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	inFiles := map[string]bool{}
+	out := make([]archivePoint, 0, len(points)+len(files))
 	for _, id := range files {
-		inFiles[id] = true
-		if _, ok := points[id]; ok {
+		p, indexed := points[id]
+		m, err := a.r.App.Ledgers.Manifest(ctx, id)
+		if indexed && errors.Is(err, ledger.ErrNoBatch) {
+			// Rotation may have removed the file since BatchesContext.
+			// Keep its already indexed checkpoint in the archive-only set.
 			continue
 		}
-		m, err := a.r.App.Ledgers.Manifest(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		points[id] = sqlite.BatchPoint{ID: id, At: m.At, Detail: true}
+		body, err := json.Marshal(m)
+		if err != nil {
+			return nil, fmt.Errorf("bootstrap: fingerprint manifest %s: %w", id, err)
+		}
+		digest := evidence.DigestOf(body)
+		if !indexed {
+			p = sqlite.BatchPoint{ID: id, At: m.At, Detail: true, Digest: digest}
+		} else if !m.At.Equal(p.At) || digest != p.Digest {
+			return nil, fmt.Errorf("%w: %s", sqlite.ErrBatchConflict, id)
+		}
+		out = append(out, archivePoint{BatchPoint: p, file: true, indexed: indexed})
+		delete(points, id)
 	}
-	out := make([]archivePoint, 0, len(points))
-	for id, p := range points {
-		out = append(out, archivePoint{p, inFiles[id], projected[id]})
+	for _, p := range points {
+		out = append(out, archivePoint{BatchPoint: p, indexed: true})
 	}
-	slices.SortFunc(out, func(a, b archivePoint) int { return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID)) })
+	slices.SortFunc(out, func(a, b archivePoint) int { return cmp.Compare(a.ID, b.ID) })
 	return out, nil
+}
+
+func sortByTime(points []archivePoint) {
+	slices.SortFunc(points, func(a, b archivePoint) int {
+		return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID))
+	})
 }
 
 func (a ArchiveReader) view(ctx context.Context, p archivePoint) (*workflow.View, error) {
@@ -207,8 +223,8 @@ func (a ArchiveReader) view(ctx context.Context, p archivePoint) (*workflow.View
 	return &workflow.View{Ledger: l, Manifest: m, Graph: topology.Build(l)}, nil
 }
 
-func (a ArchiveReader) address(ctx context.Context, id, owner string, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC) (workflow.TableEvidence, []workflow.AddressEvidence, error) {
-	var meta workflow.TableEvidence
+func (a ArchiveReader) address(ctx context.Context, id, owner string, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC) (history.TableEvidence, []history.AddressEvidence, error) {
+	var meta history.TableEvidence
 	points, err := a.points(ctx)
 	if err != nil {
 		return meta, nil, err
@@ -218,7 +234,7 @@ func (a ArchiveReader) address(ctx context.Context, id, owner string, dim eviden
 			continue
 		}
 		if p.indexed {
-			var rows []workflow.AddressEvidence
+			var rows []history.AddressEvidence
 			err := sqlite.ReadHistory(ctx, a.r.database(), func(h *sqlite.History) error {
 				var err error
 				if dim != "" {
@@ -395,7 +411,7 @@ func addressReporter(l *ledger.Ledger, query string) (*swtele.Device, error) {
 	}
 	switch len(matches) {
 	case 0:
-		return nil, fmt.Errorf("%w: %s", workflow.ErrNoDevice, query)
+		return nil, fmt.Errorf("%w: %s", ledger.ErrNoDevice, query)
 	case 1:
 		return matches[0], nil
 	default:
@@ -403,8 +419,8 @@ func addressReporter(l *ledger.Ledger, query string) (*swtele.Device, error) {
 	}
 }
 
-func modelAddresses(l *ledger.Ledger, owner string, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC) (workflow.TableEvidence, []workflow.AddressEvidence, error) {
-	var meta workflow.TableEvidence
+func modelAddresses(l *ledger.Ledger, owner string, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC) (history.TableEvidence, []history.AddressEvidence, error) {
+	var meta history.TableEvidence
 	var devices []*swtele.Device
 	if dim == "" {
 		devices = l.Devices()
@@ -416,18 +432,18 @@ func modelAddresses(l *ledger.Ledger, owner string, dim evidence.Dimension, ip n
 		devices = []*swtele.Device{d}
 	}
 	resolved := resolvedMACs(l, ip)
-	rows := []workflow.AddressEvidence{}
+	rows := []history.AddressEvidence{}
 	for _, d := range devices {
-		meta = workflow.TableEvidence{Name: d.Name(), DeviceID: d.Identity.Normalize().ID, Mgmt: d.Identity.Mgmt.Unmap().String(), Batch: l.Batch}
+		meta = history.TableEvidence{Name: d.Name(), DeviceID: d.Identity.Normalize().ID, Mgmt: d.Identity.Mgmt.Unmap().String(), Batch: l.Batch}
 		if dim != "" {
 			meta.ObservedAt = d.CollectedAt(dim)
 			meta.Coverage = d.Coverage.Status(dim)
 		}
-		rows = appendModelAddresses(rows, d, workflow.AddressEvidence{TableEvidence: meta}, dim, ip, hw, resolved)
+		rows = appendModelAddresses(rows, d, history.AddressEvidence{TableEvidence: meta}, dim, ip, hw, resolved)
 	}
 	return meta, rows, nil
 }
-func appendModelAddresses(rows []workflow.AddressEvidence, d *swtele.Device, r workflow.AddressEvidence, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC, resolved map[swtele.MAC]bool) []workflow.AddressEvidence {
+func appendModelAddresses(rows []history.AddressEvidence, d *swtele.Device, r history.AddressEvidence, dim evidence.Dimension, ip netip.Addr, hw swtele.MAC, resolved map[swtele.MAC]bool) []history.AddressEvidence {
 	if dim == "" || dim == swtele.DimARP {
 		r.ObservedAt = d.CollectedAt(swtele.DimARP)
 		r.Coverage = d.Coverage.Status(swtele.DimARP)

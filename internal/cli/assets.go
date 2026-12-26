@@ -139,6 +139,15 @@ func (a *app) assetSoftwareCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "software [选择器...]", Short: shortAssetSoftware,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if nonCompliant {
+				r, err := a.queryResources(cmd.Context(), a.refresh[cmd])
+				if err != nil {
+					return err
+				}
+				if r.Lifecycle == nil {
+					return invalid("未配置 lifecycle 策略文件，无法判定版本合规")
+				}
+			}
 			s, err := a.session(cmd, args, false)
 			if err != nil {
 				return err
@@ -146,8 +155,6 @@ func (a *app) assetSoftwareCmd() *cobra.Command {
 			var verdicts map[*swtele.Device]lifecycle.Verdict
 			if lp := s.r.Lifecycle; lp != nil {
 				verdicts = s.v.Lifecycle(*lp, s.devs)
-			} else if nonCompliant {
-				return invalid("未配置 lifecycle 策略文件，无法判定版本合规")
 			}
 			selected := s.devs
 			if nonCompliant {

@@ -5,8 +5,8 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/neighbor"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -46,7 +46,7 @@ func decodeLLDPList(doc *clidoc.Doc, st *state) {
 	}
 	if local >= 0 {
 		st.lldpListed = swtele.Some(rows)
-		if p, ok := neighbor.Lookup("h3c"); ok {
+		if p, ok := profiles.Neighbor("h3c"); ok {
 			if ns, err := p.Parse(body.String()); err == nil {
 				mismatch(doc, "lldp list rows", len(ns), rows)
 			}

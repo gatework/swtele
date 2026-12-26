@@ -8,6 +8,10 @@ import (
 	"github.com/gatework/swtele"
 )
 
+// EndpointRevision identifies the evidence rules used to project attachment
+// history. Both the journal and the SQLite projection must agree on it.
+const EndpointRevision = 6
+
 // Place is where an endpoint was attached.
 type Place struct {
 	Associations []Association `json:"associations,omitempty"`
@@ -106,7 +110,7 @@ func (r *Record) Observe(s Sighting, batch string) bool {
 // A controller-confirmed AP change is a roam even when both APs use the same
 // switch uplink. A competing learning port never establishes a move.
 func (p Place) sameAttachment(other Place) (known, same bool) {
-	if p.Level == "ambiguous" || other.Level == "ambiguous" {
+	if p.Level == "ambiguous" || other.Level == "ambiguous" || p.Confidence == Ambiguous || other.Confidence == Ambiguous || p.Confidence == Candidate || other.Confidence == Candidate {
 		return false, false
 	}
 	if p.Level == "wireless_ap" && other.Level == "wireless_ap" {

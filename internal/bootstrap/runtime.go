@@ -61,7 +61,7 @@ func (r *Resources) ReadRuntime(ctx context.Context, targets []device.Device, wa
 	if mode != cache.ModeOffline {
 		req.Dialer = online
 		if mode == cache.ModeLive && routeFamily != "" {
-			req.Dialer = online.withRoutePeers()
+			req.Probes = routePeerProbes{Probes: probes, extra: online.extra}
 		}
 	}
 	// NetOps accepts one dimension set per request. An all-dimensions query

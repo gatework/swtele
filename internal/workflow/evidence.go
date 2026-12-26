@@ -11,13 +11,17 @@ import (
 	"github.com/gatework/swtele"
 )
 
+func unavailableSource(source cache.Source) bool {
+	return source == cache.SourceUnavailable || source == cache.SourceFallback
+}
+
 func observationFrom(observation cache.DimensionReceipt, source cache.Source) cache.DimensionReceipt {
-	if observation.Source != cache.SourceUnavailable {
+	if !unavailableSource(observation.Source) {
 		observation.Source = source
 	}
 	observation.Commands = slices.Clone(observation.Commands)
 	for i, cmd := range observation.Commands {
-		if cmd.Source != cache.SourceUnavailable {
+		if !unavailableSource(cmd.Source) {
 			observation.Commands[i].Source = source
 		}
 	}
@@ -78,7 +82,7 @@ func sharedObservation(full *swtele.Device, plan ops.CommandSet, dim evidence.Di
 		for _, cmd := range prior.Commands {
 			if out, ok := fresh.Output(cmd.Command); ok {
 				admitted.Outputs = append(admitted.Outputs, out)
-			} else if out, ok := combined.Output(cmd.Command); ok && cmd.Source != cache.SourceUnavailable {
+			} else if out, ok := combined.Output(cmd.Command); ok && !unavailableSource(prior.Source) && !unavailableSource(cmd.Source) {
 				admitted.Outputs = append(admitted.Outputs, out)
 			}
 		}
@@ -87,7 +91,7 @@ func sharedObservation(full *swtele.Device, plan ops.CommandSet, dim evidence.Di
 	for i, cmd := range stored.Commands {
 		if _, updated := fresh.Output(cmd.Command); updated {
 			stored.Commands[i].Source, stored.Source = cache.SourceCollected, cache.SourceCollected
-		} else if len(prior.Commands) > 0 && prior.Commands[i].Source == cache.SourceUnavailable {
+		} else if len(prior.Commands) > 0 && unavailableSource(prior.Commands[i].Source) {
 			stored.Commands[i] = prior.Commands[i]
 		}
 	}

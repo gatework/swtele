@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/evidence"
-
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store/environment"
 	"github.com/gatework/swtele/operator"
 )
@@ -39,16 +39,32 @@ func TestPinnedPathRetainsOnlySelectedEvidence(t *testing.T) {
 		}
 	}
 	save("original", m)
+	old := o
+	old.RecordedAt = at.Add(-time.Hour)
+	m.Capture.Outputs = []capture.Output{old, o}
+	save("retried", m)
+	m.Capture.Outputs[1].Failure = failure.CodeUnreachable
+	save("failed-retry", m)
 	m.Capture.Outputs = nil
 	m.Receipt.Stored = false
 	save("later", m)
 	trace := func(path, id string, sel device.Selector) operator.CollectionPath {
 		t.Helper()
-		res, err := operator.TraceCollection(ctx, path, id, "192.0.2.101", "192.0.2.102", "a", "b", sel)
+		res, err := operator.TraceCollection(ctx, operator.TraceCollectionRequest{
+			DBPath: path, CollectionID: id, Selector: sel,
+			Source: "192.0.2.101", Destination: "192.0.2.102", SrcVRF: "a", DstVRF: "b",
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return res
+	}
+	retried := trace(p, "retried", device.Selector{})
+	if !slices.Equal(retried.Evidence, []string{environment.ObservationID("retried", rc.DeviceKey(), 1)}) || len(retried.Members) != 1 || !retried.Members[0].FirstObservedAt.Equal(at) {
+		t.Fatalf("superseded witness used: %+v", retried)
+	}
+	if failed := trace(p, "failed-retry", device.Selector{}); len(failed.Evidence) != 0 || failed.Status != "partial" {
+		t.Fatalf("failed retry reused old witness: %+v", failed)
 	}
 	got := trace(p, "original", device.Selector{})
 	expected := environment.ObservationID("original", rc.DeviceKey(), 0)
@@ -76,7 +92,41 @@ func TestPinnedPathRetainsOnlySelectedEvidence(t *testing.T) {
 	if got = trace(pub, "original", device.Selector{}); got.Status != "partial" || !slices.Contains(got.Issues, evidence.CollectionGap{Code: "private_evidence_unavailable"}) {
 		t.Fatalf("public export: %+v", got)
 	}
-	if _, err := operator.TraceCollection(ctx, p, "unknown", "a", "b", "", "", device.Selector{}); !errors.Is(err, sql.ErrNoRows) {
+	for _, tc := range []struct {
+		db, id      string
+		sel         device.Selector
+		hasEvidence bool
+	}{
+		{p, "original", device.Selector{}, true}, {p, "later", device.Selector{}, false}, {p, "original", sel, false}, {pub, "original", device.Selector{}, false},
+	} {
+		loc, err := operator.LocateCollection(ctx, operator.LocateCollectionRequest{DBPath: tc.db, CollectionID: tc.id, Selector: tc.sel, Target: "02:00:00:00:00:72"})
+		if err != nil || loc.CollectionID != tc.id || slices.Contains(loc.Evidence, expected) != tc.hasEvidence || !tc.hasEvidence && (loc.Status != "partial" || len(loc.Issues) == 0) {
+			t.Fatalf("pinned location: %+v, %v", loc, err)
+		}
+	}
+	if _, err := operator.TraceCollection(ctx, operator.TraceCollectionRequest{
+		DBPath: p, CollectionID: "unknown", Source: "192.0.2.101", Destination: "192.0.2.102",
+	}); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("unknown collection: %v", err)
+	}
+}
+
+func TestCollectionSelectionInputs(t *testing.T) {
+	t.Parallel()
+	found := 0
+	for _, op := range operator.OperationsForEnvironment("lab", t.TempDir()) {
+		if op.ID != "swtele.collect" && op.ID != "swtele.collect.preview" {
+			continue
+		}
+		fields := op.InputSchema["properties"].(map[string]any)
+		for _, key := range []string{"select", "exclude", "native-only"} {
+			if _, ok := fields[key]; !ok {
+				t.Errorf("%s missing %q", op.ID, key)
+			}
+		}
+		found++
+	}
+	if found != 2 {
+		t.Fatalf("found %d collection operations", found)
 	}
 }

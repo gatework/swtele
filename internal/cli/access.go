@@ -73,7 +73,7 @@ func (v *accessView) resolve(ctx context.Context, q string) (located, error) {
 	f, wired, readExternal := boundScope(f, answer)
 	skew := v.v.Manifest.ObservationSkew
 	if wired {
-		opts := locate.Options{TrunkLimit: v.r.Config.TrunkLimit, MaxSkew: skew}
+		opts := v.v.LocationOptions()
 		opts.Site, opts.VRF, opts.VLAN = f.site, f.vrf, f.vlan
 		answer.Location = v.v.Locate(q, opts)
 	}
@@ -86,7 +86,7 @@ func (v *accessView) resolve(ctx context.Context, q string) (located, error) {
 		overlay.AttachAPs(&match, v.v.Ledger, v.v.Graph, skew)
 		if len(match.Matches) > 0 || f.fabric != "" {
 			answer.Overlay = &match
-			answer.Downstream = overlay.Downstream(match, v.v.Ledger, v.v.Graph, locate.Options{TrunkLimit: v.r.Config.TrunkLimit, MaxSkew: skew}, skew)
+			answer.Downstream = overlay.Downstream(match, v.v.Ledger, v.v.Graph, v.v.LocationOptions(), skew)
 		}
 	}
 	answer.summarize(skew)

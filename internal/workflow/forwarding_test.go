@@ -8,7 +8,6 @@ import (
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
-
 	"github.com/gatework/swtele"
 )
 
@@ -47,7 +46,7 @@ func TestRetainForwardingUsesThisRound(t *testing.T) {
 			}
 			retainForwarding(full, parent, current, &rc)
 			if tc.want == "" {
-				if len(full.L3.Forwarding) > 0 {
+				if len(full.L3.Forwarding) > 0 || full.Coverage.Complete(swtele.DimForwarding) {
 					t.Fatal("stale parent routes survived a failed attempt")
 				}
 				return
@@ -101,5 +100,22 @@ func TestRetainPointLookupResultsPerAddressVRFAndSource(t *testing.T) {
 	retainForwarding(archived, follow, otherRound, nil)
 	if len(archived.L3.Lookups) != 0 || archived.Coverage.Status(swtele.DimRouteLookups) != evidence.StatusFailed {
 		t.Fatal("merged raw input bypassed the failed parent observation")
+	}
+}
+
+func TestRefreshNeverCarriesRoutesBetweenViews(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(100, 0)
+	id := device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1"), Labels: map[string]string{"view": "one"}}
+	parent := swtele.New(id, at)
+	replaceForwarding(parent, []swtele.ForwardingTable{{Family: "ipv4", ObservedAt: at, Coverage: evidence.StatusComplete}})
+	parent.L3.RecordLookup(swtele.RouteObservation{Destination: netip.MustParseAddr("198.51.100.1"), Source: "rib", Coverage: evidence.StatusComplete, ObservedAt: at})
+	id.Labels = map[string]string{"view": "two"}
+	full := swtele.New(id, at)
+	replaceForwarding(full, parent.L3.Forwarding)
+	full.L3.Lookups = parent.L3.Lookups
+	retainForwarding(full, parent, swtele.New(id, at), nil)
+	if len(full.L3.Forwarding)+len(full.L3.Lookups) != 0 || full.Coverage.Complete(swtele.DimForwarding) || !full.CollectedAt(swtele.DimForwarding).IsZero() {
+		t.Fatal(full.L3)
 	}
 }

@@ -6,16 +6,29 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netparse/observation"
 )
 
 // Kind identifies the observation source.
-type Kind string
+type Kind = observation.Kind
 
 // Supported snapshot families.
 const (
-	Fabric   Kind = "fabric"
-	Wireless Kind = "wireless"
+	Fabric   = observation.Fabric
+	Wireless = observation.Wireless
+)
+
+type (
+	// Evidence records device, dimension, time and coverage.
+	Evidence = observation.Evidence
+	// VTEP records the fabric tunnel endpoint.
+	VTEP = observation.VTEP
+	// VPCMember describes one active peer port channel.
+	VPCMember = observation.VPCMember
+	// Peer records the state of a remote endpoint.
+	Peer = observation.Peer
+	// AccessPoint describes an AP reported by its controller.
+	AccessPoint = observation.AccessPoint
 )
 
 // Scope identifies an independently named network and optional tenant filters.
@@ -25,14 +38,6 @@ type Scope struct {
 	VRF    string `json:"vrf,omitempty"`
 	VLAN   int    `json:"vlan,omitempty"`
 	VNI    int    `json:"vni,omitempty"`
-}
-
-// Evidence identifies the device, dimension and original collection time.
-type Evidence struct {
-	Device    netip.Addr         `json:"device"`
-	Dimension evidence.Dimension `json:"dimension"`
-	Status    evidence.Status    `json:"status"`
-	At        time.Time          `json:"at,omitzero"`
 }
 
 // Binding records one observed address association. Several IPs may share a MAC.
@@ -55,30 +60,6 @@ type Binding struct {
 	Radio    int        `json:"radio,omitempty"`
 }
 
-// VTEP holds the VTEP addresses of a fabric device and its observed vPC state.
-type VTEP struct {
-	Evidence
-	Primary netip.Addr  `json:"primary,omitzero"`
-	Address netip.Addr  `json:"address,omitzero"`
-	Domain  int         `json:"vpc_domain,omitempty"`
-	PeerOK  bool        `json:"vpc_peer_up,omitempty"`
-	VPCAt   time.Time   `json:"vpc_at,omitzero"`
-	Members []VPCMember `json:"vpc_members,omitempty"`
-}
-
-// VPCMember is an active and consistent local port-channel in a vPC domain.
-type VPCMember struct {
-	ID   int    `json:"id"`
-	Port string `json:"port"`
-}
-
-// Peer records the observed NVE state to a remote VTEP.
-type Peer struct {
-	Evidence
-	Address netip.Addr `json:"address"`
-	State   string     `json:"state"`
-}
-
 // Segment records a VNI's local VLAN or VRF and NVE state.
 type Segment struct {
 	Evidence
@@ -87,17 +68,7 @@ type Segment struct {
 	State string `json:"state,omitempty"`
 }
 
-// AccessPoint identifies an AP by its controller and name. Its wired address
-// can be looked up separately in the switching ledger.
-type AccessPoint struct {
-	Evidence
-	Name  string     `json:"name"`
-	State string     `json:"state,omitempty"`
-	IP    netip.Addr `json:"ip,omitzero"`
-	MAC   string     `json:"mac,omitempty"`
-}
-
-// Snapshot contains typed facts and per-dimension coverage. At is the newest
+// Snapshot combines multiple devices into a local network scope with typed facts and per-dimension coverage. At is the newest
 // source timestamp. Every fact retains its own source timestamp.
 type Snapshot struct {
 	Kind     Kind          `json:"kind"`

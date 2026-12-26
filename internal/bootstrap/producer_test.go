@@ -27,14 +27,14 @@ func sourceMember(last byte, id string) device.Device {
 	return device.Device{ID: id, Mgmt: netip.AddrFrom4([4]byte{192, 0, 2, last}), Platform: "cisco_nxos", Labels: map[string]string{"view": "fabric"}}
 }
 
-func saveSourceMember(t *testing.T, root string, d device.Device, at time.Time) cache.Receipt {
+func saveSourceMember(ctx context.Context, t *testing.T, root string, d device.Device, at time.Time) cache.Receipt {
 	t.Helper()
 	cmd := "show mac address-table"
 	o := capture.Output{Command: cmd, Raw: "VLAN MAC Address Type age Secure NTFY Ports\n*  101 0200.0000.0001 dynamic 0 F F Eth1/4\n", RecordedAt: at}
 	ignored := capture.Output{Command: "show an unrelated huge table", Raw: "discard", RecordedAt: at}
 	config := capture.Output{Command: "show running-config", Raw: "hostname leaf\n", RecordedAt: at}
 	c := capture.Capture{DeviceKey: cache.DeviceKey(d, d.Labels["view"]), Host: d.Mgmt, Outputs: []capture.Output{o, ignored, config}}
-	if err := snapshot.WriteDir(t.Context(), filepath.Join(root, d.Mgmt.String()), c); err != nil {
+	if err := snapshot.WriteDir(ctx, filepath.Join(root, d.Mgmt.String()), c); err != nil {
 		t.Fatal(err)
 	}
 	receipt := cache.Receipt{Device: d, Source: cache.SourceCollected, Stored: true}
@@ -93,8 +93,8 @@ func TestProducerKeepsVerifiedMembersAcrossPartialRun(t *testing.T) {
 	chosen := map[netip.Addr]device.Device{native.Mgmt: native, logical.Mgmt: logical, bad.Mgmt: bad, missing.Mgmt: missing}
 	selected := map[netip.Addr]device.Device{native.Mgmt: native, logical.Mgmt: sourceMember(2, "physical"), bad.Mgmt: bad, missing.Mgmt: missing}
 	rec := ledger.CollectionSource{Name: "fabric", Kind: "fabric", Hosts: []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"}}
-	receipts := []cache.Receipt{saveSourceMember(t, caseRoot, native, at), saveSourceMember(t, caseRoot, logical, at),
-		saveSourceMember(t, caseRoot, bad, at), {Device: missing, Source: cache.SourceUnavailable, Failure: failure.CodeUnreachable}, saveSourceMember(t, caseRoot, outsider, at)}
+	receipts := []cache.Receipt{saveSourceMember(t.Context(), t, caseRoot, native, at), saveSourceMember(t.Context(), t, caseRoot, logical, at),
+		saveSourceMember(t.Context(), t, caseRoot, bad, at), {Device: missing, Source: cache.SourceUnavailable, Failure: failure.CodeUnreachable}, saveSourceMember(t.Context(), t, caseRoot, outsider, at)}
 	receipts[2].Dimensions[0].Commands[0].Digest = evidence.DigestString("different")
 	r := (&Resources{}).NewCollectionRound(nil, nil)
 	// Pass the canonical directory as the real producer protocol does.
@@ -154,7 +154,7 @@ func TestProducerExportBoundaries(t *testing.T) {
 		t.Error("refused legitimate producer batch")
 	}
 	d := sourceMember(1, "cap")
-	saveSourceMember(t, batch, d, time.Now())
+	saveSourceMember(t.Context(), t, batch, d, time.Now())
 	hostDir := filepath.Join(batch, d.Mgmt.String())
 	if err := os.Symlink(filepath.Join(other, "unrelated"), filepath.Join(hostDir, "foreign.output")); err != nil {
 		t.Fatal(err)
@@ -189,8 +189,8 @@ func TestStaticCollectionReportsStaleMembers(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	good, stale := sourceMember(1, "good"), sourceMember(2, "old")
-	saveSourceMember(t, dir, good, time.Now().Add(-time.Minute))
-	saveSourceMember(t, dir, stale, time.Now().Add(-time.Hour))
+	saveSourceMember(t.Context(), t, dir, good, time.Now().Add(-time.Minute))
+	saveSourceMember(t.Context(), t, dir, stale, time.Now().Add(-time.Hour))
 	r := (&Resources{Config: Config{ObservationSkew: 5 * time.Minute}}).NewCollectionRound(nil, nil)
 	rec := ledger.CollectionSource{Name: "archive", Kind: "fabric"}
 	r.readStatic(t.Context(), ObservationSource{Name: rec.Name, Kind: overlay.Fabric, Path: dir}, map[netip.Addr]device.Device{good.Mgmt: good, stale.Mgmt: stale}, false, &rec)
@@ -208,7 +208,7 @@ func TestFabricProjectionChecksConfiguredFeatures(t *testing.T) {
 		ready  bool
 	}{{"hostname leaf\n", true}, {"hostname leaf\nvpc domain 42\n", false}} {
 		dir := t.TempDir()
-		saveSourceMember(t, dir, host, now)
+		saveSourceMember(t.Context(), t, dir, host, now)
 		c, err := observations.ReadDevice(t.Context(), filepath.Join(dir, host.Mgmt.String()), overlay.Fabric, false, nil)
 		if err != nil {
 			t.Fatal(err)

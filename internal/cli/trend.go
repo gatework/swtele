@@ -63,10 +63,10 @@ func (a *app) trendCmd() *cobra.Command {
 				pick = func(p string) bool { return swtele.InterfaceKey(p) == k }
 			}
 			all := metrics.Trend(snaps, m, keep, pick)
-			all = slices.DeleteFunc(all, func(x metrics.Series) bool { return identities[x.Mgmt] != x.DeviceID })
+			all = slices.DeleteFunc(all, func(x metrics.Series) bool { return identities[x.Mgmt] != x.DeviceKey })
 			for i := range all {
 				// Batch-mode v1 identifies rows by the selected batch and management address.
-				all[i].DeviceID = ""
+				all[i].DeviceID, all[i].DeviceKey = "", ""
 			}
 			rows := slices.DeleteFunc(slices.Clone(all), func(x metrics.Series) bool {
 				// A counter that never grew is no trend; neither is a
@@ -186,7 +186,7 @@ func trendMembers(s *session) (map[string]bool, map[string]string) {
 	for _, d := range s.devs {
 		host := d.Identity.Mgmt.String()
 		hosts[host] = true
-		ids[host] = d.Identity.Normalize().ID
+		ids[host] = swtele.ObservationKey(d.Identity)
 	}
 	return hosts, ids
 }

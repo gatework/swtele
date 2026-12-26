@@ -10,6 +10,7 @@ import (
 
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/report/render"
 	"github.com/gatework/netops/store/disk"
 	"github.com/gatework/netops/term"
 )
@@ -33,11 +34,11 @@ func reportFileFormat(path string) (string, error) {
 func renderReport(w io.Writer, format string, doc report.Document, freshness *queryFreshness) error {
 	switch format {
 	case "markdown", "md":
-		return report.Markdown(w, doc)
+		return render.Markdown(w, doc)
 	case "json":
 		return ncli.WriteResult(w, "swtele.report.v1", doc, freshness)
 	case "text", "table":
-		return report.Text(w, doc)
+		return render.Text(w, doc)
 	default:
 		return fmt.Errorf("%w: %s", errFormat, format)
 	}

@@ -49,6 +49,10 @@ func (a *app) requirements(policy assess.Policy) []requirement {
 			if set != nil && !*set || set == nil && policy.OnlyEnabled {
 				continue
 			}
+			if slices.Contains(m.Requires, check.DimRoutingPeers) {
+				risk = append(risk, swtele.DimBGP, swtele.DimOSPF)
+				continue
+			}
 			risk = append(risk, m.Requires...)
 		}
 	}

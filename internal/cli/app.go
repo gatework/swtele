@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/term"
-
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/cachecmd"
 
@@ -76,8 +74,9 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 	if env.Now == nil {
 		env.Now = time.Now
 	}
-	output := term.NewCommandOutput(env.Stdout)
-	defer output.Finish(&exitCode)
+	delivery := ncli.NewDelivery(env.Stdout, env.Stderr)
+	output := delivery.Output
+	defer delivery.Finish(&exitCode)
 	env.Stdout = output
 	a := &app{env: env}
 	root := a.root() //nolint:contextcheck // cobra hands ctx to every command through cmd.Context()
@@ -259,7 +258,7 @@ func friendly(err error) error {
 	switch {
 	case errors.Is(err, ledger.ErrNoBatch):
 		return errors.New("还没有台账批次，请先运行 bin/swtele collect；已有快照可用 swtele ledger build --snapshot ID 导入")
-	case errors.Is(err, workflow.ErrNoDevice):
+	case errors.Is(err, ledger.ErrNoDevice):
 		return fmt.Errorf("台账中找不到设备：%s", strings.TrimPrefix(err.Error(), "workflow: no such device: "))
 	}
 	return err

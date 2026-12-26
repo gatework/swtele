@@ -11,6 +11,7 @@ import (
 	"github.com/gatework/netops/lifecycle"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/check"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
 )
@@ -39,7 +40,7 @@ func findingKey(f assess.Finding) findingID {
 		}
 		subject = subject.Child(p.Kind, p.Key)
 	}
-	for _, key := range []string{"lane", "direction", "component", "vrf", "family", "router_id", "peer_mgmt", "peer_port"} {
+	for _, key := range []string{"lane", "direction", "component", "vrf", "family", "process", "router_id", "peer_mgmt", "peer_port"} {
 		if value := findingField(f, key); value != "" {
 			if key == "peer_port" {
 				value = swtele.InterfaceKey(value)
@@ -104,7 +105,8 @@ func assessmentOf(v *workflow.View, results []workflow.DeviceAssessment) assessm
 	return side
 }
 
-func (s assessmentSide) gap(d *swtele.Device, f assess.Finding, requires []evidence.Dimension) string {
+func (s assessmentSide) gap(src workflow.DeviceAssessment, f assess.Finding, requires []evidence.Dimension) string {
+	d := src.Device
 	h := d.Identity.Mgmt.String()
 	if r := s.round.HostGap(h); r != "" {
 		return r
@@ -113,31 +115,48 @@ func (s assessmentSide) gap(d *swtele.Device, f assess.Finding, requires []evide
 	if other.assessment.Target == nil {
 		return "missing_observation"
 	}
-	if !ledger.SameMember(d.Identity, other.assessment.Device.Identity) {
+	if !d.SameObservation(other.assessment.Device.Identity) {
 		return "identity_changed"
 	}
-	for _, dim := range requires {
-		if status := s.round.Status(other.assessment.Device, dim); !status.Complete() {
-			return string(status)
-		}
+	if reason := s.coverageGap(other.assessment.Device, f, requires); reason != "" {
+		return reason
 	}
 	if raw := findingField(f, "peer_mgmt"); raw != "" {
 		if reason := s.round.HostGap(raw); reason != "" {
 			return reason
 		}
 		ip, _ := netip.ParseAddr(raw)
-		peer := other.assessment.Ledger.ByMgmt(ip)
-		if peer == nil {
+		peer, original := other.assessment.Ledger.ByMgmt(ip), src.Ledger.ByMgmt(ip)
+		if peer == nil || original == nil {
 			return "missing_observation"
 		}
-		for _, dim := range requires {
-			if status := s.round.Status(peer, dim); !status.Complete() {
-				return string(status)
-			}
+		if !peer.SameObservation(original.Identity) {
+			return "identity_changed"
+		}
+		if reason := s.coverageGap(peer, f, requires); reason != "" {
+			return reason
 		}
 	}
 	if !other.comparable(f) {
 		return "missing_sample"
+	}
+	return ""
+}
+
+func (s assessmentSide) coverageGap(d *swtele.Device, f assess.Finding, requires []evidence.Dimension) string {
+	for _, dim := range requires {
+		if dim == check.DimRoutingPeers {
+			// Either protocol admits the rule, but only its own table can confirm a transition.
+			parts := f.Subject.Parts()
+			if len(parts) == 0 {
+				return "missing_sample"
+			}
+			peer := swtele.Peer{Proto: swtele.Protocol(parts[len(parts)-1].Kind)}
+			dim = peer.Dimension()
+		}
+		if status := s.round.Status(d, dim); !status.Complete() {
+			return string(status)
+		}
 	}
 	return ""
 }
@@ -151,9 +170,9 @@ func changedFindings(source []workflow.DeviceAssessment, left, right assessmentS
 			if !keep(f) {
 				continue
 			}
-			batch, reason := left.batch, left.gap(d.Device, f, requires[f.Rule])
+			batch, reason := left.batch, left.gap(d, f, requires[f.Rule])
 			if reason == "" {
-				batch, reason = right.batch, right.gap(d.Device, f, requires[f.Rule])
+				batch, reason = right.batch, right.gap(d, f, requires[f.Rule])
 			}
 			if reason != "" {
 				gaps = append(gaps, findingGap{batch, d.Device.Identity.Mgmt.String(), f.Rule, f.Subject.String(), findingField(f, "lane"), reason})

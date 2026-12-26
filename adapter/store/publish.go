@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
@@ -49,7 +50,7 @@ func (s *Store) publish(ctx context.Context, expectedLatest string, m ledger.Man
 		return ledger.Manifest{}, err
 	}
 	defer lock.Close()
-	latest, err := s.latestOrEmpty(ctx)
+	_, latest, err := s.committedBatches(ctx, "")
 	if err != nil {
 		return ledger.Manifest{}, err
 	}
@@ -66,10 +67,14 @@ func (s *Store) publish(ctx context.Context, expectedLatest string, m ledger.Man
 	if err != nil {
 		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
 	}
+	sequence, err := s.reserveBatchTime(ctx, m.At, latest)
+	if err != nil {
+		return ledger.Manifest{}, err
+	}
 	if err := s.preparePublication(); err != nil {
 		return ledger.Manifest{}, fmt.Errorf("store: prepare publication: %w", err)
 	}
-	b, err := nstore.NewBatch(lroot, m.At)
+	b, err := nstore.NewBatch(lroot, sequence)
 	if err != nil {
 		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
 	}
@@ -97,6 +102,45 @@ func (s *Store) publish(ctx context.Context, expectedLatest string, m ledger.Man
 	return m, nil
 }
 
+// reserveBatchTime runs under the publication lock. NewBatch uses whole seconds
+// and checks only existing directories, whereas SQLite retains IDs indefinitely.
+// Reserve before allocation. A crash can leave a gap but cannot release an ID.
+// The logical clock affects names only, never the manifest or device timestamps.
+func (s *Store) reserveBatchTime(ctx context.Context, at time.Time, latest string) (time.Time, error) {
+	const path = "ledger/.sequence"
+	var last time.Time
+	body, err := s.root.Read(ctx, path, 128)
+	if err == nil {
+		if err := json.Unmarshal(body, &last); err != nil || last.IsZero() {
+			return time.Time{}, errors.New("store: invalid batch sequence")
+		}
+	} else if !errors.Is(err, nstore.ErrNotFound) {
+		return time.Time{}, fmt.Errorf("store: load batch sequence: %w", err)
+	}
+	if latest != "" {
+		// An older installation or a restored ledger may only have LATEST.
+		const layout = "2006-01-02_15-04-05"
+		if !batchName.MatchString(latest) {
+			return time.Time{}, fmt.Errorf("store: invalid latest batch %q", latest)
+		}
+		published, err := time.ParseInLocation(layout, latest[:len(layout)], time.FixedZone("UTC+8", 8*60*60))
+		if err != nil {
+			return time.Time{}, fmt.Errorf("store: read previous batch clock: %w", err)
+		}
+		if published.After(last) {
+			last = published
+		}
+	}
+	next := at.UTC().Truncate(time.Second)
+	if !next.After(last) {
+		next = last.UTC().Add(time.Second)
+	}
+	if _, err := s.root.WriteJSON(ctx, path, next); err != nil {
+		return time.Time{}, fmt.Errorf("store: reserve batch sequence: %w", err)
+	}
+	return next, nil
+}
+
 func (s *Store) writeBatch(ctx context.Context, b *nstore.Store, m *ledger.Manifest, parent ledger.Manifest, devs []*swtele.Device, inputs []capture.Capture) error {
 	return s.writeBatchWith(ctx, b, m, parent, devs, func(ctx context.Context) error { return s.installInputs(ctx, inputs) })
 }
@@ -115,14 +159,18 @@ func (s *Store) writeBatchWith(ctx context.Context, b *nstore.Store, m *ledger.M
 		}
 	}
 	m.ForwardingDigests = make(map[string]evidence.Digest)
+	m.DeviceDigests = make(map[string]evidence.Digest, len(devs))
 	changed := make(map[string]bool, len(devs))
 	for _, d := range devs {
+		if d == nil {
+			return errors.New("store: nil device in publication")
+		}
 		host := d.Identity.Mgmt.String()
 		if !d.Identity.Mgmt.IsValid() || changed[host] {
 			return fmt.Errorf("store: invalid or duplicate device address %q", host)
 		}
 		m.Index[host] = ledger.IndexDevice(d)
-		if err := writeDevice(ctx, b, d, m.ForwardingDigests); err != nil {
+		if err := writeDevice(ctx, b, d, m); err != nil {
 			return err
 		}
 		changed[host] = true
@@ -136,8 +184,6 @@ func (s *Store) writeBatchWith(ctx context.Context, b *nstore.Store, m *ledger.M
 	}
 	if m.Refreshed != nil {
 		m.Refreshed = &ledger.Refreshed{Hosts: slices.Clone(m.Devices), Retired: sortedUnique(m.Refreshed.Retired), Dims: sortedUnique(m.Refreshed.Dims), Failed: sortedUnique(m.Failed)}
-	}
-	if m.Refreshed != nil {
 		for _, host := range m.Refreshed.Retired {
 			changed[host] = true
 		}
@@ -150,7 +196,7 @@ func (s *Store) writeBatchWith(ctx context.Context, b *nstore.Store, m *ledger.M
 	var snap metrics.Snapshot
 	if parent.Batch != "" {
 		var err error
-		if snap, err = s.derivedMetrics(ctx, parent.Batch, m.Batch, m.At, devs, m.Refreshed); err != nil {
+		if snap, err = s.derivedMetrics(ctx, parent, m.Batch, m.At, devs, m.Refreshed); err != nil {
 			return err
 		}
 	} else {
@@ -225,6 +271,7 @@ func (s *Store) inherit(ctx context.Context, b *nstore.Store, m *ledger.Manifest
 			return err
 		}
 		m.Devices = append(m.Devices, host)
+		m.DeviceDigests[host] = parent.DeviceDigests[host]
 		if digest := parent.ForwardingDigests[host]; digest != "" {
 			m.ForwardingDigests[host] = digest
 		}
@@ -257,22 +304,23 @@ func sortedUnique[T ~string](values []T) []T {
 	return slices.Compact(out)
 }
 
-func writeDevice(ctx context.Context, b *nstore.Store, d *swtele.Device, digests map[string]evidence.Digest) error {
+func writeDevice(ctx context.Context, b *nstore.Store, d *swtele.Device, m *ledger.Manifest) error {
 	host := d.Identity.Mgmt.String()
 	if len(d.L3.Forwarding) > 0 {
 		digest, err := ledger.ForwardingDigest(d)
 		if err != nil {
 			return err
 		}
-		digests[host] = digest
+		m.ForwardingDigests[host] = digest
 	}
-	body, err := json.Marshal(d)
+	body, err := ledger.MarshalDevice(d)
 	if err != nil {
-		return fmt.Errorf("store: encode device %s: %w", host, err)
+		return err
 	}
 	if len(body) > deviceLimit {
 		return fmt.Errorf("store: device %s exceeds the batch device size limit", host)
 	}
+	m.DeviceDigests[host] = evidence.DigestOf(body)
 	_, err = b.Write(ctx, "devices/"+host+".json", body)
 	return err
 }

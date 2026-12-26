@@ -105,3 +105,17 @@ func TestRouteCollectionStoresOnlyCurrentPeerEvidence(t *testing.T) {
 		t.Fatalf("failed optional probe changed core collection: %+v", res.Receipts)
 	}
 }
+
+func TestRoutePeerSupplementKeepsForwardingPlanSeparate(t *testing.T) {
+	t.Parallel()
+	d := device.Device{Platform: "h3c"}
+	for _, enabled := range []bool{false, true} {
+		c := &collector{extra: enabled}
+		probes := routePeerProbes{Probes: c, extra: enabled}
+		required := probes.ProbeCommands(d, []evidence.Dimension{swtele.DimForwarding})
+		optional := probes.OptionalCommands(d)
+		if !slices.Contains(required, testRouteCommand) || slices.Contains(required, testPeerCommand) || slices.Contains(optional, testRouteCommand) || slices.Contains(optional, testPeerCommand) != enabled {
+			t.Fatalf("required %v optional %v", required, optional)
+		}
+	}
+}

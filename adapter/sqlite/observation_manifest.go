@@ -15,8 +15,8 @@ func LoadBatchManifest(ctx context.Context, root string, p BatchPoint) (ledger.M
 	if !p.Detail {
 		return m, fmt.Errorf("%w: detailed history expired for %s", ledger.ErrNoBatch, p.ID)
 	}
-	err := Read(ctx, root, func(db *sql.DB) error {
-		return (&History{db: db}).transaction(ctx, true, func(tx *sql.Tx) error {
+	err := ReadHistory(ctx, root, func(h *History) error {
+		return h.transaction(ctx, true, func(tx *sql.Tx) error {
 			var err error
 			m, err = archivedManifest(ctx, tx, p)
 			return err

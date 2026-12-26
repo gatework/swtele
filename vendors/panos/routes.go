@@ -31,6 +31,7 @@ func (f *virtualFIB) finish(doc *clidoc.Doc, dev *swtele.Device) {
 	}
 	for _, family := range []string{"ipv4", "ipv6"} {
 		tab := clidoc.RouteTable(f.name, family)
+		tab.ObservedSource = "fib"
 		for _, e := range f.entries {
 			if (family == "ipv4") == e.Prefix.Addr().Is4() {
 				tab.Entries = append(tab.Entries, e)

@@ -11,10 +11,8 @@ import (
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
-
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
-
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/topology"
@@ -77,24 +75,39 @@ func freshEnough(d *swtele.Device, dims []evidence.Dimension, maxAge time.Durati
 		if at.IsZero() || at.After(now) || now.Sub(at) > maxAge {
 			return false
 		}
-		for _, cmd := range d.Acquisition[dim].Commands {
-			if cmd.Source == cache.SourceUnavailable || cmd.Failure != "" || cmd.Digest == "" || cmd.ObservedAt.IsZero() || cmd.ObservedAt.After(now) {
-				return false
-			}
+		if dr, ok := d.Acquisition[dim]; ok && !reusableDimension(dr, maxAge, now) {
+			return false
 		}
 	}
 	return true
 }
 
-func verifiedDimensions(rc *cache.Receipt, dims []evidence.Dimension) bool {
+// A decoder's dimension time cannot make an older command fresh. Never
+// upgrade historical fallback evidence to a successful cache hit.
+func reusableDimension(dr cache.DimensionReceipt, maxAge time.Duration, now time.Time) bool {
+	validTime := func(at time.Time) bool {
+		return !at.IsZero() && !at.After(now) && now.Sub(at) <= maxAge
+	}
+	if !dr.Status.Complete() || !validTime(dr.ObservedAt) || dr.Source == cache.SourceFallback || dr.Source == cache.SourceUnavailable {
+		return false
+	}
+	for _, cmd := range dr.Commands {
+		if cmd.Source == cache.SourceFallback || cmd.Source == cache.SourceUnavailable || cmd.Failure != "" || !cmd.Digest.Valid() || !validTime(cmd.ObservedAt) {
+			return false
+		}
+	}
+	return true
+}
+
+func reusableReceipt(rc *cache.Receipt, d *swtele.Device, dims []evidence.Dimension, maxAge time.Duration, now time.Time) bool {
 	if rc == nil {
 		return true
 	}
-	if !rc.Stored {
+	if !receiptMatches(rc, d) {
 		return false
 	}
-	for _, d := range rc.Dimensions {
-		if slices.Contains(dims, d.Dimension) && !d.Status.Complete() {
+	for _, dr := range rc.Dimensions {
+		if slices.Contains(dims, dr.Dimension) && !reusableDimension(dr, maxAge, now) {
 			return false
 		}
 	}
@@ -104,15 +117,21 @@ func verifiedDimensions(rc *cache.Receipt, dims []evidence.Dimension) bool {
 // Live builds a query view exclusively from this invocation. Historical batches
 // and configuration overlays cannot supply missing runtime observations.
 func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidence.Dimension) (*View, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if slices.Contains(devices, nil) {
+		return nil, fmt.Errorf("%w: missing target", ErrNoCaptures)
+	}
 	if a.Refresher == nil {
 		return nil, ErrNoRefresher
 	}
 	hosts := make([]netip.Addr, 0, len(devices))
-	pending := make(map[netip.Addr]*swtele.Device, len(devices))
+	targets := make(map[netip.Addr]*swtele.Device, len(devices))
 	for _, d := range devices {
 		h := d.Identity.Mgmt
 		hosts = append(hosts, h)
-		pending[h] = d
+		targets[h] = d
 	}
 	cr, err := a.Refresher.Refresh(ctx, hosts, dims, CollectionEvents{})
 	if ctx.Err() != nil {
@@ -121,6 +140,9 @@ func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidenc
 	if err != nil && len(cr.Captures) == 0 {
 		return nil, err
 	}
+	if checkErr := cr.checkRefresh(hosts); checkErr != nil {
+		return nil, errors.Join(err, checkErr)
+	}
 	var failures []error
 	if err != nil {
 		failures = append(failures, err)
@@ -128,18 +150,14 @@ func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidenc
 	current := make([]*swtele.Device, 0, len(hosts))
 	receipts := receiptIndex(cr.Receipts)
 	for _, c := range cr.Captures {
-		target := pending[c.Host]
-		if target == nil {
-			return nil, fmt.Errorf("workflow: unexpected live capture for %s", c.Host)
-		}
-		delete(pending, c.Host)
+		target := targets[c.Host]
 		r := a.decodeCapture(ctx, onlineInput(capture.Capture{}, c), nil, &swtele.Device{Identity: target.Identity})
 		if r.err != nil {
 			failures = append(failures, fmt.Errorf("workflow: live capture %s: %w", c.Host, r.err))
 			continue
 		}
 		rc := receipts[c.Host]
-		complete := rc == nil || parsedReceipt(rc, r.dev)
+		complete := rc == nil || admitsCapture(rc, r.dev) && parsedReceipt(rc, r.dev)
 		applicable := slices.DeleteFunc(slices.Clone(a.QueryDimensions(target, dims)), func(dim evidence.Dimension) bool {
 			return dim == swtele.DimConfig
 		})
@@ -149,13 +167,8 @@ func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidenc
 		}
 		current = append(current, r.dev)
 	}
-	missing := slices.Clone(cr.Failed)
-	for host := range pending {
-		missing = append(missing, host.String())
-	}
-	slices.Sort(missing)
-	if len(missing) > 0 {
-		failures = append(failures, fmt.Errorf("workflow: missing live captures for %v", slices.Compact(missing)))
+	if len(cr.Failed) > 0 {
+		failures = append(failures, fmt.Errorf("workflow: missing live captures for %v", cr.Failed))
 	}
 	if len(current) == 0 {
 		return nil, errors.Join(append(failures, ErrNoCaptures)...)
@@ -171,6 +184,15 @@ func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidenc
 // it. It returns the new view (v itself when nothing was stale).
 func (a *App) Refresh(ctx context.Context, v *View, req RefreshRequest) (RefreshResult, *View, error) {
 	var res RefreshResult
+	if err := ctx.Err(); err != nil {
+		return res, v, err
+	}
+	if v == nil || v.Ledger == nil {
+		return res, v, fmt.Errorf("%w: missing parent view", ErrNoCaptures)
+	}
+	if slices.Contains(req.Devices, nil) {
+		return res, v, fmt.Errorf("%w: missing target", ErrNoCaptures)
+	}
 	stale := a.staleDevices(v, req, &res)
 	if len(stale) == 0 {
 		return res, v, nil
@@ -187,6 +209,12 @@ func (a *App) Refresh(ctx context.Context, v *View, req RefreshRequest) (Refresh
 		return res, v, fmt.Errorf("%w: %w", ErrNoCaptures, ErrNoSource)
 	}
 	cr, err := a.Refresher.Refresh(ctx, hosts, req.Dims, req.Events)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = cr.checkRefresh(hosts)
+	}
 	res.Failed = append(res.Failed, cr.Failed...)
 	res.Partial = append(res.Partial, cr.Partial...)
 	res.Receipts = append(res.Receipts, cr.Receipts...)
@@ -194,7 +222,11 @@ func (a *App) Refresh(ctx context.Context, v *View, req RefreshRequest) (Refresh
 		return res, v, fmt.Errorf("workflow: %w", err)
 	}
 	results, inputs := a.decodeRound(ctx, v, req, bases, cr.Captures, &res)
+	if err := ctx.Err(); err != nil {
+		return res, v, err
+	}
 	slices.Sort(res.Failed)
+	res.Failed = slices.Compact(res.Failed)
 	slices.Sort(res.Partial)
 	res.Partial = slices.Compact(res.Partial)
 	if len(results) == 0 && len(res.Current) > 0 {
@@ -206,13 +238,7 @@ func (a *App) Refresh(ctx context.Context, v *View, req RefreshRequest) (Refresh
 	}
 	m := ledger.Manifest{Receipts: res.Receipts, Source: source, Parent: v.Manifest.Batch, Failed: res.Failed, Partial: slices.Clone(res.Partial), Refreshed: &ledger.Refreshed{Dims: req.Dims}}
 	out, err := a.publish(ctx, v.latestAtOpen, m, results, inputs, v)
-	res.Batch = out.Manifest.Batch
-	for i, rc := range res.Receipts {
-		if rc.Source == cache.SourceCollected {
-			_, ok := slices.BinarySearch(out.Manifest.Devices, rc.Device.Mgmt.String())
-			res.Receipts[i].Stored = ok && out.Manifest.Batch != "" && !slices.Contains(res.Failed, rc.Device.Mgmt.String())
-		}
-	}
+	res.recordPublication(out.Manifest)
 	if err != nil {
 		if out.view != nil {
 			return res, out.view, err
@@ -225,6 +251,17 @@ func (a *App) Refresh(ctx context.Context, v *View, req RefreshRequest) (Refresh
 	return res, out.view, nil
 }
 
+func (res *RefreshResult) recordPublication(m ledger.Manifest) {
+	res.Batch = m.Batch
+	for i, rc := range res.Receipts {
+		if rc.Source == cache.SourceCollected {
+			_, ok := slices.BinarySearch(m.Devices, rc.Device.Mgmt.String())
+			_, failed := slices.BinarySearch(res.Failed, rc.Device.Mgmt.String())
+			res.Receipts[i].Stored = ok && m.Batch != "" && !failed
+		}
+	}
+}
+
 func (a *App) staleDevices(v *View, req RefreshRequest, res *RefreshResult) []*swtele.Device {
 	var stale []*swtele.Device
 	now := a.now()
@@ -235,7 +272,7 @@ func (a *App) staleDevices(v *View, req RefreshRequest, res *RefreshResult) []*s
 	}
 	for _, d := range req.Devices {
 		dims := a.QueryDimensions(d, req.Dims)
-		if !a.superseded(d) && !unresolved[d.Identity.Mgmt.String()] && freshEnough(d, dims, req.MaxAge, now) && verifiedDimensions(previousReceipts[d.Identity.Mgmt], dims) {
+		if !a.superseded(d) && !unresolved[d.Identity.Mgmt.String()] && freshEnough(d, dims, req.MaxAge, now) && reusableReceipt(previousReceipts[d.Identity.Mgmt], d, dims, req.MaxAge, now) {
 			res.Fresh = append(res.Fresh, d.Name())
 			res.Current = append(res.Current, d)
 			res.Receipts = append(res.Receipts, StoredReceipt(d, cache.SourceReused, dims))
@@ -252,10 +289,7 @@ func (a *App) decodeRound(ctx context.Context, v *View, req RefreshRequest, base
 	rcByHost := receiptIndex(res.Receipts)
 	for _, fresh := range captures {
 		h := fresh.Host
-		base, selected := bases[h]
-		if !selected {
-			continue
-		}
+		base := bases[h]
 		parent := v.Ledger.ByMgmt(h)
 		if a.superseded(parent) {
 			parent = nil
@@ -293,7 +327,7 @@ func (a *App) refreshInputs(ctx context.Context, v *View, stale []*swtele.Device
 	bases := map[netip.Addr]capture.Capture{}
 	for _, d := range stale {
 		h := d.Identity.Mgmt
-		if parent := v.Ledger.ByMgmt(h); parent == nil || a.superseded(parent) || !parent.SameInventoryDevice(d.Identity) {
+		if parent := v.Ledger.ByMgmt(h); parent == nil || a.superseded(parent) || !parent.SameObservation(d.Identity) {
 			bases[h] = capture.Capture{}
 			hosts = append(hosts, h)
 		} else if c, ok := a.parentInput(ctx, d, v.Manifest.Inputs[h.String()], sources); ok {
@@ -320,7 +354,7 @@ func (a *App) decodeRefresh(ctx context.Context, parent *swtele.Device, base, fr
 	if r.err != nil {
 		return r, nil, capture.Capture{}
 	}
-	if !observed(r.dev, req.Dims) {
+	if !admitsCapture(rc, r.dev) || !observed(r.dev, req.Dims) {
 		return decoded{host: fresh.Host, err: ErrNoCaptures}, nil, capture.Capture{}
 	}
 	c := onlineInput(base, fresh)
@@ -334,10 +368,6 @@ func (a *App) decodeRefresh(ctx context.Context, parent *swtele.Device, base, fr
 			previous = parent.Acquisition
 		}
 		a.refreshAcquisition(full.dev, r.dev, previous, rc, c, fresh)
-	}
-	// A different command on the same device cannot renew its attachments.
-	if r.macAt.IsZero() || parent != nil && !full.macAt.After(parent.CollectedAt(swtele.DimMAC)) {
-		full.macAt = time.Time{}
 	}
 	return full, r.dev, c
 }
@@ -360,5 +390,5 @@ func (v *View) Transient(devs []*swtele.Device) *View {
 		}
 	}
 	l := ledger.New("", at, devs)
-	return &View{Ledger: l, Graph: topology.Build(l), Prev: v.Ledger, previous: v, withPrev: v.withPrev, latestAtOpen: v.latestAtOpen}
+	return &View{Manifest: ledger.Manifest{ObservationSkew: v.Manifest.ObservationSkew, TrunkLimit: v.Manifest.TrunkLimit}, Ledger: l, Graph: topology.Build(l), Prev: v.Ledger, previous: v, withPrev: v.withPrev, latestAtOpen: v.latestAtOpen}
 }

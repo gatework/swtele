@@ -18,7 +18,7 @@ func routes(root *cobra.Command, bound bool) []op.Route {
 		{Path: "assets.software", Flags: "detail non-compliant"},
 		{Path: "capacity", Flags: "detail free-below hot idle-days"},
 		{Path: "device"}, {Path: "devices", Flags: "cpu-above fan-psu-fault incomplete irf-no-mad irf-split mem-above model platform score-below single-uplink stale-config temp-alarm version"},
-		{Path: "discover"}, {Path: "endpoints", Flags: "behind-unmanaged desc ip-conflict moved-since moves-above new-since oui subnet vlan"},
+		{Path: "discover"}, {Path: "endpoints", Flags: "behind-unmanaged desc ip-conflict moved-since moves-above new-since oui port subnet vlan"},
 		{Path: "errors", Flags: ports}, {Path: "flap", Flags: findings}, {Path: "health", Flags: findings},
 		{Path: "history", Operands: "target", Flags: "from to"},
 		{Path: "ledger.arp", Flags: "ip mac device vlan vrf from to"}, {Path: "ledger.fdb", Flags: "ip mac device vlan from to"},
@@ -71,8 +71,8 @@ func serviceRoutes(bound bool) []op.Route {
 	}
 	return []op.Route{
 		watch,
-		{Path: "collect", Effect: "collect", Flags: "max-age dry-run"},
-		{Path: "collect", Action: "preview", Effect: "read", Fixed: []string{"--dry-run"}},
+		{Path: "collect", Effect: "collect", Flags: "max-age dry-run native-only"},
+		{Path: "collect", Action: "preview", Effect: "read", Flags: "native-only", Fixed: []string{"--dry-run"}},
 		{Path: "cache.import", Effect: "collect"}, {Path: "cache.import", Action: "preview", Effect: "read", Fixed: []string{"--dry-run"}},
 		{Path: "cache.status", Effect: "read", Flags: "collection batch"},
 		{Path: "ledger.build", Effect: "collect", Flags: "snapshot config-snapshot", Required: "snapshot", Fixed: []string{"--offline"}},

@@ -22,6 +22,9 @@ func (a ArchiveReader) PathView(ctx context.Context, batch string, at time.Time,
 	if err != nil {
 		return nil, nil, err
 	}
+	if batch == "" {
+		sortByTime(points)
+	}
 	index := publicationIndex(points, batch, at)
 	if index < 0 {
 		return nil, nil, ledger.ErrNoBatch

@@ -3,9 +3,12 @@ package cli
 import (
 	"math"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/gatework/netops/assess"
 
 	"github.com/gatework/swtele"
 )
@@ -33,6 +36,30 @@ func checkBounds[T int | float64](cmd *cobra.Command, get func(string) (T, error
 
 // Validate selectors and bounds before a query can refresh a device or open an export.
 func validateQuery(cmd *cobra.Command, args []string) error {
+	flags := cmd.Flags()
+	for _, name := range []string{
+		"speed", "speed-below", "severity", "idle", "flapping", "new-since", "moved-since", "stale-config",
+	} {
+		if flag := flags.Lookup(name); flag != nil && flag.Changed && strings.TrimSpace(flag.Value.String()) == "" {
+			return invalid("--%s 需要指定取值", name)
+		}
+	}
+	if flags.Changed("category") {
+		category, _ := flags.GetString("category")
+		if !assess.Category(category).Valid() {
+			return invalid("无效的发现类别 %q", category)
+		}
+	}
+	if live, _ := flags.GetBool("live"); live {
+		newOnly, _ := flags.GetBool("new")
+		resolved, _ := flags.GetBool("resolved")
+		if newOnly || resolved {
+			return invalid("比较风险变化需要已保存的批次，不能与 --live 组合")
+		}
+		if flags.Changed("new-since") || flags.Changed("moved-since") || flags.Changed("moves-above") {
+			return invalid("终端历史筛选需要已保存的批次，不能与 --live 组合")
+		}
+	}
 	switch cmd.CommandPath() {
 	case "swtele path", "swtele locate", "swtele path access", "swtele history":
 		for _, q := range args {

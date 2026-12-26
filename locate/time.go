@@ -4,6 +4,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/topology"
 )
@@ -54,6 +55,9 @@ func portEvidence(d *swtele.Device, port string, peer bool) []time.Time {
 }
 
 func (x *Locator) attachmentEvidence(bindings []Binding, edge *swtele.Device, p *Port, peer bool) string {
+	if s := edge.Coverage.Status(swtele.DimMAC); s == evidence.StatusPartial || s == evidence.StatusFailed || s == evidence.StatusUnsupported {
+		return "MAC 表不完整，无法确认唯一接入口"
+	}
 	if len(bindings) > 0 && !slices.ContainsFunc(bindings, func(b Binding) bool { return x.g.Connected(x.l.Device(b.Mgmt), edge) }) {
 		return "缺少连接 ARP 报告设备与接入口的双向邻接证据"
 	}

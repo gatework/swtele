@@ -70,6 +70,10 @@ func TestStandaloneRouteRuntimeColdAndReused(t *testing.T) {
 	}
 
 	r := load(true)
+	custom := nboot.Env{Home: home, Environ: map[string]string{"GATEWORK_DATA_HOME": filepath.Join(home, "data")}}
+	if want := custom.DataRoot(); r.Data != want {
+		t.Fatalf("standalone data root = %q, want %q", r.Data, want)
+	}
 	devs, f, err := read(r, cache.ModeOffline, at)
 	if err == nil || len(devs) != 0 || f.Failure == "" || f.Receipt.Source != cache.SourceUnavailable ||
 		len(dial.opened) != 0 || credentialReads.Load() != 0 {

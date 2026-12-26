@@ -8,7 +8,7 @@ import (
 	"net/netip"
 
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
 )
 
 func loadAddressTables(ctx context.Context, tx *sql.Tx, batch string, devs map[string]*swtele.Device, targets []string) (map[string]map[string]int, error) {
@@ -18,7 +18,7 @@ func loadAddressTables(ctx context.Context, tx *sql.Tx, batch string, devs map[s
 	counts := map[string]map[string]int{}
 	var missingCount bool
 	var ownerErr error
-	add := func(row workflow.AddressEvidence) {
+	add := func(row history.AddressEvidence) {
 		d := devs[row.Mgmt]
 		if d == nil {
 			ownerErr = fmt.Errorf("sqlite: unknown forwarding table owner %s", row.Mgmt)
@@ -62,7 +62,7 @@ func loadAddressTables(ctx context.Context, tx *sql.Tx, batch string, devs map[s
 
 // targetedAddresses restores requested ARP/FDB rows and their full port
 // cardinalities. Long-lived addresses use current batch table versions.
-func targetedAddresses(ctx context.Context, tx *sql.Tx, batch string, targets []string, probeLimit int, visit func(workflow.AddressEvidence), counts map[string]map[string]int) error {
+func targetedAddresses(ctx context.Context, tx *sql.Tx, batch string, targets []string, probeLimit int, visit func(history.AddressEvidence), counts map[string]map[string]int) error {
 	var ips, macs []string
 	for _, target := range targets {
 		if ip, err := netip.ParseAddr(target); err == nil {

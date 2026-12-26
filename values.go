@@ -2,11 +2,11 @@ package swtele
 
 import (
 	"bytes"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+
+	"github.com/gatework/netops/iface"
 )
 
 // Opt is a value a device may not report. The zero value is absent.
@@ -70,21 +70,11 @@ var ErrMAC = errors.New("swtele: invalid MAC address")
 // (Comware), xxxx.xxxx.xxxx (Cisco), xx:xx:xx:xx:xx:xx and xx-xx-xx-xx-xx-xx,
 // in either case.
 func ParseMAC(s string) (MAC, error) {
-	var m MAC
-	hexDigits := strings.Map(func(r rune) rune {
-		switch r {
-		case '-', '.', ':':
-			return -1
-		}
-		return r
-	}, strings.TrimSpace(s))
-	if len(hexDigits) != 12 {
-		return m, fmt.Errorf("%w: %q", ErrMAC, s)
-	}
-	if _, err := hex.Decode(m[:], []byte(hexDigits)); err != nil {
+	m, ok := iface.ParseMAC(s)
+	if !ok {
 		return MAC{}, fmt.Errorf("%w: %q", ErrMAC, s)
 	}
-	return m, nil
+	return MAC(m), nil
 }
 
 // IsZero reports the zero address.
@@ -96,14 +86,7 @@ func (m MAC) String() string {
 	if m.IsZero() {
 		return ""
 	}
-	var b strings.Builder
-	for i, octet := range m {
-		if i > 0 {
-			b.WriteByte(':')
-		}
-		fmt.Fprintf(&b, "%02x", octet)
-	}
-	return b.String()
+	return iface.MAC(m).String()
 }
 
 // OUI returns the registry prefix of a globally administered unicast MAC.

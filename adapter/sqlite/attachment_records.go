@@ -17,7 +17,7 @@ func (h *History) AttachmentRecordsThrough(ctx context.Context, chosen BatchPoin
 	repair := map[string]BatchPoint{}
 	var missing []BatchPoint
 	for _, p := range pending {
-		if !p.Newer(chosen) {
+		if p.ID <= chosen.ID {
 			missing = append(missing, p)
 			repair[p.ID] = p
 		}
@@ -35,8 +35,8 @@ func (h *History) AttachmentRecordsThrough(ctx context.Context, chosen BatchPoin
 
 func (h *History) publishedSightings(ctx context.Context, chosen BatchPoint, ip, mac string) ([]PublishedSighting, error) {
 	q := `SELECT e.batch,p.at,e.payload FROM hist_endpoint e JOIN hist_batch p ON p.batch=e.batch
-		WHERE (p.at,p.batch)<=(?,?) AND e.sampled<=?`
-	args := []any{chosen.At.UnixNano(), chosen.ID, chosen.At.UnixNano()}
+		WHERE e.batch<=? AND e.sampled<=?`
+	args := []any{chosen.ID, chosen.At.UnixNano()}
 	if ip != "" {
 		q += " AND e.ip IN (?,?)"
 		args = append(args, ip, mappedIP(ip))
@@ -45,7 +45,7 @@ func (h *History) publishedSightings(ctx context.Context, chosen BatchPoint, ip,
 		q += " AND e.mac=?"
 		args = append(args, mac)
 	}
-	rows, err := h.db.QueryContext(ctx, q+" ORDER BY e.sampled,p.at,p.batch,e.ip,e.mac,e.host,e.port", args...)
+	rows, err := h.db.QueryContext(ctx, q+" ORDER BY e.sampled,e.batch,e.ip,e.mac,e.host,e.port", args...)
 	if err != nil {
 		return nil, storageError("read endpoint records", err)
 	}

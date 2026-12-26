@@ -17,6 +17,7 @@ import (
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/store/environment"
 
 	"github.com/gatework/swtele/adapter/observations"
 	"github.com/gatework/swtele/overlay"
@@ -25,9 +26,10 @@ import (
 
 // The child tools own their device inventories, SSH protocols and command sets.
 type producerResult struct {
-	Targets  []device.Device `json:"targets"`
-	Path     string          `json:"path"`
-	Receipts []cache.Receipt `json:"receipts"`
+	CollectionID string          `json:"collection_id"`
+	Targets      []device.Device `json:"targets"`
+	Path         string          `json:"path"`
+	Receipts     []cache.Receipt `json:"receipts"`
 }
 
 type producerError string
@@ -35,6 +37,9 @@ type producerError string
 func (e producerError) Error() string { return string(e) }
 
 func (r *Resources) producerSources() []ObservationSource {
+	if r.settings.NativeOnly {
+		return nil
+	}
 	sources := slices.Clone(r.Config.ObservationSources)
 	if r.settings.Disabled || r.boot.Home == "" {
 		return sources
@@ -285,7 +290,8 @@ func verifyProducerCommands(c capture.Capture, r *cache.Receipt, wanted func(str
 }
 
 type producerInput struct {
-	dir      string
+	ref      environment.CollectionRef
+	path     string
 	kind     overlay.Kind
 	commands map[string]cache.CommandReceipt
 }
@@ -297,10 +303,7 @@ func (round *CollectionRound) deviceInputs(ctx context.Context, d device.Device)
 	var raw capture.Capture
 	best := map[string]cache.CommandReceipt{}
 	for _, input := range round.inputs[key] {
-		c, err := observations.ReadCommands(ctx, input.dir, input.kind, true, func(cmd string) bool {
-			_, ok := input.commands[cmd]
-			return ok
-		})
+		c, err := input.read(ctx, key)
 		if err != nil || c.Host != d.Mgmt || c.DeviceKey != key {
 			continue
 		}
@@ -321,4 +324,17 @@ func (round *CollectionRound) deviceInputs(ctx context.Context, d device.Device)
 		proofs = append(proofs, best[o.Command])
 	}
 	return raw, proofs, ctx.Err()
+}
+
+// Private handoffs are reopened per worker, retaining only small immutable
+// references between preparation and collection. Legacy exports are read selectively.
+func (input producerInput) read(ctx context.Context, key string) (capture.Capture, error) {
+	if input.ref.ID != "" {
+		m, err := environment.LoadHandoff(ctx, input.path, input.ref, key)
+		return m.Capture, err
+	}
+	return observations.ReadCommands(ctx, input.path, input.kind, true, func(cmd string) bool {
+		_, ok := input.commands[cmd]
+		return ok
+	})
 }

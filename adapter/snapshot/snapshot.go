@@ -5,8 +5,10 @@ package snapshot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"path/filepath"
 
 	"github.com/gatework/netops/capture"
@@ -53,12 +55,30 @@ func (d *Dir) Hosts(ctx context.Context) ([]netip.Addr, error) {
 
 // Load reads the capture of host.
 func (d *Dir) Load(ctx context.Context, host netip.Addr) (capture.Capture, error) {
-	c, err := readNumbered(ctx, filepath.Join(d.root, host.String()))
-	if err != nil {
+	return d.load(ctx, host, nil)
+}
+
+func (d *Dir) load(ctx context.Context, host netip.Addr, keep func(string) bool) (capture.Capture, error) {
+	if err := ctx.Err(); err != nil {
 		return capture.Capture{}, fmt.Errorf("snapshot: %w", err)
 	}
-	if !c.Host.IsValid() {
-		c.Host = host
+	dir := filepath.Join(d.root, host.String())
+	// The netops reader verifies receipts and restores response order. Check
+	// the directory identity as imports are outside the private store lock.
+	before, err := os.Stat(dir)
+	if err != nil {
+		return capture.Capture{}, fmt.Errorf("inspect source before reading: %w", err)
+	}
+	c, err := nsnap.ReadDirSome(ctx, dir, keep)
+	if err != nil {
+		return capture.Capture{}, fmt.Errorf("snapshot: read outputs: %w", err)
+	}
+	after, err := os.Stat(dir)
+	if err != nil {
+		return capture.Capture{}, fmt.Errorf("inspect source after reading: %w", err)
+	}
+	if !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+		return capture.Capture{}, errors.New("snapshot: directory changed while reading numbered outputs")
 	}
 	return c, nil
 }

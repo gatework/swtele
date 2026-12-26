@@ -1,6 +1,7 @@
 package hillstone
 
 import (
+	"math"
 	"net/netip"
 	"regexp"
 	"strings"
@@ -187,11 +188,16 @@ func decodeRates(doc *clidoc.Doc, st *state) {
 		case blank(l.Text), rateInfo.MatchString(l.Text):
 		case rateRow.MatchString(l.Text):
 			m := rateRow.FindStringSubmatch(l.Text)
+			seconds := clidoc.Uint(m[2]).Or(0)
+			up, down := clidoc.Uint(m[3]), clidoc.Uint(m[4])
+			if seconds == 0 || seconds > math.MaxInt64/uint64(time.Second) || !up.OK || !down.OK {
+				doc.Issue(clidoc.IssueValue, &l)
+				break
+			}
 			i := port(st, m[1])
-			secs := float64(clidoc.Int(m[2]).Or(5))
-			i.Rates.Window = time.Duration(secs) * time.Second
-			i.Rates.OutBps = swtele.Some(clidoc.Float(m[3]).V * 8 / secs)
-			i.Rates.InBps = swtele.Some(clidoc.Float(m[4]).V * 8 / secs)
+			i.Rates.Window = time.Duration(seconds) * time.Second
+			i.Rates.OutBps = swtele.Some(float64(up.V) * 8 / float64(seconds))
+			i.Rates.InBps = swtele.Some(float64(down.V) * 8 / float64(seconds))
 		default:
 			continue
 		}

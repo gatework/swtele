@@ -2,6 +2,7 @@ package check
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -137,20 +138,29 @@ func stpDown(in assess.Input[*Target]) []assess.Finding {
 func routingRules() []rule {
 	return []rule{
 		assess.Check(assess.Meta{
-			ID: "routing.peer_down", Title: "路由邻居未建立", Severity: assess.SeverityHigh, Category: assess.CategoryRuntime,
+			Requires: dims(DimRoutingPeers),
+			ID:       "routing.peer_down", Title: "路由邻居未建立", Severity: assess.SeverityHigh, Category: assess.CategoryRuntime,
 		}, peerDown),
 		assess.Check(assess.Meta{
-			ID: "routing.peer_recent", Title: "路由邻居近期重建", Severity: assess.SeverityMedium, Category: assess.CategoryRuntime,
+			Requires: dims(DimRoutingPeers),
+			ID:       "routing.peer_recent", Title: "路由邻居近期重建", Severity: assess.SeverityMedium, Category: assess.CategoryRuntime,
 			Params: []assess.Param{assess.Integer("hours", 24)},
 		}, peerRecent),
 		assess.Check(assess.Meta{
-			ID: "routing.peer_lost", Title: "路由邻居消失", Severity: assess.SeverityHigh, Category: assess.CategoryDrift,
+			Requires: dims(DimRoutingPeers),
+			ID:       "routing.peer_lost", Title: "路由邻居消失", Severity: assess.SeverityHigh, Category: assess.CategoryDrift,
 		}, peerLost),
 	}
 }
 
-func peerKey(p swtele.Peer) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s", p.Proto, p.VRF, p.Family, p.Address, p.RouterID)
+type peerIdentity struct {
+	table    swtele.PeerTable
+	address  netip.Addr
+	routerID string
+}
+
+func peerKey(p swtele.Peer) peerIdentity {
+	return peerIdentity{table: p.Table(), address: p.Address.Unmap(), routerID: p.RouterID}
 }
 
 func peerFinding(t *Target, p swtele.Peer, title, detail string) assess.Finding {
@@ -186,7 +196,7 @@ func peerLost(in assess.Input[*Target]) []assess.Finding {
 	if t.Prev == nil {
 		return nil
 	}
-	now := map[string]bool{}
+	now := map[peerIdentity]bool{}
 	for _, p := range t.Device.L3.Peers {
 		now[peerKey(p)] = true
 	}

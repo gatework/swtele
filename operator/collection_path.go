@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/gatework/netops/device"
@@ -19,14 +18,7 @@ import (
 )
 
 // PathMember identifies an original device and its last captured command time.
-type PathMember struct {
-	FirstObservedAt time.Time `json:"first_observed_at"`
-	Evidence        []string  `json:"evidence"`
-	DeviceKey       string    `json:"device_key"`
-	Name            string    `json:"name"`
-	Management      string    `json:"management"`
-	ObservedAt      time.Time `json:"observed_at"`
-}
+type PathMember = evidence.ObservedDevice
 
 // CollectionPath is a path traced from the attested members of one collection.
 type CollectionPath struct {
@@ -38,60 +30,36 @@ type CollectionPath struct {
 	Issues       []evidence.CollectionGap `json:"issues"`
 }
 
+// TraceCollectionRequest identifies the stored collection, endpoint pair and optional routing scopes.
+// An empty Selector includes all attested members of the collection.
+type TraceCollectionRequest struct {
+	DBPath       string
+	CollectionID string
+	Source       string
+	Destination  string
+	SrcVRF       string
+	DstVRF       string
+	Selector     device.Selector
+}
+
 // TraceCollection replays a fixed SWTele collection using its original device identities.
-func TraceCollection(ctx context.Context, dbPath, collectionID, source, destination, srcVRF, dstVRF string, selector device.Selector) (CollectionPath, error) {
-	result := CollectionPath{Status: "partial", CollectionID: collectionID, Evidence: []string{}, Issues: []evidence.CollectionGap{}}
-	members, err := environment.CollectionMembers(ctx, dbPath, "swtele", collectionID, selector)
-	if errors.Is(err, environment.ErrReplayUnavailable) {
-		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "private_evidence_unavailable"})
-		return result, nil
+func TraceCollection(ctx context.Context, req TraceCollectionRequest) (CollectionPath, error) {
+	replay, err := readLedger(ctx, req.DBPath, req.CollectionID, req.Selector)
+	l := replay.ledger
+	result := CollectionPath{
+		Status: "partial", CollectionID: req.CollectionID, Members: replay.members, Evidence: replay.evidence, Issues: replay.issues,
 	}
-	if err != nil {
+	if err != nil || l == nil {
 		return result, err
 	}
-	var devs []*swtele.Device
-	var latest time.Time
-	for _, m := range members {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		result.Members = append(result.Members, PathMember{DeviceKey: m.Receipt.DeviceKey(), Name: m.Device.Name, Management: m.Device.Mgmt.String(), Evidence: []string{}})
-		if m.Receipt.Failure != "" || m.Capture.Empty() {
-			result.Issues = append(result.Issues, evidence.CollectionGap{Code: "member_incomplete", DeviceKey: m.Receipt.DeviceKey()})
-		}
-		if m.Capture.Empty() {
-			continue
-		}
-		d, err := vendors.Decode(ctx, m.Device, m.Capture, vendors.Options{})
-		if err != nil {
-			result.Issues = append(result.Issues, evidence.CollectionGap{Code: "member_decode_failed", DeviceKey: m.Receipt.DeviceKey()})
-			continue
-		}
-		p := &result.Members[len(result.Members)-1]
-		p.Name = d.Name()
-		p.captureTimes(collectionID, m, cmp.Or(d.DetectedPlatform, d.Identity.Platform))
-		result.Evidence = append(result.Evidence, p.Evidence...)
-		if p.FirstObservedAt.IsZero() {
-			result.Issues = append(result.Issues, evidence.CollectionGap{Code: "path_evidence_time_unavailable", DeviceKey: p.DeviceKey})
-		}
-		devs = append(devs, d)
-		if p.ObservedAt.After(latest) {
-			latest = p.ObservedAt
-		}
-	}
-	if len(devs) == 0 {
-		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "no_decoded_devices"})
-		return result, nil
-	}
-	l := ledger.New(collectionID, latest, devs)
 	g := topology.Build(l)
-	options := locate.Options{MaxSkew: 30 * time.Minute, VRF: srcVRF}
+	options := locate.Options{MaxSkew: 30 * time.Minute, VRF: req.SrcVRF}
 	x := locate.New(l, g, options)
-	a := x.Locate(source)
-	a.RoutingVRF = srcVRF
-	options.VRF = dstVRF
-	b := locate.New(l, g, options).Locate(destination)
-	b.RoutingVRF = dstVRF
+	a := x.Locate(req.Source)
+	a.RoutingVRF = req.SrcVRF
+	options.VRF = req.DstVRF
+	b := locate.New(l, g, options).Locate(req.Destination)
+	b.RoutingVRF = req.DstVRF
 	result.Trace = path.New(l, g, x).TraceLocations(a, b)
 	if result.Trace.ResultStatus() != "ok" {
 		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "forwarding_unconfirmed"})
@@ -102,27 +70,113 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 	return result, ctx.Err()
 }
 
+// LocateCollectionRequest identifies a single endpoint in one stored collection.
+type LocateCollectionRequest struct {
+	DBPath       string
+	CollectionID string
+	Target       string
+	VRF          string
+	Selector     device.Selector
+}
+
+// CollectionLocation returns the placement and the evidence used to establish it.
+type CollectionLocation struct {
+	Members      []PathMember             `json:"members"`
+	Status       string                   `json:"status"`
+	CollectionID string                   `json:"collection_id"`
+	Location     locate.Location          `json:"location"`
+	Evidence     []string                 `json:"evidence"`
+	Issues       []evidence.CollectionGap `json:"issues"`
+}
+
+// LocateCollection uses only the original selected devices of a single stored collection.
+// Failures and competing locations remain explicit, even when other members have evidence.
+func LocateCollection(ctx context.Context, req LocateCollectionRequest) (CollectionLocation, error) {
+	replay, err := readLedger(ctx, req.DBPath, req.CollectionID, req.Selector)
+	l := replay.ledger
+	out := CollectionLocation{Status: "partial", CollectionID: req.CollectionID, Members: replay.members, Evidence: replay.evidence, Issues: replay.issues}
+	if err != nil || l == nil {
+		return out, err
+	}
+	x := locate.New(l, topology.Build(l), locate.Options{MaxSkew: 30 * time.Minute, VRF: req.VRF})
+	out.Location = x.Locate(req.Target)
+	out.Location.RoutingVRF = req.VRF
+	if out.Location.Confidence == locate.Ambiguous {
+		out.Issues = append(out.Issues, evidence.CollectionGap{Code: "endpoint_ambiguous"})
+	} else if _, ok := out.Location.Attachment(); !ok {
+		out.Issues = append(out.Issues, evidence.CollectionGap{Code: "endpoint_unconfirmed"})
+	}
+	if len(out.Issues) == 0 {
+		out.Status = "ok"
+	}
+	return out, ctx.Err()
+}
+
+type collectionReplay struct {
+	ledger   *ledger.Ledger
+	members  []PathMember
+	evidence []string
+	issues   []evidence.CollectionGap
+}
+
+func readLedger(ctx context.Context, database, id string, selector device.Selector) (collectionReplay, error) {
+	result := collectionReplay{members: []PathMember{}, evidence: []string{}, issues: []evidence.CollectionGap{}}
+	members, err := environment.CollectionMembers(
+		ctx,
+		database,
+		"swtele",
+		id,
+		selector,
+	)
+	if errors.Is(err, environment.ErrReplayUnavailable) {
+		result.issues = append(result.issues, evidence.CollectionGap{Code: "private_evidence_unavailable"})
+		return result, nil
+	}
+	if err != nil {
+		return result, err
+	}
+	devs := make([]*swtele.Device, 0, len(members))
+	var latest time.Time
+	for _, m := range members {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		result.members = append(result.members, PathMember{DeviceKey: m.Receipt.DeviceKey(), Name: m.Device.Name, Management: m.Device.Mgmt.String(), Evidence: []string{}})
+		if m.Receipt.Failure != "" || m.Capture.Empty() {
+			result.issues = append(result.issues, evidence.CollectionGap{Code: "member_incomplete", DeviceKey: m.Receipt.DeviceKey()})
+		}
+		if m.Capture.Empty() {
+			continue
+		}
+		d, err := vendors.Decode(ctx, m.Device, m.Capture, vendors.Options{})
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		if err != nil {
+			result.issues = append(result.issues, evidence.CollectionGap{Code: "member_decode_failed", DeviceKey: m.Receipt.DeviceKey()})
+			continue
+		}
+		p := &result.members[len(result.members)-1]
+		*p = m.Observations(id, pathCommands(cmp.Or(d.DetectedPlatform, d.Identity.Platform)))
+		p.Name = d.Name()
+		result.evidence = append(result.evidence, p.Evidence...)
+		if p.FirstObservedAt.IsZero() {
+			result.issues = append(result.issues, evidence.CollectionGap{Code: "path_evidence_time_unavailable", DeviceKey: p.DeviceKey})
+		}
+		devs = append(devs, d)
+		if p.ObservedAt.After(latest) {
+			latest = p.ObservedAt
+		}
+	}
+	if len(devs) == 0 {
+		result.issues = append(result.issues, evidence.CollectionGap{Code: "no_decoded_devices"})
+		return result, ctx.Err()
+	}
+	result.ledger = ledger.New(id, latest, devs)
+	return result, ctx.Err()
+}
+
 // Only forwarding, attachment and identity witnesses enter a cross-domain time window.
-func (p *PathMember) captureTimes(collection string, m environment.Member, platform string) {
-	commands := vendors.DecoderCommandsFor(platform, []evidence.Dimension{swtele.DimInterfaces, swtele.DimNeighbors, swtele.DimAggregates, swtele.DimARP, swtele.DimMAC, swtele.DimAddresses, swtele.DimForwarding, swtele.DimSTP})
-	missing := false
-	for i, o := range m.Capture.Outputs {
-		if !o.OK() || !slices.Contains(commands, o.Command) {
-			continue
-		}
-		p.Evidence = append(p.Evidence, environment.ObservationID(collection, p.DeviceKey, i))
-		if o.RecordedAt.IsZero() {
-			missing = true
-			continue
-		}
-		if p.FirstObservedAt.IsZero() || o.RecordedAt.Before(p.FirstObservedAt) {
-			p.FirstObservedAt = o.RecordedAt
-		}
-		if o.RecordedAt.After(p.ObservedAt) {
-			p.ObservedAt = o.RecordedAt
-		}
-	}
-	if missing {
-		p.FirstObservedAt = time.Time{}
-	}
+func pathCommands(platform string) []string {
+	return vendors.DecoderCommandsFor(platform, []evidence.Dimension{swtele.DimInterfaces, swtele.DimNeighbors, swtele.DimAggregates, swtele.DimARP, swtele.DimMAC, swtele.DimAddresses, swtele.DimForwarding, swtele.DimSTP})
 }

@@ -16,7 +16,6 @@ import (
 	"github.com/gatework/netops/store/snapshot"
 
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/vendors"
 )
@@ -103,7 +102,7 @@ func (p *nativeBatchProof) current(ctx context.Context, d device.Device, member 
 		if len(dim.Commands) == 0 {
 			continue
 		}
-		if !dim.Status.Complete() || !member.Coverage.Complete(dim.Dimension) || !p.fresh(dim.ObservedAt) {
+		if !ledger.DimensionStatus(*dim).Complete() || !member.Coverage.Complete(dim.Dimension) || !p.fresh(dim.ObservedAt) {
 			return false
 		}
 		if dim.Dimension == swtele.DimConfigBackup {
@@ -115,12 +114,12 @@ func (p *nativeBatchProof) current(ctx context.Context, d device.Device, member 
 	if cfg == nil || !cfg.ObservedAt.Equal(b.At) || !p.backed(ctx, d, b, cfg, plan) {
 		return false
 	}
-	text, err := p.archive.text(ctx, b.Digest)
+	text, err := p.archive.text(ctx, *b)
 	if err != nil {
 		return false
 	}
 	raw, err := snapshot.ReadDir(ctx, filepath.Join(p.root, d.Mgmt.String()))
-	if err != nil || raw.DeviceKey != key || !workflow.MatchesInput(raw, input) {
+	if err != nil || raw.DeviceKey != key || !ledger.MatchesInput(raw, input) {
 		return false
 	}
 	extra, err := vendors.DependentCommands(ctx, d, text, raw, plan.runtime)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/lifecycle"
@@ -39,20 +40,26 @@ func (s *session) queryGaps(sel selection, sp *refreshSpec) []cache.Freshness {
 	}
 	failed := failedVersionReceipts(s.v.Manifest)
 	for i, g := range gaps {
-		if rc, ok := failed[g.Device.Mgmt.String()]; ok {
+		if rc, ok := failed[g.Device.Mgmt.String()]; ok && matchesVersionReceipt(rc, g.Device) {
 			rc.Device = g.Device
 			gaps[i].Receipt, gaps[i].Failure = &rc, rc.Failure
 		}
 	}
 	s.devs = slices.DeleteFunc(s.devs, func(d *swtele.Device) bool {
 		rc, ok := failed[d.Identity.Mgmt.String()]
-		if ok {
-			rc.Device = d.Identity
-			gaps = append(gaps, cache.Freshness{Device: rc.Device, Receipt: &rc, Failure: rc.Failure})
+		if !ok || !matchesVersionReceipt(rc, d.Identity) {
+			return false
 		}
-		return ok
+		rc.Device = d.Identity
+		gaps = append(gaps, cache.Freshness{Device: rc.Device, Receipt: &rc, Failure: rc.Failure})
+		return true
 	})
 	return gaps
+}
+
+// Older manifests identify a failed host by management address only.
+func matchesVersionReceipt(rc cache.Receipt, id device.Device) bool {
+	return !rc.Device.Mgmt.IsValid() || rc.DeviceKey() == swtele.ObservationKey(id)
 }
 
 func failedVersionReceipts(m ledger.Manifest) map[string]cache.Receipt {

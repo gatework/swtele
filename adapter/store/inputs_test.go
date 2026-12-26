@@ -131,7 +131,7 @@ func TestInterruptedInputPublication(t *testing.T) {
 			one := swtele.New(device.Device{Mgmt: h1}, at)
 			two := swtele.New(device.Device{Mgmt: h2}, at)
 			answer := func(h netip.Addr, text string) capture.Capture {
-				return capture.Capture{Host: h, Outputs: []capture.Output{{Command: "show clock", Raw: text, RecordedAt: at, RecordedPrompts: &capture.Prompts{Before: "<fixture>", After: "\x00<fixture>"}}}}
+				return capture.Capture{Host: h, Prompt: "<fixture>", Outputs: []capture.Output{{Command: "show clock", Prompt: "<fixture>", Raw: text, RecordedAt: at, RecordedPrompts: &capture.Prompts{Before: "<fixture>", After: "\x00<fixture>"}}}}
 			}
 			parent, err := s.Publish(ctx, "", ledger.Manifest{At: at}, []*swtele.Device{one}, []capture.Capture{answer(h1, "previous")})
 			if err != nil {
@@ -155,6 +155,14 @@ func TestInterruptedInputPublication(t *testing.T) {
 			}
 			child := ledger.Manifest{Batch: filepath.Base(b.Root()), At: at.Add(time.Minute), Parent: parent.Batch, Schema: swtele.Schema}
 			inputs := []capture.Capture{answer(h1, "changed"), answer(h2, "created")}
+			child.Inputs = map[string]evidence.Digest{}
+			for _, c := range inputs {
+				digest, err := ledger.InputDigest(c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				child.Inputs[c.Host.String()] = digest
+			}
 			if err := s.writeBatch(ctx, b, &child, parent, []*swtele.Device{one, two}, inputs); err != nil {
 				t.Fatal(err)
 			}
@@ -258,6 +266,66 @@ func TestOfflinePublicationRecoversAtLatest(t *testing.T) {
 	}
 }
 
+func TestRecoveryPreservesBatchesWithInconsistentCommitRecord(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, pointer string
+		staleMarker   bool
+		missing       bool
+	}{
+		{name: "empty pointer"},
+		{name: "missing pointer", missing: true},
+		{name: "invalid calendar date", pointer: "2026-02-30_01-02-03"},
+		{name: "dangling pointer", pointer: "2025-01-01_01-02-03"},
+		{name: "journal predates latest", staleMarker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, root := t.Context(), t.TempDir()
+			s, err := OpenContext(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+			first, err := s.Save(ctx, at, "first", nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			last, err := s.Save(ctx, at.Add(time.Minute), "last", nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.preparePublication(); err != nil {
+				t.Fatal(err)
+			}
+			marker := last.Batch
+			if tc.staleMarker {
+				marker = first.Batch
+			} else if tc.missing {
+				if err := s.root.Remove("ledger/LATEST"); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := s.root.Write(ctx, "ledger/LATEST", []byte(tc.pointer)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.root.Write(ctx, "raw/"+pendingInputs+"/batch", []byte(marker)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := OpenContext(ctx, root); err == nil {
+				t.Error("recovery treated an inconsistent commit record as a rollback")
+			}
+			for _, batch := range []string{first.Batch, last.Batch} {
+				if _, err := os.Stat(filepath.Join(root, "ledger", batch, "manifest.json")); err != nil {
+					t.Errorf("recovery lost published batch %s: %v", batch, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(s.inputDir(), "batch")); err != nil {
+				t.Errorf("recovery discarded journal: %v", err)
+			}
+		})
+	}
+}
+
 // An abrupt exit while large device files are still being prepared must not
 // leave an unlisted ledger directory behind or advance the metrics window.
 func TestRecoveryBeforeManifest(t *testing.T) {
@@ -306,6 +374,147 @@ func TestRecoveryBeforeManifest(t *testing.T) {
 	}
 	if _, err := os.Stat(empty.Root()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("empty allocation survived: %v", err)
+	}
+}
+
+func interruptedInputBatch(t *testing.T) (*Store, ledger.Manifest, *nstore.Store, ledger.Manifest) {
+	t.Helper()
+	ctx, root := t.Context(), t.TempDir()
+	s, err := OpenContext(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := stageCapture()
+	at := raw.Outputs[0].RecordedAt
+	parent, err := s.Publish(ctx, "", ledger.Manifest{At: at}, nil, []capture.Capture{raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.preparePublication(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := nstore.NewBatch(filepath.Join(root, "ledger"), at.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := ledger.Manifest{Batch: filepath.Base(b.Root()), At: at.Add(time.Minute), Schema: swtele.Schema}
+	raw.Outputs[0].Raw = "next"
+	digest, err := ledger.InputDigest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Inputs = map[string]evidence.Digest{raw.Host.String(): digest}
+	if err := s.writeBatch(ctx, b, &next, ledger.Manifest{}, nil, []capture.Capture{raw}); err != nil {
+		t.Fatal(err)
+	}
+	return s, parent, b, next
+}
+
+func TestRecoveryPreservesPreviousInputsWhenJournalIsIncomplete(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		manifest    bool
+		conflicting bool
+	}{
+		{name: "marker lost before manifest"},
+		{name: "marker lost after manifest", manifest: true},
+		{name: "conflicting old and absent", conflicting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, parent, b, next := interruptedInputBatch(t)
+			ctx, root := t.Context(), s.Root()
+			if !tc.manifest {
+				if err := b.Remove("manifest.json"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			marker := filepath.Join(s.inputDir(), "batch")
+			absent := filepath.Join(s.inputDir(), "absent", stageCapture().Host.String())
+			if tc.conflicting {
+				if err := os.WriteFile(absent, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Remove(marker); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := OpenContext(ctx, root); err == nil {
+				t.Error("recovered ambiguous input state")
+			}
+			assertStagedCapture(t, filepath.Join(s.inputDir(), "old"))
+			// Once the missing evidence is restored, the same journal can roll back.
+			if tc.conflicting {
+				if err := os.Remove(absent); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(marker, []byte(next.Batch), 0600); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := OpenContext(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if latest, err := reopened.Latest(ctx); err != nil || latest != parent.Batch {
+				t.Fatalf("latest after recovery: %q, %v", latest, err)
+			}
+			assertStagedCapture(t, filepath.Join(root, "raw"))
+			if _, err := os.Stat(b.Root()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unpublished files survived rollback: %v", err)
+			}
+		})
+	}
+}
+
+func TestRollbackRequiresReadableBackup(t *testing.T) {
+	t.Parallel()
+	s, _, _, _ := interruptedInputBatch(t)
+	host := stageCapture().Host.String()
+	if err := os.WriteFile(filepath.Join(s.inputDir(), "old", host, "01-show-clock.txt"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenContext(t.Context(), s.Root()); err == nil {
+		t.Fatal("installed corrupt previous generation")
+	}
+	if data, err := os.ReadFile(filepath.Join(s.Root(), "raw", host, "01-show-clock.txt")); err != nil || string(data) != "next" {
+		t.Fatalf("live capture removed during preflight: %v", err)
+	}
+}
+
+func TestRecoveryRetainsBackupUntilCommittedGenerationIsReadable(t *testing.T) {
+	t.Parallel()
+	for _, fault := range []string{"truncated manifest", "missing capture", "truncated capture", "wrong generation", "missing proof"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			s, _, b, next := interruptedInputBatch(t)
+			if _, err := s.root.Write(ctx, "ledger/LATEST", []byte(next.Batch)); err != nil {
+				t.Fatal(err)
+			}
+			host := filepath.Join("raw", stageCapture().Host.String())
+			var err error
+			switch fault {
+			case "truncated manifest":
+				_, err = b.Write(ctx, "manifest.json", []byte("{"))
+			case "missing capture":
+				err = s.root.Remove(filepath.ToSlash(host))
+			case "missing proof":
+				next.Inputs = nil
+				_, err = b.WriteJSON(ctx, "manifest.json", next)
+			case "wrong generation":
+				// This generation is individually valid but belongs to the previous batch.
+				err = snapshot.WriteDir(ctx, filepath.Join(s.Root(), host), stageCapture())
+			case "truncated capture":
+				_, err = s.root.Write(ctx, filepath.ToSlash(filepath.Join(host, "01-show-clock.txt")), nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := OpenContext(ctx, s.Root()); err == nil {
+				t.Error("discarded backup while committed files were incomplete")
+			}
+			assertStagedCapture(t, filepath.Join(s.inputDir(), "old"))
+		})
 	}
 }
 
