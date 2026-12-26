@@ -132,11 +132,12 @@ func (a *app) collectionProgress(cmd *cobra.Command) (workflow.CollectionEvents,
 		return workflow.CollectionEvents{}, func(string) error { return nil }
 	}
 	progress := term.NewBatchProgress(cmd.Context(), cmd.ErrOrStderr(), a.env.Environ["TERM"] == "dumb")
-	return workflow.CollectionEvents{
+	events := workflow.CollectionEvents{
 		Targets:  func(n int) { progress.Begin("采集设备回显", n) },
 		Started:  progress.Start,
 		Finished: progress.Finish,
-	}, func(batch string) error {
+	}
+	return events, func(batch string) error {
 		progress.Close()
 		return collectionError(batch, "输出采集进度", progress.Err())
 	}
