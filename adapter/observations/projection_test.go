@@ -39,7 +39,7 @@ func importProjection(t *testing.T, snap observation.Snapshot) overlay.Snapshot 
 	if err != nil {
 		t.Fatal(err)
 	}
-	usable, complete, err := observations.AppendProjection(&s, snap.Evidence[0].Device, steps, body)
+	usable, complete, err := observations.AppendProjection(t.Context(), &s, snap.Evidence[0].Device, steps, body)
 	if err != nil || !usable || !complete {
 		t.Fatalf("projection: usable=%v, complete=%v, err=%v", usable, complete, err)
 	}
@@ -57,6 +57,10 @@ func TestRejectUnboundObservationBeforeAppend(t *testing.T) {
 		name   string
 		mutate func(*observation.Projection)
 	}{
+		{"invalid AP", func(p *observation.Projection) {
+			p.Snapshot.APs = []observation.AccessPoint{{Evidence: ap, Name: "ap1", MAC: "01:00:00:00:00:01"}}
+		}},
+		{"invalid BSSID", func(p *observation.Projection) { p.Snapshot.Bindings[0].BSSID = "01:00:00:00:00:01" }},
 		{"unknown version", func(p *observation.Projection) { p.Schema = "future.v2" }},
 		{"other producer", func(p *observation.Projection) { p.Snapshot.Kind = observation.Fabric }},
 		{"origin injection", func(*observation.Projection) {}},
@@ -78,7 +82,7 @@ func TestRejectUnboundObservationBeforeAppend(t *testing.T) {
 			body = bytes.Replace(body, []byte(`"mac":`), []byte(`"origin":"foreign","mac":`), 1)
 		}
 		dst := overlay.Snapshot{Kind: overlay.Wireless, Origin: "campus"}
-		if _, _, err := observations.AppendProjection(&dst, host, steps, body); err == nil || len(dst.Bindings)+len(dst.Evidence) != 0 || !dst.At.IsZero() {
+		if _, _, err := observations.AppendProjection(t.Context(), &dst, host, steps, body); err == nil || len(dst.Bindings)+len(dst.Evidence) != 0 || !dst.At.IsZero() {
 			t.Errorf("%s: accepted or partially appended unsupported evidence", tc.name)
 		}
 	}
@@ -102,7 +106,7 @@ func TestProjectionSameInstantAcrossTimeZones(t *testing.T) {
 	}
 	dst := overlay.Snapshot{Kind: snap.Kind, Origin: "lab"}
 	steps[0].At = at.UTC()
-	if _, _, err := observations.AppendProjection(&dst, e.Device, steps, body); err == nil || len(dst.Bindings) != 0 {
+	if _, _, err := observations.AppendProjection(t.Context(), &dst, e.Device, steps, body); err == nil || len(dst.Bindings) != 0 {
 		t.Fatal("accepted a different instant")
 	}
 }

@@ -1,25 +1,24 @@
 package observations
 
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
+	"context"
+	"fmt"
 	"net/netip"
 
+	"github.com/gatework/netops/parse"
 	"github.com/gatework/netparse/observation"
 	"github.com/gatework/swtele/overlay"
 )
 
-var errInvalidProjection = errors.New("observations: invalid projection or provenance")
-
 // AppendProjection validates the complete single-device exchange before
 // appending any local facts. The configured origin is always supplied locally.
-func AppendProjection(dst *overlay.Snapshot, host netip.Addr, steps []observation.Step, body []byte) (usable, complete bool, err error) {
-	var p observation.Projection
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.DisallowUnknownFields()
-	if !json.Valid(body) || dec.Decode(&p) != nil || p.Snapshot.Kind != dst.Kind || dst.Origin == "" || p.Validate(host, steps) != nil {
-		return false, false, errInvalidProjection
+func AppendProjection(ctx context.Context, dst *overlay.Snapshot, host netip.Addr, steps []observation.Step, body []byte) (usable, complete bool, err error) {
+	if dst == nil || dst.Origin == "" {
+		return false, false, observation.ErrInvalidProjection
+	}
+	p, err := observation.Decode(ctx, body, host, dst.Kind, steps, parse.Limits{})
+	if err != nil {
+		return false, false, fmt.Errorf("observations: %w", err)
 	}
 	usable, complete = appendFacts(dst, p)
 	return usable, complete, nil

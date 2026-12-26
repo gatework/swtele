@@ -56,7 +56,7 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep(cmdCounters, decodeCounters, swtele.DimCounters),
 	clidoc.NewStep(cmdErrors, decodeErrors, swtele.DimCounters),
 	clidoc.NewStep(cmdTransceiver, decodeTransceiver, swtele.DimOptics, swtele.DimOpticsInv),
-	clidoc.NewStep(cmdPortChannel, decodePortChannel, swtele.DimAggregates),
+	{Command: cmdPortChannel, DecodeContext: decodePortChannel, Dims: []evidence.Dimension{swtele.DimAggregates}},
 	clidoc.NewStep(cmdResources, decodeResources, swtele.DimCPU, swtele.DimMemory),
 	clidoc.NewStep(cmdEnvironment, decodeEnvironment, swtele.DimEnvironment),
 	clidoc.NewStep("show ip route", decodeRoutes, swtele.DimForwarding),

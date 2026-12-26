@@ -2,6 +2,12 @@
 
 ## 未发布
 
+## v0.21.0（2026-12-26）
+
+- `observations.AppendProjection` 的首个参数改为 `context.Context`，调用方需传入请求上下文。导入 Fabric 和 Wireless 投影时，先核对来源、主机、命令步骤及整份投影，再合并观测。拒绝重复字段、超限输入和无效设备标识。
+- 复用 `observation.ReceiptSteps` 按实际采集顺序关联命令证明，区分同一命令的多次回答。NX-OS 聚合口解析响应取消并检查输入上限，未知状态保留为证据缺口。
+- 发布包提供 macOS arm64、Linux amd64 和 Linux arm64 版本。
+
 ## v0.20.0（2026-12-26）
 
 

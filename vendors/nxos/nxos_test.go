@@ -203,7 +203,7 @@ func TestPortChannelCoverageDistinguishesTruncation(t *testing.T) {
 	for _, tc := range []struct {
 		tail     string
 		complete bool
-	}{{" --", true}, {"", false}, {" Eth1/9(P) garbage", false}, {" Eth1/9(P) Ethernet1/9(P)", false}, {"\n  Eth1/9(P)", true}} {
+	}{{" --", true}, {"", false}, {" Eth1/9(X)", false}, {" Eth1/9(P) garbage", false}, {" Eth1/9(P) Ethernet1/9(P)", false}, {"\n  Eth1/9(P)", true}} {
 		c := capture.Capture{Prompt: "leaf1#", Outputs: []capture.Output{out("show port-channel summary", pc+"102 Po102(SU) Eth LACP"+tc.tail+"\n")}}
 		d, err := nxos.Decode(t.Context(), device.Device{}, c, nxos.Options{})
 		if err != nil || d.Coverage.Status(swtele.DimAggregates).Complete() != tc.complete {
