@@ -115,7 +115,7 @@ func (round *CollectionRound) readHandoff(ctx context.Context, snap *overlay.Sna
 	if !ok {
 		return false, "invalid_producer_receipt"
 	}
-	projected, complete, err := observations.AppendProjection(snap, m.Capture.Host, observed.Steps, m.Projection)
+	projected, complete, err := observations.AppendProjection(ctx, snap, m.Capture.Host, observed.Steps, m.Projection)
 	if err != nil {
 		return false, "invalid_producer_projection"
 	}

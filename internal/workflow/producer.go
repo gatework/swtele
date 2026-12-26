@@ -4,7 +4,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/evidence"
+
 	"github.com/gatework/netparse/observation"
 )
 
@@ -19,16 +19,18 @@ type ProducerEvidence struct {
 // EvaluateProducer checks the time window after the handoff adapter has
 // matched every original command receipt to an output in capture order.
 func EvaluateProducer(r *cache.Receipt, proofs []cache.CommandReceipt, start, end time.Time) (ProducerEvidence, bool) {
-	out := ProducerEvidence{Steps: make([]observation.Step, len(proofs)), Reusable: map[string]cache.CommandReceipt{}, Partial: r.StorageFailure != "" || r.CloseFailure != ""}
-	positions := map[cache.CommandReceipt][]int{}
+	out := ProducerEvidence{Reusable: map[string]cache.CommandReceipt{}, Partial: r.StorageFailure != "" || r.CloseFailure != ""}
+	var ok bool
+	out.Steps, ok = observation.ReceiptSteps(r, proofs)
+	if !ok {
+		return ProducerEvidence{}, false
+	}
 	seen := map[string]bool{}
-	for i, p := range proofs {
+	for _, p := range proofs {
 		if p.Source != cache.SourceCollected && p.Source != cache.SourceReused || p.Failure == "" && p.ObservedAt.IsZero() || !p.ObservedAt.IsZero() && (p.ObservedAt.Before(start) || p.ObservedAt.After(end)) {
 			return ProducerEvidence{}, false
 		}
 		p.ObservedAt = p.ObservedAt.UTC()
-		positions[p] = append(positions[p], i)
-		out.Steps[i] = observation.Step{At: p.ObservedAt, Successful: p.Failure == "", Dimensions: make(map[evidence.Dimension]evidence.Status)}
 		if seen[p.Command] {
 			// A multi-step procedure can produce two identical command observations.
 			// Keep both in the evidence, but never choose one for a single read.
@@ -39,23 +41,10 @@ func EvaluateProducer(r *cache.Receipt, proofs []cache.CommandReceipt, start, en
 		seen[p.Command] = true
 	}
 	for _, dim := range r.Dimensions {
-		used := map[cache.CommandReceipt]int{}
+
 		for _, cr := range dim.Commands {
 			out.Partial = out.Partial || cr.Failure != "" || cr.Source == cache.SourceUnavailable
-			if cr.Source == cache.SourceUnavailable {
-				continue
-			}
-			cr.ObservedAt = cr.ObservedAt.UTC()
-			n := used[cr]
-			if n >= len(positions[cr]) {
-				return ProducerEvidence{}, false
-			}
-			used[cr]++
-			step := &out.Steps[positions[cr][n]]
-			if _, dup := step.Dimensions[dim.Dimension]; dup {
-				return ProducerEvidence{}, false
-			}
-			step.Dimensions[dim.Dimension] = dim.Status
+
 		}
 	}
 	return out, true

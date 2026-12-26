@@ -1,6 +1,8 @@
 package nxos
 
 import (
+	"context"
+	"fmt"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -222,8 +224,11 @@ func columnSections(doc *clidoc.Doc, cell func(col, port, value string)) {
 	}
 }
 
-func decodePortChannel(doc *clidoc.Doc, st *state) {
-	summary := nxparse.DecodePortChannels(slices.Values(doc.Lines))
+func decodePortChannel(ctx context.Context, doc *clidoc.Doc, st *state) error {
+	summary, err := nxparse.DecodePortChannels(ctx, slices.Values(doc.Lines), parse.Limits{})
+	if err != nil {
+		return fmt.Errorf("port-channel summary: %w", err)
+	}
 	invalid := make(map[int]bool, len(summary.IssueLines))
 	for _, line := range summary.IssueLines {
 		invalid[line] = true
@@ -238,15 +243,16 @@ func decodePortChannel(doc *clidoc.Doc, st *state) {
 	}
 	for _, g := range summary.Groups {
 		a := swtele.Aggregate{Name: longName(g.Name), Mode: swtele.AggStatic}
-		if g.Protocol == "LACP" {
+		if g.Protocol == nxparse.LACP {
 			a.Mode = swtele.AggLACP
 		}
 		for _, m := range g.Members {
-			a.Members = append(a.Members, swtele.AggMember{Port: longName(m.Name), Status: m.Flag, Selected: m.Flag == "P"})
+			a.Members = append(a.Members, swtele.AggMember{Port: longName(m.Name), Status: string(m.Flag), Selected: m.Flag == nxparse.Bundled})
 		}
 		port(st, a.Name).Kind = swtele.KindAggregate
 		st.dev.Aggregates = append(st.dev.Aggregates, a)
 	}
+	return ctx.Err()
 }
 
 var (

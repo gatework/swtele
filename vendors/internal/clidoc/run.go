@@ -19,6 +19,8 @@ type Step[S any] struct {
 	Command string
 	Dims    []evidence.Dimension
 	Decode  func(*Doc, S)
+	// DecodeContext replaces Decode for decoders that can be interrupted.
+	DecodeContext func(context.Context, *Doc, S) error
 	// Prefix makes Command match every command that starts with it, for
 	// numbered commands such as "show lacp aggregate1".
 	Prefix bool
@@ -132,6 +134,10 @@ func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, ind
 	if doc.Failed() == "" {
 		if doc.Empty() && !s.AllowEmpty {
 			doc.Issue(IssueEmptyBody, nil)
+		} else if s.DecodeContext != nil {
+			if err := s.DecodeContext(ctx, doc, st); err != nil {
+				return fmt.Errorf("clidoc: %w", err)
+			}
 		} else {
 			s.Decode(doc, st)
 		}
