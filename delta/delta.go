@@ -150,6 +150,9 @@ func (r *Comparison) compareHost(h string, prev, cur *swtele.Device, rounds [2]l
 
 // Device returns the changes of one device between two observations.
 func Device(prev, cur *swtele.Device) []Change {
+	if prev == nil || !cur.SameObservation(prev.Identity) {
+		return nil
+	}
 	var r Comparison
 	r.compareFacts(prev, cur, nil)
 	return r.Changes
@@ -300,12 +303,16 @@ func opticsFacts(d, other *swtele.Device, put func(Kind, string, string)) {
 
 func peerFacts(d, other *swtele.Device, ok func(...evidence.Dimension) bool, put func(Kind, string, string)) {
 	for _, p := range d.L3.Peers {
-		dim := swtele.DimOSPF
-		if p.Proto == swtele.ProtoBGP {
-			dim = swtele.DimBGP
-		}
-		if ok(dim) && other.L3.ObservedPeerTable(p) {
-			put(Peer, fmt.Sprintf("%s %s %s %s", p.Proto, p.VRF, p.Family, p.Address), p.State)
+		if dim := p.Dimension(); dim != "" && ok(dim) && other.L3.ObservedPeerTable(p) {
+			t := p.Table()
+			label := fmt.Sprintf("%s %s %s %s", t.Proto, t.VRF, t.Family, p.Address.Unmap())
+			if t.Process != "" {
+				label += " process=" + t.Process
+			}
+			if p.RouterID != "" {
+				label += " router_id=" + p.RouterID
+			}
+			put(Peer, label, p.State)
 		}
 	}
 }

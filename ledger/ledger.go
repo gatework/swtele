@@ -29,6 +29,9 @@ type Refreshed struct {
 	Dims    []evidence.Dimension `json:"dims,omitempty"`
 }
 
+// ErrNoDevice reports a query matching no recorded device.
+var ErrNoDevice = errors.New("ledger: no such device")
+
 // ErrNoBatch reports a ledger without the requested batch.
 var ErrNoBatch = errors.New("ledger: no batch")
 
@@ -60,6 +63,7 @@ type Manifest struct {
 	// ExternalSources maps each named source to the digest of its indexed snapshot.
 	ExternalSources   map[string]evidence.Digest `json:"external_sources,omitempty"`
 	CollectionSources []CollectionSource         `json:"collection_sources,omitempty"`
+	TrunkLimit        int                        `json:"trunk_limit,omitempty"`
 	ObservationSkew   time.Duration              `json:"observation_skew_ns,omitempty"`
 	Schema            int                        `json:"schema"`
 	Batch             string                     `json:"batch"`
@@ -82,6 +86,8 @@ type Manifest struct {
 	Unavailable map[string]device.Device `json:"unavailable,omitempty"`
 	// ForwardingDigests bind each normalized routing table to this publication.
 	ForwardingDigests map[string]evidence.Digest `json:"forwarding_sha256,omitempty"`
+	// DeviceDigests bind each complete device file, including its address tables.
+	DeviceDigests map[string]evidence.Digest `json:"devices_sha256,omitempty"`
 	// Inputs identifies each device's decoder input without retaining device text.
 	Inputs map[string]evidence.Digest `json:"inputs,omitempty"`
 	// Receipts record this batch's device observations, including partial collection.
@@ -510,6 +516,21 @@ func (l *Ledger) indexTables(d *swtele.Device) {
 			l.ports[portKey{d, key.port}]++
 		}
 	}
+}
+
+// MarshalDevice encodes the measured model shared by file and SQLite storage.
+// A model inferred from another member belongs to the fleet view and is
+// reconstructed by New, never captured as a measurement of this device.
+func MarshalDevice(d *swtele.Device) ([]byte, error) {
+	model := *d
+	if model.System.ModelFrom == "neighbor" {
+		model.System.Model, model.System.ModelFrom = "", ""
+	}
+	b, err := json.Marshal(&model)
+	if err != nil {
+		return nil, fmt.Errorf("ledger: encode device %s: %w", d.Identity.Mgmt, err)
+	}
+	return b, nil
 }
 
 // ForwardingDigest fingerprints the normalized tables and their original observation times.

@@ -3,6 +3,7 @@ package path
 import (
 	"time"
 
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/locate"
 )
@@ -36,6 +37,30 @@ func accessWindow(win sampleWindow, end locate.Location, gw locate.Gateway) samp
 	return win
 }
 
+func includeLinks(w *sampleWindow, hops []Hop) bool {
+	if len(hops) < 2 {
+		return true
+	}
+	for _, h := range hops {
+		dims := []evidence.Dimension{swtele.DimNeighbors, swtele.DimInterfaces, swtele.DimSTP}
+		for _, port := range []string{h.In, h.Out} {
+			i := h.Device.Interfaces.Get(port)
+			if i != nil && (i.Aggregate != "" || i.Kind == swtele.KindAggregate) || h.Device.Aggregate(port) != nil {
+				dims = append(dims, swtele.DimAggregates)
+				break
+			}
+		}
+		for _, dim := range dims {
+			at := h.Device.CollectedAt(dim)
+			if at.IsZero() || !h.Device.Coverage.Complete(dim) {
+				return false
+			}
+			*w = w.add(at)
+		}
+	}
+	return true
+}
+
 // Individual attachments can be valid in disjoint intervals. A path also
 // needs its endpoints and the actual links and routes to coexist.
 func (t *Tracer) pathContemporaneous(r *Result) bool {
@@ -47,34 +72,21 @@ func (t *Tracer) pathContemporaneous(r *Result) bool {
 			return false
 		}
 	}
-	links := func(hops []Hop) bool {
-		if len(hops) < 2 {
-			return true
-		}
-		for _, h := range hops {
-			at := h.Device.CollectedAt(swtele.DimNeighbors)
-			if at.IsZero() {
-				return false
-			}
-			win = win.add(at)
-			if h.Device.Coverage.Complete(swtele.DimSTP) {
-				win = win.add(h.Device.CollectedAt(swtele.DimSTP))
-			}
-		}
-		return true
-	}
-	if !links(r.Hops) {
+	if !includeLinks(&win, r.Hops) {
 		return false
 	}
 	for _, branches := range [][]Branch{r.FromBranches, r.ToBranches} {
 		for _, b := range branches {
-			if !links(b.Hops) {
+			if !includeLinks(&win, b.Hops) {
 				return false
 			}
 		}
 	}
 	for _, route := range r.Routes {
 		for _, step := range route.Steps {
+			if step.ObservedAt.IsZero() {
+				return false
+			}
 			win = win.add(step.ObservedAt)
 		}
 	}

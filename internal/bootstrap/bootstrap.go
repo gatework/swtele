@@ -22,13 +22,13 @@ import (
 	"github.com/gatework/netops/lifecycle"
 	"github.com/gatework/netops/notify"
 	"github.com/gatework/netops/secret"
-
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/backup"
 	"github.com/gatework/swtele/adapter/oui"
 	"github.com/gatework/swtele/adapter/sightings"
 	"github.com/gatework/swtele/adapter/snapshot"
 	"github.com/gatework/swtele/adapter/store"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/vendors"
 )
@@ -43,7 +43,7 @@ const App = "swtele"
 type Config struct {
 	ObservationSources []ObservationSource `yaml:"observation_sources,omitempty"`
 	ObservationSkew    time.Duration       `yaml:"observation_skew,omitempty"`
-	HistoryRetention   workflow.Retention  `yaml:"history_retention,omitempty"`
+	HistoryRetention   history.Retention   `yaml:"history_retention,omitempty"`
 	Environment        string              `yaml:"environment"`
 	// DataDir preserves an explicitly configured ledger root.
 	DataDir string `yaml:"data_dir"`
@@ -243,16 +243,15 @@ func dataDirectory(env nboot.Env, cfg Config, profile *nboot.Environment, base s
 	if profile != nil {
 		name = profile.Name
 	}
-	data := env.ToolDir(name)
 	if cfg.DataDir != "" {
-		data = nboot.ResolvePath(cfg.DataDir, base, env.Home)
+		custom := env
+		custom.Environ = map[string]string{"GATEWORK_DATA_HOME": nboot.ResolvePath(cfg.DataDir, base, env.Home)}
 		if profile != nil {
-			custom := env
-			custom.Environ = map[string]string{"GATEWORK_DATA_HOME": data}
-			data = custom.EnvironmentDir(name)
+			return custom.EnvironmentDir(name)
 		}
+		return custom.DataRoot()
 	}
-	return data
+	return env.ToolDir(name)
 }
 
 // SupportsTelemetry reports whether a configured device has a telemetry decoder.
@@ -342,7 +341,7 @@ func newApp(ctx context.Context, cfg Config, data string, readOnly bool) (*workf
 		keep = cfg.HistoryDays
 	}
 	app := &workflow.App{
-		Ledgers: st, History: hist, Keep: time.Duration(keep) * 24 * time.Hour, Retain: 30,
+		Ledgers: st, StageInputs: func(ctx context.Context) (workflow.InputStage, error) { return st.StageInputs(ctx) }, History: hist, Keep: time.Duration(keep) * 24 * time.Hour, Retain: 30,
 		Dimensions: func(platform string) []evidence.Dimension {
 			return vendors.ProfileDimensions(platform, cfg.ExtraCommands)
 		},

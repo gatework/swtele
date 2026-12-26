@@ -135,7 +135,7 @@ func decodeBriefDown(doc *clidoc.Doc, st *state) {
 			if len(f) == 3 {
 				cause = strings.ToLower(f[2])
 			}
-			if i.DownCause == swtele.CauseNone {
+			if i.Oper == swtele.StateDown && i.DownCause == swtele.CauseNone {
 				i.DownCause = downCause(cause)
 			}
 			doc.Mark(row)

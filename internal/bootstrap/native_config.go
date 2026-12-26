@@ -9,7 +9,6 @@ import (
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store/archive"
@@ -17,10 +16,6 @@ import (
 
 	"github.com/gatework/swtele"
 )
-
-type configCaptureSession interface {
-	ConfigCapture(ctx context.Context) (string, capture.Capture, error)
-}
 
 type nativeConfigArchive struct {
 	dir   string
@@ -35,15 +30,21 @@ func openNativeConfigArchive(dir string) (*nativeConfigArchive, error) {
 	return &nativeConfigArchive{dir: dir, store: a}, nil
 }
 
-func (a *nativeConfigArchive) text(ctx context.Context, digest evidence.Digest) (string, error) {
-	return a.store.Get(ctx, config.Version{Digest: digest})
+func (a *nativeConfigArchive) text(ctx context.Context, b swtele.ConfigurationBackup) (string, error) {
+	text, err := a.store.Get(ctx, config.Version{Digest: b.Digest, Bytes: b.Bytes})
+	if err != nil {
+		return "", err
+	}
+	if b.Bytes <= 0 || len(text) != b.Bytes {
+		return "", failure.New(failure.CodeStorage, "configuration length mismatch")
+	}
+	return text, nil
 }
 
 // Preserve the verified configuration text by content and its exact ordered
 // procedural evidence (including both PAN-OS candidate checks) independently.
-func (a *nativeConfigArchive) save(ctx context.Context, d device.Device, state *nativeDevice, text string, raw capture.Capture, err error, source cache.Source) (string, error) {
-	key := cache.DeviceKey(d, d.Labels["view"])
-	raw.Host, raw.DeviceKey = d.Mgmt, key
+func (a *nativeConfigArchive) save(ctx context.Context, state *nativeDevice, text string, raw capture.Capture, err error, source cache.Source) (string, error) {
+	key := raw.DeviceKey
 	state.configCommands = make([]cache.CommandReceipt, 0, len(raw.Outputs))
 	for _, o := range raw.Outputs {
 		state.configCommands = append(state.configCommands, cache.CommandReceipt{Command: o.Command, Source: source, ObservedAt: o.RecordedAt, Digest: o.Digest(), Failure: o.Failure})
@@ -73,7 +74,7 @@ func (a *nativeConfigArchive) save(ctx context.Context, d device.Device, state *
 	if err != nil {
 		return "", failure.Wrap(failure.CodeStorage, "archive configuration", err)
 	}
-	state.backup.Backup = &swtele.ConfigurationBackup{DeviceKey: key, Digest: doc.Version.Digest, At: at, Procedure: procedure}
+	state.backup.Backup = &swtele.ConfigurationBackup{DeviceKey: key, Digest: doc.Version.Digest, Bytes: doc.Version.Bytes, At: at, Procedure: procedure}
 	return text, nil
 }
 

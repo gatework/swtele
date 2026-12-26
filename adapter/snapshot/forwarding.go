@@ -107,17 +107,20 @@ func checkForwarding(tables []swtele.ForwardingTable) error {
 		default:
 			return fmt.Errorf("未知转发表覆盖状态 %q", t.Coverage)
 		}
-		if err := checkEntries(t.Entries, t.Family); err != nil {
+		if err := checkEntries(t); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkEntries(entries []swtele.ForwardingEntry, family string) error {
-	var fib, rib bool
-	for _, e := range entries {
-		if swtele.RouteFamily(e.Prefix.Addr()) != family || e.Prefix != e.Prefix.Masked() {
+func checkEntries(t *swtele.ForwardingTable) error {
+	fib, rib := t.ObservedSource == "fib", t.ObservedSource == "rib"
+	if t.ObservedSource != "" && !fib && !rib {
+		return errors.New("转发表 source 仅支持 fib 或 rib")
+	}
+	for _, e := range t.Entries {
+		if swtele.RouteFamily(e.Prefix.Addr()) != t.Family || e.Prefix != e.Prefix.Masked() {
 			return fmt.Errorf("路由 %s 需要本地址族的网络前缀", e.Prefix)
 		}
 		verdict := e.Installed.OK || e.Selected.OK
@@ -130,13 +133,13 @@ func checkEntries(entries []swtele.ForwardingEntry, family string) error {
 		fib = fib || e.Installed.OK
 		rib = rib || e.Selected.OK && !e.Installed.OK
 		if fib && rib {
-			return errors.New("同一 VRF 的表包含有无 installed 状态的混合路由，无法确定完整 FIB")
+			return errors.New("同一 VRF 的表来源与路由 installed 状态不一致，无法确定完整 FIB")
 		}
 		if (e.Candidate || e.Installed.Or(false) || e.Selected.Or(false)) && len(e.NextHops) == 0 {
 			return fmt.Errorf("路由 %s 缺少下一跳或终止动作", e.Prefix)
 		}
 		for _, n := range e.NextHops {
-			if !validNextHop(n, family) || !validRouteAttributes(n, e.Protocol) {
+			if !validNextHop(n, t.Family) || !validRouteAttributes(n, e.Protocol) {
 				return fmt.Errorf("路由 %s 的下一跳动作 %q 或地址/接口无效", e.Prefix, n.Action)
 			}
 		}

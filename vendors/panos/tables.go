@@ -242,7 +242,7 @@ func decodeLog(doc *clidoc.Doc, st *state) {
 }
 
 var lldpIndex = regexp.MustCompile(`^Index \d+:?$`)
-var lldpKV = regexp.MustCompile(`^\s*([A-Za-z][A-Za-z ]*?)\s*:\s*(.*)$`)
+var lldpKV = regexp.MustCompile(`^\s*([A-Za-z][A-Za-z0-9 ]*?)\s*:\s*(.*)$`)
 
 // decodeLLDP reads "Local information:" blocks and the neighbor fields
 // that follow "Neighbor information:".
@@ -250,7 +250,12 @@ func decodeLLDP(doc *clidoc.Doc, st *state) {
 	var cur *swtele.Neighbor
 	local := ""
 	flush := func() {
-		if cur != nil && (cur.ChassisID != "" || cur.System != "") {
+		if cur == nil {
+			return
+		}
+		if clidoc.Null(cur.LocalPort) || clidoc.Null(cur.ChassisID) && clidoc.Null(cur.System) && !cur.MgmtAddr.IsValid() {
+			doc.Issue(clidoc.IssueValue, nil)
+		} else {
 			st.dev.Neighbors = append(st.dev.Neighbors, *cur)
 		}
 		cur = nil
@@ -261,7 +266,9 @@ func decodeLLDP(doc *clidoc.Doc, st *state) {
 		case text == "":
 		case text == "Local information:":
 			flush()
+			local = ""
 		case text == "Neighbor information:":
+			flush()
 			cur = &swtele.Neighbor{LocalPort: local, Protocol: "lldp"}
 		case lldpKV.MatchString(text):
 			m := lldpKV.FindStringSubmatch(text)
@@ -269,25 +276,17 @@ func decodeLLDP(doc *clidoc.Doc, st *state) {
 			switch {
 			case key == "local interface":
 				local = value
-				port(st, value)
+				if !clidoc.Null(local) {
+					port(st, local)
+				}
 			case key == "local port id":
 			case cur == nil:
 				continue
-			case key == "chassis id":
-				cur.ChassisID = value
-				cur.ChassisMAC, _ = swtele.ParseMAC(value)
-			case key == "port id":
-				cur.Port = value
-			case key == "system name":
-				cur.System = value
-			case key == "port description":
-				cur.PortDesc = value
 			case key == "management address", key == "management address ipv4", key == "management address ipv6":
-				cur.MgmtAddr, _ = netip.ParseAddr(value)
-			case key == "system description":
-				cur.SysDesc = value
-			case key == "ttl", key == "chassis id subtype", key == "port id subtype", key == "system capabilities":
-			default:
+				if !managementAddress(cur, key, value) {
+					doc.Issue(clidoc.IssueValue, &l)
+				}
+			case !lldpField(cur, key, value):
 				continue
 			}
 		case lldpIndex.MatchString(text):
@@ -297,4 +296,41 @@ func decodeLLDP(doc *clidoc.Doc, st *state) {
 		doc.Mark(l)
 	}
 	flush()
+}
+
+func lldpField(n *swtele.Neighbor, key, value string) bool {
+	switch key {
+	case "chassis id":
+		n.ChassisID = value
+		n.ChassisMAC, _ = swtele.ParseMAC(value)
+	case "port id":
+		n.Port = value
+	case "system name":
+		n.System = value
+	case "port description":
+		n.PortDesc = value
+	case "system description":
+		n.SysDesc = value
+	case "ttl", "chassis id subtype", "port id subtype", "system capabilities":
+	default:
+		return false
+	}
+	return true
+}
+
+func managementAddress(n *swtele.Neighbor, key, value string) bool {
+	if clidoc.Null(value) {
+		return true
+	}
+	addr, err := netip.ParseAddr(value)
+	if err != nil || addr.IsUnspecified() || addr.IsMulticast() {
+		return false
+	}
+	if strings.HasSuffix(key, "ipv4") && !addr.Is4() || strings.HasSuffix(key, "ipv6") && !addr.Is6() {
+		return false
+	}
+	if !n.MgmtAddr.IsValid() || !n.MgmtAddr.IsGlobalUnicast() && addr.IsGlobalUnicast() {
+		n.MgmtAddr = addr
+	}
+	return true
 }

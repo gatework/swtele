@@ -77,7 +77,7 @@ func neighbors(s *session, _ []string) []*swtele.Device { return expand(s, 1) }
 // endpointDevices is the related set of locate and path: the gateways,
 // ARP holders and switches the current batch places the queries on.
 func endpointDevices(s *session, args []string) []*swtele.Device {
-	x := locate.New(s.v.Ledger, s.v.Graph, locate.Options{TrunkLimit: s.r.Config.TrunkLimit})
+	x := locate.New(s.v.Ledger, s.v.Graph, s.v.LocationOptions())
 	var out []*swtele.Device
 	add := func(mgmt string) {
 		if d := s.v.Ledger.Device(mgmt); d != nil && !slices.Contains(out, d) {
@@ -123,11 +123,19 @@ func (a *app) readLive(cmd *cobra.Command, s *session, args []string) error {
 	case len(targets) > maxRefresh:
 		return invalid("将刷新 %d 台设备，超过 %d 台上限；请缩小选择范围，或用 swtele collect 全量采集", len(targets), maxRefresh)
 	}
+	// A standalone live query starts with ledger identities. Do not dial a
+	// replacement that has inherited a selected management address.
+	for _, target := range targets {
+		if id, ok := s.r.Inventory.ByAddr(target.Identity.Mgmt); ok && !target.SameObservation(id) {
+			return invalid("设备 %s 的清单身份或视图已变更，请先采集新台账", target.Identity.Mgmt)
+		}
+	}
 	v, err := s.r.App.Live(cmd.Context(), targets, sp.dims)
 	if v == nil {
 		return err
 	}
 	a.readErr = err
+	s.r.Config.SetLocationPolicy(&v.Manifest)
 	s.replaceView(v)
 	if a.json {
 		a.freshness = ledgerFreshness(s, targets, sp)
@@ -219,7 +227,7 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	}
 	events, finish := a.collectionProgress(cmd)
 	res, v, err := app.Refresh(ctx, base, workflow.RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, Configs: cfg, Inventory: true, Events: events})
-	finish()
+	err = errors.Join(err, finish(res.Batch))
 	if err != nil && res.Batch != "" {
 		return nil, a.publishedError(err, nil, &res)
 	}

@@ -128,3 +128,22 @@ func TestPeerDeltaRequiresSameVRFAndFamily(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceScopeAndProcess(t *testing.T) {
+	t.Parallel()
+	a, b := dev("192.0.2.1", true, "", false), dev("192.0.2.1", true, "", false)
+	for _, d := range []*swtele.Device{a, b} {
+		d.Observe(swtele.DimOSPF, evidence.StatusComplete)
+		for _, process := range []string{"10", "20"} {
+			d.L3.Peers = append(d.L3.Peers, swtele.Peer{Proto: swtele.ProtoOSPF, Process: process, Address: netip.MustParseAddr("192.0.2.2"), State: "Full"})
+		}
+	}
+	b.L3.Peers[0].State = "Down"
+	if diff := delta.Device(a, b); len(diff) != 1 || diff[0].Kind != delta.Peer {
+		t.Fatal(diff)
+	}
+	b.Identity.Labels = map[string]string{"view": "other"}
+	if diff := delta.Device(a, b); len(diff) != 0 {
+		t.Fatal(diff)
+	}
+}

@@ -6,13 +6,13 @@ import (
 	"errors"
 	"time"
 
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
 )
 
 // SelectBatch finds an exact batch, or the latest publication at or before the
 // cutoff. A zero cutoff selects the latest publication. Retained metadata also
 // reports batches whose detailed evidence has already expired.
-func (h *History) SelectBatch(ctx context.Context, batch string, asOf time.Time) (workflow.HistoricalBatch, bool, error) {
+func (h *History) SelectBatch(ctx context.Context, batch string, asOf time.Time) (history.Batch, bool, error) {
 	const fields = "SELECT batch,at,detail FROM hist_batch"
 	const latest = " ORDER BY at DESC,batch DESC LIMIT 1"
 	var row *sql.Row
@@ -22,9 +22,9 @@ func (h *History) SelectBatch(ctx context.Context, batch string, asOf time.Time)
 	case !asOf.IsZero():
 		row = h.db.QueryRowContext(ctx, fields+" WHERE at<=?"+latest, asOf.UnixNano())
 	default:
-		row = h.db.QueryRowContext(ctx, fields+latest)
+		row = h.db.QueryRowContext(ctx, fields+" ORDER BY batch DESC LIMIT 1")
 	}
-	var b workflow.HistoricalBatch
+	var b history.Batch
 	var at int64
 	err := row.Scan(&b.Batch, &at, &b.Detail)
 	if errors.Is(err, sql.ErrNoRows) {

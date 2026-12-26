@@ -11,7 +11,7 @@ import (
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/query"
 	"github.com/gatework/swtele/topology"
@@ -50,7 +50,7 @@ func publishRoutes(t *testing.T, devs ...*swtele.Device) archivedRoutes {
 	m.Totals = m.Count()
 	l := ledger.New(m.Batch, m.At, devs)
 	r.q = query.Context{Ledger: l, Graph: topology.Build(l)}
-	if err := h.Put(t.Context(), workflow.ArchiveBatch{View: &workflow.View{Ledger: l, Manifest: m, Graph: r.q.Graph}}); err != nil {
+	if err := h.Put(t.Context(), history.Projection{Ledger: l, Manifest: m}); err != nil {
 		t.Fatal(err)
 	}
 	return r

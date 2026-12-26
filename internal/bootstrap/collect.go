@@ -13,7 +13,10 @@ import (
 
 	ncbootstrap "github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport/ssh"
+	nbootstrap "github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/store/recording"
 
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
@@ -97,7 +100,12 @@ func newCollector(cfg Config, credentials credentialSource, devices *device.Inve
 		if err != nil {
 			return nil, err
 		}
-		d, err := ncbootstrap.SSH(ssh.Options{KnownHosts: cfg.SSH.KnownHosts, HostKeys: ssh.Policy(cfg.SSH.HostKeyPolicy), Jump: cfg.SSH.Jump, Legacy: cfg.SSH.Legacy, Timeout: duration(cfg.SSH.LoginTimeout, 30*time.Second)}, cfg.SSH.ConnectRetries, connector.Options{Credentials: credentials, Registry: registry,
+		root := (nbootstrap.Env{Home: env["HOME"], Environ: env}).DataRoot()
+		open, err := (recording.Target{Root: root}).Recorder(env)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrCollect, err)
+		}
+		d, err := ncbootstrap.SSH(ssh.Options{KnownHosts: cfg.SSH.KnownHosts, HostKeys: ssh.Policy(cfg.SSH.HostKeyPolicy), Jump: cfg.SSH.Jump, Legacy: cfg.SSH.Legacy, Timeout: duration(cfg.SSH.LoginTimeout, 30*time.Second)}, cfg.SSH.ConnectRetries, connector.Options{Credentials: credentials, Registry: registry, Recorder: terminal.RecordWith(open),
 			Port: cfg.SSH.Port, Timeout: duration(cfg.SSH.CommandTimeout, 5*time.Minute),
 		}, env)
 		if err != nil {

@@ -13,10 +13,9 @@ import (
 
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
-
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/overlay"
@@ -194,9 +193,11 @@ func TestEndpointHistoryPublicationBoundaries(t *testing.T) {
 		}
 		return m.Batch
 	}
-	first := publish("", "ap-1", at, at)
-	second := publish(first, "ap-2", at.Add(5*time.Minute), at.Add(5*time.Minute))
-	last := publish(second, "late", at.Add(10*time.Minute), at.Add(-time.Minute))
+	// The wall clock runs backwards across publications. No earlier batch
+	// can know the later AP change or the late import.
+	first := publish("", "ap-1", at.Add(8*time.Minute), at)
+	second := publish(first, "ap-2", at.Add(7*time.Minute), at.Add(5*time.Minute))
+	last := publish(second, "late", at.Add(6*time.Minute), at.Add(-time.Minute))
 	expect := func(batch, ap string, moves int, firstSample time.Time) {
 		t.Helper()
 		for _, target := range []string{client.String(), client.Unmap().String(), mac.String()} {
@@ -223,7 +224,7 @@ func TestEndpointHistoryPublicationBoundaries(t *testing.T) {
 	expect(first, "ap-1", 0, at)
 	expect(second, "ap-2", 1, at)
 	expect(last, "ap-2", 2, at.Add(-time.Minute))
-	var hydrated workflow.BackfillResult
+	var hydrated history.BackfillResult
 	l.run(t, 0, &hydrated, "ledger", "backfill")
 	if hydrated.Indexed != 3 {
 		t.Fatal(hydrated)
@@ -266,6 +267,7 @@ func TestEndpointHistoryPublicationBoundaries(t *testing.T) {
 	window()
 	expect(first, "ap-1", 0, at)
 	expect(second, "ap-2", 1, at)
+	expect(last, "ap-2", 2, at.Add(-time.Minute))
 	var endpoints []endpointDTO
 	l.run(t, 0, &endpoints, "endpoints", "--batch", first, "--moves-above", "0", "--offline")
 	if len(endpoints) != 0 {
@@ -300,7 +302,7 @@ func TestIndexedPathKeepsPortCardinality(t *testing.T) {
 		d.Collect(dim, at)
 	}
 	batch := fixture.save(t, d)
-	var indexed workflow.BackfillResult
+	var indexed history.BackfillResult
 	fixture.run(t, 0, &indexed, "ledger", "backfill")
 	check := func() {
 		t.Helper()

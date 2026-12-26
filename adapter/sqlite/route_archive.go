@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/swtele"
@@ -85,33 +84,4 @@ func writeRouteSet(ctx context.Context, tx *sql.Tx, t *swtele.ForwardingTable, s
 		}
 	}
 	return id, nil
-}
-
-// Migrate retained models once per content digest, irrespective of how many
-// publications reference them. Read-only queries never initiate this work.
-func backfillRouteIndex(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT d.id,d.model FROM hist_device d
-		WHERE NOT EXISTS(SELECT 1 FROM hist_route_model r WHERE r.device=d.id)`)
-	if err != nil {
-		return storageError("select routing models to migrate", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		var body []byte
-		if err := rows.Scan(&id, &body); err != nil {
-			return storageError("read archived routing model", err)
-		}
-		if string(evidence.DigestOf(body)) != id {
-			return errors.New("sqlite: archived routing model digest mismatch")
-		}
-		var d swtele.Device
-		if err := json.Unmarshal(body, &d); err != nil {
-			return storageError("decode archived routing model", err)
-		}
-		if err := writeRouteIndex(ctx, tx, id, &d); err != nil {
-			return err
-		}
-	}
-	return storageError("iterate archived routing models", rows.Err())
 }

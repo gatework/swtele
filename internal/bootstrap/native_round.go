@@ -257,16 +257,13 @@ func (s *nativeSession) configuration(ctx context.Context) (string, error) {
 		if s.unavailable != nil {
 			return "", s.unavailable
 		}
-		reader, ok := s.Session.(configCaptureSession)
-		if !ok {
-			return "", failure.New(failure.CodeUnsupported, "running configuration")
-		}
-		s.configText, s.configRaw, err = reader.ConfigCapture(ctx)
+		s.configText, s.configRaw, err = ops.CaptureConfig(ctx, s.Session)
 	}
+	s.configRaw, err = ops.BindCapture(s.d, s.configRaw, err)
 	if s.round.events.Observe != nil {
 		s.state.configRaw = s.configRaw
 	}
-	return s.round.archive.save(ctx, s.d, s.state, s.configText, s.configRaw, err, source)
+	return s.round.archive.save(ctx, s.state, s.configText, s.configRaw, err, source)
 }
 
 func missingCommands(commands []string, available map[string]capture.Output) []string {
@@ -290,9 +287,27 @@ func (s *nativeSession) fromAvailable(commands []string) capture.Capture {
 	return c
 }
 
+// Check each exchange before combining it with other sessions or producer
+// answers. The combined capture no longer carries the original identities.
+func (s *nativeSession) readCommands(ctx context.Context, commands []string) (capture.Capture, error) {
+	raw, err := s.Session.Collect(ctx, commands)
+	raw, err = ops.BindCapture(s.d, raw, err)
+	remaining := make(map[string]int, len(commands))
+	for _, cmd := range commands {
+		remaining[cmd]++
+	}
+	for _, o := range raw.Outputs {
+		if remaining[o.Command] == 0 {
+			return capture.Capture{}, errors.Join(failure.New(failure.CodeProtocol, "unexpected command response"), err)
+		}
+		remaining[o.Command]--
+	}
+	return raw, err
+}
+
 func (s *nativeSession) collectCommands(ctx context.Context, commands []string) (capture.Capture, error) {
 	if len(s.available) == 0 && s.Session != nil {
-		return s.Session.Collect(ctx, commands)
+		return s.readCommands(ctx, commands)
 	}
 	raw := s.fromAvailable(commands)
 	if s.state.reused == nil {
@@ -311,7 +326,10 @@ func (s *nativeSession) collectCommands(ctx context.Context, commands []string) 
 		}
 		return raw, failure.New(failure.CodeNoCreds, "runtime")
 	}
-	fresh, err := s.Session.Collect(ctx, missing)
+	fresh, err := s.readCommands(ctx, missing)
+	if fresh.Empty() {
+		return raw, err
+	}
 	raw.Prompt = fresh.Prompt
 	if len(raw.Outputs) == 0 {
 		raw.Outputs = fresh.Outputs

@@ -123,6 +123,12 @@ func validateOperations(cfg *Config) error {
 	return nil
 }
 
+// SetLocationPolicy pins the effective correlation settings for a new observation.
+func (cfg Config) SetLocationPolicy(m *ledger.Manifest) {
+	m.TrunkLimit = cmp.Or(cfg.TrunkLimit, 32)
+	m.ObservationSkew = cmp.Or(cfg.ObservationSkew, 30*time.Minute)
+}
+
 func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) error {
 	// A scoped refresh carries the exact external evidence of its baseline.
 	// A full collection stages freshly prepared sources through CollectionRound.
@@ -140,6 +146,7 @@ func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) 
 			return err
 		}
 		m.External, m.ExternalDigest, m.ObservationSkew = sources.body, parent.ExternalDigest, parent.ObservationSkew
+		m.TrunkLimit = parent.TrunkLimit
 		m.ExternalSources = sources.versions
 		m.CollectionSources = parent.CollectionSources
 		if m.ReplayedFrom == "" {
@@ -152,7 +159,7 @@ func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) 
 		}
 		return nil
 	}
-	m.ObservationSkew = cmp.Or(r.Config.ObservationSkew, 30*time.Minute)
+	r.Config.SetLocationPolicy(m)
 	if len(r.Config.ObservationSources) == 0 {
 		return nil
 	}

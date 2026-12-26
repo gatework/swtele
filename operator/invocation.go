@@ -36,11 +36,11 @@ type invocation struct {
 }
 
 func (c *invocation) prepare(ctx context.Context, id string, args fields) error {
-	c.files = artifact.New(c.scope.artifacts, "swtele", artifact.Options{PreserveTimes: true})
 	base := strings.TrimSuffix(strings.TrimSuffix(id, ".live"), ".collect")
 	if err := c.bindArtifacts(ctx, id, args); err != nil {
 		return err
 	}
+	c.files = artifact.New(c.scope.artifacts, "swtele", artifact.Options{PreserveTimes: true})
 	if err := numericArguments(args); err != nil {
 		return err
 	}
@@ -66,7 +66,7 @@ func (c *invocation) bindArtifacts(ctx context.Context, id string, args fields) 
 		if err != nil {
 			return err
 		}
-		c.files = artifact.New(filepath.Join(layout.EnvironmentDir(name), "artifacts"), "swtele", artifact.Options{PreserveTimes: true})
+		c.scope.artifacts = filepath.Join(layout.EnvironmentDir(name), "artifacts")
 		// Keep staged files and the invoked command in the same environment.
 		c.scope.bound = true
 		if source != "default" {

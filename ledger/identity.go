@@ -126,7 +126,7 @@ func (l *Ledger) Scope(devices []*swtele.Device, inventory []device.Device) (*Le
 	ids = ids.withInventory(inventory)
 	sub := newLedger(l.Batch, l.At, devices, &ids, nil)
 	for source, parent := range l.views {
-		if scoped := sub.byMgmt[parent.Identity.Mgmt.Unmap()]; scoped != nil && scoped != source && scoped.SameInventoryDevice(source.Identity) {
+		if scoped := sub.byMgmt[parent.Identity.Mgmt.Unmap()]; scoped != nil && scoped != source && scoped.SameObservation(source.Identity) {
 			if sub.views == nil {
 				sub.views = make(map[*swtele.Device]*swtele.Device)
 			}
@@ -180,5 +180,5 @@ func (c claim) managedAt(addr netip.Addr) *swtele.Device {
 
 // SameMember reports whether two observations refer to the same managed identity and view.
 func SameMember(a, b device.Device) bool {
-	return a.Mgmt.Unmap() == b.Mgmt.Unmap() && a.ID == b.ID && a.Platform == b.Platform && a.Labels["view"] == b.Labels["view"]
+	return swtele.ObservationKey(a) == swtele.ObservationKey(b)
 }

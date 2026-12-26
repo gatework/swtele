@@ -9,11 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/evidence"
-
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store/environment"
 	"github.com/gatework/swtele/operator"
 )
@@ -44,7 +43,10 @@ func TestPinnedPathRetainsOnlySelectedEvidence(t *testing.T) {
 	save("later", m)
 	trace := func(path, id string, sel device.Selector) operator.CollectionPath {
 		t.Helper()
-		res, err := operator.TraceCollection(ctx, path, id, "192.0.2.101", "192.0.2.102", "a", "b", sel)
+		res, err := operator.TraceCollection(ctx, operator.TraceCollectionRequest{
+			DBPath: path, CollectionID: id, Selector: sel,
+			Source: "192.0.2.101", Destination: "192.0.2.102", SrcVRF: "a", DstVRF: "b",
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,7 +78,9 @@ func TestPinnedPathRetainsOnlySelectedEvidence(t *testing.T) {
 	if got = trace(pub, "original", device.Selector{}); got.Status != "partial" || !slices.Contains(got.Issues, evidence.CollectionGap{Code: "private_evidence_unavailable"}) {
 		t.Fatalf("public export: %+v", got)
 	}
-	if _, err := operator.TraceCollection(ctx, p, "unknown", "a", "b", "", "", device.Selector{}); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := operator.TraceCollection(ctx, operator.TraceCollectionRequest{
+		DBPath: p, CollectionID: "unknown", Source: "192.0.2.101", Destination: "192.0.2.102",
+	}); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("unknown collection: %v", err)
 	}
 }

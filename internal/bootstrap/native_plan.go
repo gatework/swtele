@@ -36,26 +36,27 @@ type planKey struct {
 
 var nativeProfiles = sync.OnceValue(func() map[planKey]*platformPlan {
 	profiles := map[planKey]*platformPlan{}
+	addModel := func(key planKey, model string) {
+		key.model = model
+		if profiles[key] == nil {
+			profiles[key] = buildNativeProfile(key)
+		}
+	}
 	for _, alias := range vendors.Platforms() {
+		platform := vendors.DriverPlatform(alias)
 		for _, extra := range []bool{false, true} {
-			key := planKey{driver: vendors.DriverPlatform(alias), extra: extra}
-			if profiles[key] == nil {
-				profiles[key] = buildNativeProfile(key)
-				for _, read := range vendors.DependentReads(key.driver) {
-					if len(read.ExceptModels) > 0 {
-						unknown := key
-						unknown.model = discoverModel
-						if profiles[unknown] == nil {
-							profiles[unknown] = buildNativeProfile(unknown)
-						}
-					}
-					for _, model := range read.ExceptModels {
-						modelKey := key
-						modelKey.model = model
-						if profiles[modelKey] == nil {
-							profiles[modelKey] = buildNativeProfile(modelKey)
-						}
-					}
+			key := planKey{driver: platform, extra: extra}
+			if profiles[key] != nil {
+				continue
+			}
+			profiles[key] = buildNativeProfile(key)
+			for _, read := range vendors.DependentReads(platform) {
+				if len(read.ExceptModels) == 0 {
+					continue
+				}
+				addModel(key, discoverModel)
+				for _, model := range read.ExceptModels {
+					addModel(key, model)
 				}
 			}
 		}

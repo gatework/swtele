@@ -39,7 +39,7 @@ func TestFullCollectionBindsGuardedConfigAndUsesObservedFeatures(t *testing.T) {
 	}
 	model := cr.View.Ledger.ByMgmt(d.Mgmt)
 	b := model.Backup
-	if b == nil || b.Digest != evidence.DigestString(f.dial.configText) || b.At.IsZero() || b.DeviceKey != cache.DeviceKey(d, "") || !model.Coverage.Complete(swtele.DimConfigBackup) || model.Config == nil || model.Config.Hostname != "unit" || !model.Config.At.Equal(b.At) {
+	if b == nil || b.Bytes != len(f.dial.configText) || b.Digest != evidence.DigestString(f.dial.configText) || b.At.IsZero() || b.DeviceKey != cache.DeviceKey(d, "") || !model.Coverage.Complete(swtele.DimConfigBackup) || model.Config == nil || model.Config.Hostname != "unit" || !model.Config.At.Equal(b.At) {
 		t.Fatalf("guarded config metadata %+v; batch %s", b, ir.Manifest.Batch)
 	}
 	for _, want := range []string{"display bgp peer ipv4 unicast", "display ip routing-table all-routes", "display ipv6 routing-table"} {
@@ -50,6 +50,18 @@ func TestFullCollectionBindsGuardedConfigAndUsesObservedFeatures(t *testing.T) {
 	raw, err := snapshot.ReadDir(t.Context(), filepath.Join(filepath.Dir(f.c.raw.Root()), "configurations", "procedures", string(b.Procedure), d.Mgmt.String()))
 	if err != nil || len(raw.Outputs) != 1 || raw.DeviceKey != b.DeviceKey || raw.Outputs[0].Digest() != model.Acquisition[swtele.DimConfigBackup].Commands[0].Digest {
 		t.Fatalf("wire evidence mismatch: %v", err)
+	}
+	archive, err := openNativeConfigArchive(filepath.Join(filepath.Dir(f.c.raw.Root()), "configurations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, err := archive.text(t.Context(), *b); err != nil || text != f.dial.configText {
+		t.Fatalf("read verified backup: %v", err)
+	}
+	wrong := *b
+	wrong.Bytes++
+	if text, err := archive.text(t.Context(), wrong); err == nil || text != "" {
+		t.Fatal("accepted backup with incorrect byte count")
 	}
 	f.dial.configErr = failure.New(failure.CodeIncomplete, "truncated")
 	next, _, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{})
@@ -245,6 +257,12 @@ func TestNativeTransportTimeoutContinuesOnOneNewSession(t *testing.T) {
 
 func TestWirelessModelExclusionsRespectExactInventoryModel(t *testing.T) {
 	t.Parallel()
+	for _, extra := range []bool{false, true} {
+		unknown := nativeMemberProfile(device.Device{Platform: "h3c_wireless"}, extra)
+		if unknown == nil || slices.Contains(unknown.runtime, "display ospf peer") || slices.Contains(unknown.runtime, "display irf") {
+			t.Errorf("extra=%v: unknown model must defer model-dependent commands", extra)
+		}
+	}
 	c := collector{}
 	for model, missing := range map[string]string{"H3C WX5540H": "display ospf peer", "WX5540X": "display ospf peer", "H3C WX2580X Access Controller": "display irf"} {
 		p := c.Plan(device.Device{Platform: "h3c_wireless", Model: model}, nil)

@@ -11,9 +11,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/report"
-
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/internal/bootstrap"
-	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/metrics"
 )
@@ -31,7 +30,7 @@ func (a *app) archivedBatches(cmd *cobra.Command, r *bootstrap.Resources, window
 		return err
 	}
 	if a.batch != "" {
-		list = slices.DeleteFunc(list, func(b workflow.HistoricalBatch) bool { return b.Batch != a.batch })
+		list = slices.DeleteFunc(list, func(b history.Batch) bool { return b.Batch != a.batch })
 	}
 	slices.Reverse(list)
 	t := &report.Table{Columns: []string{"批次", "发布时间", "可查基础表项"}}
@@ -137,7 +136,7 @@ func (a *app) archiveTrend(cmd *cobra.Command, args []string, m metrics.Metric, 
 	if err != nil {
 		return err
 	}
-	filter := workflow.MetricFilter{Positional: sel.positional, Flags: sel.flags, Port: port}
+	filter := history.MetricFilter{Positional: sel.positional, Flags: sel.flags, Port: port}
 	// A single IP selector also permits an indexed host lookup. Other
 	// selector expressions are evaluated against each recorded identity.
 	selectors, err := cmd.Flags().GetStringArray("select")

@@ -119,22 +119,29 @@ type Peer struct {
 	Established bool `json:"established"`
 }
 
+// Table returns the protocol, routing instance, process and address family
+// that scope this neighbor, normalizing the implicit OSPFv2 family.
+func (p Peer) Table() PeerTable {
+	family := p.Family
+	if p.Proto == ProtoOSPF {
+		family = cmp.Or(family, "ipv4")
+	}
+	return PeerTable{Proto: p.Proto, VRF: cmp.Or(p.VRF, "default"), Family: family, Process: p.Process}
+}
+
 // ObservedPeerTable reports whether an observation covers the protocol scope of p.
 // A complete IPv4 BGP summary alone says nothing about missing IPv6 sessions.
 // Older captures without table headers can identify a scope through a peer row;
 // a legacy unscoped IPv4 summary retains its original meaning.
 func (r *Routing) ObservedPeerTable(p Peer) bool {
-	family := p.Family
-	if family == "" && p.Proto == ProtoOSPF {
-		family = "ipv4"
-	}
+	table := p.Table()
 	var scoped bool
 	for _, t := range r.PeerTables {
 		if t.Proto != p.Proto {
 			continue
 		}
 		scoped = true
-		if cmp.Or(t.VRF, "default") == cmp.Or(p.VRF, "default") && t.Family == family &&
+		if cmp.Or(t.VRF, "default") == table.VRF && t.Family == table.Family &&
 			(p.Process == "" || t.Process == "" || p.Process == t.Process) {
 			return true
 		}
@@ -143,12 +150,12 @@ func (r *Routing) ObservedPeerTable(p Peer) bool {
 		return false
 	}
 	for _, other := range r.Peers {
-		if other.Proto == p.Proto && cmp.Or(other.VRF, "default") == cmp.Or(p.VRF, "default") &&
-			other.Family == p.Family && (p.Process == "" || other.Process == p.Process) {
+		if other.Proto == p.Proto && other.Table().VRF == table.VRF &&
+			other.Table().Family == table.Family && (p.Process == "" || other.Process == p.Process) {
 			return true
 		}
 	}
-	return cmp.Or(p.VRF, "default") == "default" && (family == "" || family == "ipv4") && p.Process == ""
+	return table.VRF == "default" && (table.Family == "" || table.Family == "ipv4") && p.Process == ""
 }
 
 // Dimension identifies the runtime evidence for this peer's protocol.
@@ -175,6 +182,9 @@ type Route struct {
 // ForwardingTable is a runtime table observed for one VRF and address family.
 // An empty complete table is meaningful. Configured static routes live in Config.
 type ForwardingTable struct {
+	// ObservedSource preserves an explicit "fib" or "rib" even for empty tables.
+	// Older records infer the source from their installation evidence.
+	ObservedSource string `json:"source,omitempty"`
 	// IndexedSource retains table-wide FIB/RIB provenance when a read-only
 	// historical view materializes just the entries required by one query.
 	IndexedSource string            `json:"-"`

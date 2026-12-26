@@ -109,3 +109,36 @@ func TestTrendSeparatesReassignedAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestObservationBoundaries(t *testing.T) {
+	t.Parallel()
+	var snaps []metrics.Snapshot
+	var prev *swtele.Device
+	for n, label := range []struct{ platform, view string }{{"h3c", "blue"}, {"h3c", "red"}, {"ios", "red"}} {
+		at := time.Unix(int64(n+1), 0)
+		d := swtele.New(device.Device{ID: "edge", Platform: label.platform, Mgmt: netip.MustParseAddr("192.0.2.1"), Labels: map[string]string{"view": label.view}}, at)
+		d.Collect(swtele.DimCounters, at)
+		i := d.Interfaces.Ensure("GE1/0/1")
+		i.Kind = swtele.KindPhysical
+		i.Counters.CRC = swtele.Some(uint64(n + 1))
+		if prev != nil && (d.SampleInterval(prev, swtele.DimCounters) != 0 || !d.SameInventoryDevice(prev.Identity)) {
+			t.Fatal("cross-generation interval", label)
+		}
+		snaps = append(snaps, metrics.From(at.String(), at, []*swtele.Device{d}))
+		prev = d
+	}
+	series := metrics.Trend(snaps, metrics.CRC, nil, nil)
+	if len(series) != 3 {
+		t.Fatal(series)
+	}
+	for _, s := range series {
+		if s.DeviceID != "edge" || s.DeviceKey == "" || len(s.Points) != 1 || s.Points[0].Delta.OK {
+			t.Fatal(s)
+		}
+	}
+	ms := metrics.Metrics()
+	ms[0] = ""
+	if metrics.Metrics()[0] == "" {
+		t.Fatal("shared metric slice")
+	}
+}

@@ -26,10 +26,11 @@ type lineRule struct {
 
 // ifBlock carries the multi-line context of one interface block.
 type ifBlock struct {
-	st      *state
-	section string // counter section: "in", "out", "in_normal", "out_normal", "ipv4"
-	vlans   string // which VLAN list a continuation line extends
-	lists   map[string]*strings.Builder
+	st          *state
+	section     string // counter section: "in", "out", "in_normal", "out_normal", "ipv4"
+	vlans       string // which VLAN list a continuation line extends
+	lists       map[string]*set.Set[int]
+	invalidVLAN bool
 }
 
 // ignored are informational lines without ledger value.
@@ -114,10 +115,6 @@ var ifRules = []lineRule{
 	}},
 	{regexp.MustCompile(`^PVID: (\d+)$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
 		switching(i).PVID = clidoc.Int(m[1])
-	}},
-	{regexp.MustCompile(`^(VLAN [Pp]assing|VLAN [Pp]ermitted|Tagged VLANs|Untagged VLANs) ?: *(.*)$`), func(m []string, _ *swtele.Interface, b *ifBlock) {
-		b.vlans = strings.ToLower(m[1])
-		b.list(b.vlans).WriteString(m[2])
 	}},
 	{regexp.MustCompile(`^Last link flapping: (.+)$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
 		if strings.EqualFold(strings.TrimSpace(m[1]), "never") {
@@ -224,16 +221,7 @@ func (b *ifBlock) counters(i *swtele.Interface, text string) {
 	}
 }
 
-func (b *ifBlock) list(name string) *strings.Builder {
-	if b.lists == nil {
-		b.lists = map[string]*strings.Builder{}
-	}
-	if b.lists[name] == nil {
-		b.lists[name] = &strings.Builder{}
-	}
-	return b.lists[name]
-}
-
+var vlanHeader = regexp.MustCompile(`^(VLAN [Pp]assing|VLAN [Pp]ermitted|Tagged VLANs|Untagged VLANs) ?: *(.*)$`)
 var vlanContinuation = regexp.MustCompile(`^[\d, ()a-z-]+$`)
 
 func decodeInterface(doc *clidoc.Doc, st *state) {
@@ -252,17 +240,22 @@ func decodeInterface(doc *clidoc.Doc, st *state) {
 	}
 }
 
-func decodeIfLine(_ *clidoc.Doc, l parse.Line, i *swtele.Interface, b *ifBlock) bool {
+func decodeIfLine(doc *clidoc.Doc, l parse.Line, i *swtele.Interface, b *ifBlock) bool {
 	text := strings.TrimSpace(l.Text)
 	if text == "" {
 		return true
 	}
 	// A VLAN list wraps onto lines indented under its value.
 	if b.vlans != "" && strings.HasPrefix(l.Text, "  ") && vlanContinuation.MatchString(text) {
-		b.list(b.vlans).WriteString(", " + text)
+		b.addVLANs(doc, l, text)
 		return true
 	}
 	b.vlans = ""
+	if m := vlanHeader.FindStringSubmatch(text); m != nil {
+		b.vlans = strings.ToLower(m[1])
+		b.addVLANs(doc, l, m[2])
+		return true
+	}
 	for _, r := range ifRules {
 		if m := r.re.FindStringSubmatch(text); m != nil {
 			r.do(m, i, b)
@@ -280,45 +273,61 @@ func decodeIfLine(_ *clidoc.Doc, l parse.Line, i *swtele.Interface, b *ifBlock) 
 	return ignored.MatchString(text)
 }
 
-// finishVLANs turns the collected VLAN lists into sets.
+// A permitted list explicitly describes the whole allowed set. Hybrid ports
+// without that list report separate tagged and untagged sets.
 func finishVLANs(i *swtele.Interface, b *ifBlock) {
-	if b.lists == nil {
+	if b.lists == nil || b.invalidVLAN {
 		return
 	}
 	sw := switching(i)
-	for name, text := range b.lists {
-		s := vlanSet(text.String())
-		switch name {
-		case "vlan permitted", "tagged vlans":
-			if name == "tagged vlans" && sw.Allowed != nil {
-				sw.Allowed.Merge(s)
-				continue
-			}
-			sw.Allowed = s
-		case "untagged vlans":
-			sw.Untagged = s
-			if sw.Allowed == nil {
-				sw.Allowed = s.Clone()
-			} else {
-				sw.Allowed.Merge(s)
-			}
+	sw.Untagged = b.lists["untagged vlans"]
+	if permitted := b.lists["vlan permitted"]; permitted != nil {
+		sw.Allowed = permitted
+		return
+	}
+	sw.Allowed = b.lists["tagged vlans"]
+	if sw.Untagged != nil {
+		if sw.Allowed == nil {
+			sw.Allowed = sw.Untagged.Clone()
+		} else {
+			sw.Allowed.Merge(sw.Untagged)
 		}
 	}
 }
 
+func (b *ifBlock) addVLANs(doc *clidoc.Doc, l parse.Line, text string) {
+	s, ok := vlanSet(text)
+	if !ok {
+		b.invalidVLAN = true
+		doc.Issue(clidoc.IssueValue, &l)
+		return
+	}
+	if b.lists == nil {
+		b.lists = make(map[string]*set.Set[int])
+	}
+	if prev := b.lists[b.vlans]; prev != nil {
+		prev.Merge(s)
+	} else {
+		b.lists[b.vlans] = s
+	}
+}
+
 // vlanSet parses "1(default vlan), 2-998, 1000" and "None".
-func vlanSet(text string) *set.Set[int] {
-	out := set.New[int]()
-	for item := range strings.SplitSeq(text, ",") {
-		item = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(item), "(default vlan)"))
-		if item == "" || strings.EqualFold(item, "none") {
-			continue
-		}
-		if s, err := set.Parse[int](item); err == nil {
-			out.Merge(s)
+func vlanSet(text string) (*set.Set[int], bool) {
+	if strings.EqualFold(text, "none") {
+		return set.New[int](), true
+	}
+	text = strings.TrimSuffix(strings.ReplaceAll(text, "(default vlan)", ""), ",")
+	s, err := set.Parse[int](text)
+	if err != nil || strings.TrimSpace(text) == "" {
+		return nil, false
+	}
+	for r := range s.All() {
+		if r.Min < 1 || r.Max > 4094 {
+			return nil, false
 		}
 	}
-	return out
+	return s, true
 }
 
 func switching(i *swtele.Interface) *swtele.Switchport {

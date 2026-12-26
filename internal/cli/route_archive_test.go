@@ -11,9 +11,8 @@ import (
 
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
-
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/query"
 )
 
@@ -100,7 +99,7 @@ func TestEndpointSummaryGroupsForwardingPathsAcrossDevicesAndArchives(t *testing
 		}
 	}
 	check()
-	var fill workflow.BackfillResult
+	var fill history.BackfillResult
 	l.run(t, 0, &fill, "ledger", "backfill")
 	if fill.Indexed != 1 {
 		t.Fatal(fill)
@@ -154,7 +153,7 @@ func TestRouteArchiveKeepsRIBAndCEFSeparate(t *testing.T) {
 		}
 	}
 	read("--batch", id)
-	var fill workflow.BackfillResult
+	var fill history.BackfillResult
 	l.run(t, 0, &fill, "ledger", "backfill")
 	if fill.Indexed != 1 {
 		t.Fatal(fill)

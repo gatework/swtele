@@ -2,6 +2,7 @@ package sqlite_test
 
 import (
 	"database/sql"
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -10,14 +11,15 @@ import (
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/ledger"
 )
 
-func TestRouteIndexReusesEntriesAcrossSamplesAndMigrates(t *testing.T) {
+func TestRouteIndexReusesEntriesAcrossSamples(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	db, err := sqlite.OpenWriter(ctx, t.TempDir())
+	root := t.TempDir()
+	db, err := sqlite.OpenWriter(ctx, root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,8 +43,8 @@ func TestRouteIndexReusesEntriesAcrossSamplesAndMigrates(t *testing.T) {
 	publish := func(batch string) {
 		m := ledger.Manifest{Schema: swtele.Schema, Batch: batch, At: d.Observed}
 		devs := []*swtele.Device{d, empty}
-		v := &workflow.View{Ledger: ledger.New(batch, d.Observed, devs), Manifest: m}
-		if err := h.Put(ctx, workflow.ArchiveBatch{View: v}); err != nil {
+		v := history.Projection{Ledger: ledger.New(batch, d.Observed, devs), Manifest: m}
+		if err := h.Put(ctx, v); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -74,16 +76,8 @@ func TestRouteIndexReusesEntriesAcrossSamplesAndMigrates(t *testing.T) {
 		}
 	}
 	verify()
-	if _, err := db.ExecContext(ctx, `DROP TABLE hist_route_entry; DROP TABLE hist_route_table;
-		DROP TABLE hist_route_set; DROP TABLE hist_route_model; UPDATE history_schema SET version=4`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sqlite.NewHistory(ctx, db); err != nil {
-		t.Fatal(err)
-	}
-	verify()
 	// Expiring one observation must leave the shared prefix set queryable.
-	policy := workflow.DefaultRetention()
+	policy := history.DefaultRetention()
 	policy.DetailDays = 1
 	if _, err := h.Prune(ctx, at.Add(24*time.Hour+time.Minute), policy, false); err != nil {
 		t.Fatal(err)
@@ -100,10 +94,11 @@ func TestRouteIndexReusesEntriesAcrossSamplesAndMigrates(t *testing.T) {
 	}
 }
 
-func TestRouteIndexMigrationRollsBackUnverifiedModel(t *testing.T) {
+func TestHistoryRejectsOlderSchemaWithoutMutation(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	db, err := sqlite.OpenWriter(ctx, t.TempDir())
+	root := t.TempDir()
+	db, err := sqlite.OpenWriter(ctx, root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,8 +111,11 @@ func TestRouteIndexMigrationRollsBackUnverifiedModel(t *testing.T) {
 		INSERT INTO hist_device(id,model) VALUES('invalid',x'7B7D')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sqlite.NewHistory(ctx, db); err == nil {
-		t.Fatal("migration accepted an unverified archived model")
+	if _, err := sqlite.NewHistory(ctx, db); !errors.Is(err, ledger.ErrRebuildRequired) {
+		t.Fatalf("writer accepted older history: %v", err)
+	}
+	if _, err := sqlite.BatchPoints(ctx, root); !errors.Is(err, ledger.ErrRebuildRequired) {
+		t.Fatalf("reader accepted older history: %v", err)
 	}
 	var version, tables int
 	if err := db.QueryRowContext(ctx, "SELECT version,(SELECT count(*) FROM sqlite_schema WHERE name='hist_route_model') FROM history_schema").Scan(&version, &tables); err != nil || version != 4 || tables != 0 {

@@ -1,0 +1,19 @@
+diff --git a/migration/history.go b/migration/history.go
+--- a/migration/history.go
++++ b/migration/history.go
+@@ -28 +28,3 @@
+-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hist_batch')").Scan(&present); err != nil || !present {
++		const hasHistory = `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
++			AND name IN ('hist_batch','history_schema','ledger_history'))`
++		if err := tx.QueryRowContext(ctx, hasHistory).Scan(&present); err != nil || !present {
+diff --git a/suite/path.go b/suite/path.go
+--- a/suite/path.go
++++ b/suite/path.go
+@@ -300 +300,6 @@
+-		t, err := swtele.TraceCollection(ctx, path, ref.ID, q.Source, q.Destination, q.SourceVRF, q.DestinationVRF, q.Selector)
++		t, err := swtele.TraceCollection(ctx, swtele.TraceCollectionRequest{
++			DBPath: path, CollectionID: ref.ID,
++			Source: q.Source, Destination: q.Destination,
++			SrcVRF: q.SourceVRF, DstVRF: q.DestinationVRF,
++			Selector: q.Selector,
++		})

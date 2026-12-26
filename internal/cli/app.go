@@ -259,7 +259,7 @@ func friendly(err error) error {
 	switch {
 	case errors.Is(err, ledger.ErrNoBatch):
 		return errors.New("还没有台账批次，请先运行 bin/swtele collect；已有快照可用 swtele ledger build --snapshot ID 导入")
-	case errors.Is(err, workflow.ErrNoDevice):
+	case errors.Is(err, ledger.ErrNoDevice):
 		return fmt.Errorf("台账中找不到设备：%s", strings.TrimPrefix(err.Error(), "workflow: no such device: "))
 	}
 	return err

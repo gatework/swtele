@@ -31,7 +31,7 @@ const (
 )
 
 // Metrics lists the known metrics.
-var Metrics = []Metric{CRC, Errors, Discards, Util, Rx, CPU, Memory, Temp}
+func Metrics() []Metric { return []Metric{CRC, Errors, Discards, Util, Rx, CPU, Memory, Temp} }
 
 type measurement struct {
 	dimension   evidence.Dimension
@@ -63,7 +63,7 @@ func (m Metric) PortLevel() bool {
 
 // ParseMetric validates a metric name.
 func ParseMetric(s string) (Metric, error) {
-	if m := Metric(s); slices.Contains(Metrics, m) {
+	if m := Metric(s); slices.Contains(Metrics(), m) {
 		return m, nil
 	}
 	return "", fmt.Errorf("metrics: unknown metric %q", s)
@@ -81,12 +81,13 @@ type Point struct {
 
 // Series is one device or port over the batches.
 type Series struct {
-	DeviceID string  `json:"device_id,omitempty"`
-	Mgmt     string  `json:"mgmt"`
-	Device   string  `json:"device"`
-	Port     string  `json:"port,omitempty"`
-	Metric   Metric  `json:"metric"`
-	Points   []Point `json:"points"`
+	DeviceKey string  `json:"device_key,omitempty"`
+	DeviceID  string  `json:"device_id,omitempty"`
+	Mgmt      string  `json:"mgmt"`
+	Device    string  `json:"device"`
+	Port      string  `json:"port,omitempty"`
+	Metric    Metric  `json:"metric"`
+	Points    []Point `json:"points"`
 }
 
 // Growth returns the total measured counter growth as a float.
@@ -200,7 +201,7 @@ func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) b
 		d, mgmt := obs.device, obs.mgmt
 		sample := Point{Batch: obs.batch, At: obs.at}
 		if def.deviceGauge != nil {
-			addPoint(by, seriesKey{mgmt: mgmt, id: cmp.Or(d.ID, mgmt)}, d.Name, m, sample, swtele.Opt[uint64]{}, def.deviceGauge(d))
+			addPoint(by, seriesKey{deviceKey: d.DeviceKey, mgmt: mgmt, id: cmp.Or(d.ID, mgmt)}, d.Name, m, sample, swtele.Opt[uint64]{}, def.deviceGauge(d))
 			continue
 		}
 		for name, p := range d.Ports {
@@ -214,7 +215,7 @@ func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) b
 			} else {
 				gauge = def.portGauge(p)
 			}
-			addPoint(by, seriesKey{mgmt: mgmt, port: name, id: cmp.Or(d.ID, mgmt)}, d.Name, m, sample, counter, gauge)
+			addPoint(by, seriesKey{deviceKey: d.DeviceKey, mgmt: mgmt, port: name, id: cmp.Or(d.ID, mgmt)}, d.Name, m, sample, counter, gauge)
 		}
 	}
 	out := make([]Series, 0, len(by))
@@ -222,12 +223,12 @@ func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) b
 		out = append(out, history.series)
 	}
 	slices.SortFunc(out, func(a, b Series) int {
-		return cmp.Or(cmp.Compare(a.Device, b.Device), cmp.Compare(a.Mgmt, b.Mgmt), cmp.Compare(a.DeviceID, b.DeviceID), cmp.Compare(a.Port, b.Port))
+		return cmp.Or(cmp.Compare(a.Device, b.Device), cmp.Compare(a.Mgmt, b.Mgmt), cmp.Compare(a.DeviceID, b.DeviceID), cmp.Compare(a.DeviceKey, b.DeviceKey), cmp.Compare(a.Port, b.Port))
 	})
 	return out
 }
 
-type seriesKey struct{ mgmt, port, id string }
+type seriesKey struct{ deviceKey, mgmt, port, id string }
 
 type observations struct {
 	series Series
@@ -242,7 +243,7 @@ func addPoint(by map[seriesKey]*observations, key seriesKey, device string, metr
 	key.port = swtele.InterfaceKey(portName)
 	h := by[key]
 	if h == nil {
-		h = &observations{series: Series{DeviceID: key.id, Mgmt: key.mgmt, Device: device, Port: portName, Metric: metric}}
+		h = &observations{series: Series{DeviceKey: key.deviceKey, DeviceID: key.id, Mgmt: key.mgmt, Device: device, Port: portName, Metric: metric}}
 		by[key] = h
 	}
 	var elapsed time.Duration

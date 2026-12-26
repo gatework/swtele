@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/parse"
@@ -18,7 +19,7 @@ import (
 
 // Overlay reads an NX-OS running configuration into dev.Config.
 func Overlay(ctx context.Context, dev *swtele.Device, text string, at time.Time) error {
-	doc, err := config.Parse(ctx, text, config.Cisco(), parse.Limits{})
+	doc, err := config.Parse(ctx, text, profiles.Cisco(), parse.Limits{})
 	if err != nil {
 		return fmt.Errorf("nxos: config: %w", err)
 	}

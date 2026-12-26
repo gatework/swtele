@@ -6,18 +6,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
-	"slices"
 	"time"
 
 	"github.com/gatework/netops/device"
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/metrics"
 )
 
 // Both selector forms refer to the identity saved alongside the metric.
-func matchesMetric(f workflow.MetricFilter, body []byte, name string) (bool, error) {
+func matchesMetric(f history.MetricFilter, body []byte, name string) (bool, error) {
 	if f.Positional.Empty() && f.Flags.Empty() {
 		return true, nil
 	}
@@ -44,7 +43,7 @@ func (h *History) attachments(ctx context.Context, ip, mac string, from, to time
 }
 
 // Both series queries use the same exact device and canonical port constraints.
-func metricQuery(query, order string, m metrics.Metric, from, to time.Time, filter workflow.MetricFilter) (string, []any) {
+func metricQuery(query, order string, m metrics.Metric, from, to time.Time, filter history.MetricFilter) (string, []any) {
 	lo, hi := bounds(from, to)
 	args := []any{m, lo, hi}
 	if filter.Host.IsValid() {
@@ -55,13 +54,16 @@ func metricQuery(query, order string, m metrics.Metric, from, to time.Time, filt
 		query += " AND port_key=?"
 		args = append(args, swtele.InterfaceKey(filter.Port))
 	}
-	return query + " ORDER BY " + order, args
+	if order != "" {
+		query += " ORDER BY " + order
+	}
+	return query, args
 }
 
 // Samples returns exact, ordered sample series by observation time. The first
 // point of each requested interval carries no inferred counter growth.
-func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.Time, filter workflow.MetricFilter) ([]metrics.Series, error) {
-	query, args := metricQuery(`SELECT host,generation,name,port_key,port,batch,sampled,value,i.identity FROM hist_sample s JOIN hist_identity i ON i.id=s.identity
+func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.Time, filter history.MetricFilter) ([]metrics.Series, error) {
+	query, args := metricQuery(`SELECT host,generation,i.device_id,name,port_key,port,batch,sampled,value,i.identity FROM hist_sample s JOIN hist_identity i ON i.id=s.identity
      WHERE metric=? AND sampled>=? AND sampled<?`, "host,generation,port_key,sampled", m, from, to, filter)
 	rows, err := h.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -72,10 +74,10 @@ func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.T
 	var oldKey string
 	gap := false
 	for rows.Next() {
-		var host, generation, name, key, port, batch, v string
+		var host, generation, deviceID, name, key, port, batch, v string
 		var at int64
 		var ident []byte
-		if err := rows.Scan(&host, &generation, &name, &key, &port, &batch, &at, &v, &ident); err != nil {
+		if err := rows.Scan(&host, &generation, &deviceID, &name, &key, &port, &batch, &at, &v, &ident); err != nil {
 			return nil, fmt.Errorf("sqlite: metric sample: %w", err)
 		}
 		match, err := matchesMetric(filter, ident, name)
@@ -88,8 +90,8 @@ func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.T
 			gap = true
 			continue
 		}
-		if gap || len(out) == 0 || out[len(out)-1].Mgmt != host || out[len(out)-1].DeviceID != generation || oldKey != key {
-			out = append(out, metrics.Series{DeviceID: generation, Metric: m, Mgmt: host, Device: name, Port: port})
+		if gap || len(out) == 0 || out[len(out)-1].Mgmt != host || out[len(out)-1].DeviceKey != generation || oldKey != key {
+			out = append(out, metrics.Series{DeviceID: deviceID, DeviceKey: generation, Metric: m, Mgmt: host, Device: name, Port: port})
 			oldKey = key
 			gap = false
 		}
@@ -111,39 +113,133 @@ func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.T
 	return out, nil
 }
 
+// A late import can predate the checkpoint retained by a previous prune.
+// Both reads and further pruning must keep the newest recorded baseline.
+const priorSummary = `coalesce((SELECT p.summary FROM hist_day p
+	WHERE p.metric=d.metric AND p.host=d.host AND p.generation=d.generation AND p.port_key=d.port_key
+	AND p.day<d.day AND (d.carry IS NULL OR p.summary->>'$.last_at' > d.carry->>'$.last_at')
+	ORDER BY p.day DESC LIMIT 1),d.carry)`
+
 // Daily returns UTC buckets and assigns the interval between consecutive
 // buckets to the day on which the later observation was taken.
-func (h *History) Daily(ctx context.Context, m metrics.Metric, from, to time.Time, filter workflow.MetricFilter) ([]workflow.DailyMetric, error) {
-	query, args := metricQuery(`SELECT d.summary, coalesce((SELECT p.summary FROM hist_day p WHERE p.metric=d.metric AND p.host=d.host AND p.generation=d.generation AND p.port_key=d.port_key AND p.day<d.day ORDER BY p.day DESC LIMIT 1),d.carry)
-     , i.identity FROM hist_day d JOIN hist_identity i ON i.id=d.identity WHERE metric=? AND day>=? AND day<?`, "day,host,generation,port_key", m, from, to, filter)
-	rows, err := scanRows(ctx, h.db, func(r *sql.Rows) (workflow.DailyMetric, error) {
-		var raw, prior, identity []byte
+func (h *History) Daily(ctx context.Context, m metrics.Metric, from, to time.Time, filter history.MetricFilter) ([]history.DailyMetric, error) {
+	prior := "NULL"
+	if m.Counter() {
+		prior = priorSummary
+	}
+	query, args := metricQuery(`SELECT d.summary, `+prior+`
+     FROM hist_day d WHERE metric=? AND day>=? AND day<?`, "day,host,generation,port_key", m, from, to, filter)
+	rows, err := h.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, storageError("query daily series", err)
+	}
+	defer rows.Close()
+	// Selection by historical name or labels can exclude almost all of a
+	// fleet. Keep only matching buckets in the returned slice.
+	out := []history.DailyMetric{}
+	for rows.Next() {
+		var raw, baseline []byte
 		var x dayBucket
-		if err := r.Scan(&raw, &prior, &identity); err != nil {
-			return x.DailyMetric, storageError("decode daily series", err)
+		if err := rows.Scan(&raw, &baseline); err != nil {
+			return nil, storageError("read daily series", err)
 		}
 		if err := json.Unmarshal(raw, &x); err != nil {
-			return x.DailyMetric, storageError("decode daily series", err)
+			return nil, storageError("decode daily series", err)
 		}
-		match, err := matchesMetric(filter, identity, x.Device)
-		if err != nil || !match {
-			return workflow.DailyMetric{}, err
-		}
-		if m.Counter() && prior != nil {
-			var prev dayBucket
-			if err := json.Unmarshal(prior, &prev); err != nil {
-				return x.DailyMetric, storageError("decode daily series", err)
+		var prev dayRun
+		if baseline != nil {
+			if err := json.Unmarshal(baseline, &prev); err != nil {
+				return nil, storageError("decode metric baseline", err)
 			}
-			increment(&x.DailyMetric, prev.Last, x.First, stamp(x.FirstAt).Sub(stamp(prev.LastAt)))
 		}
-		if x.ElapsedSeconds > 0 && m.Counter() {
-			var n big.Int
-			n.SetString(x.Growth, 10)
-			growth, _ := n.Float64()
-			rate := growth / (x.ElapsedSeconds / 3600)
-			x.PerHour = &rate
+		value, err := x.selected(filter, prev)
+		if err != nil {
+			return nil, err
 		}
-		return x.DailyMetric, nil
-	}, query, args...)
-	return slices.DeleteFunc(rows, func(x workflow.DailyMetric) bool { return x.Count == 0 }), err
+		if value.Count > 0 {
+			out = append(out, value)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, storageError("iterate daily series", err)
+	}
+	return out, nil
+}
+
+// selected joins adjacent matching runs only. A nonmatching run breaks the
+// counter baseline, even if the device returns to the selected site that day.
+func (b *dayBucket) selected(filter history.MetricFilter, previous dayRun) (history.DailyMetric, error) {
+	var result history.DailyMetric
+	if previous.Count > 0 {
+		ok, err := matchesMetric(filter, previous.Identity, previous.Device)
+		if err != nil {
+			return result, err
+		}
+		if !ok {
+			previous = dayRun{}
+		}
+	}
+	for _, run := range append(b.Earlier, b.dayRun) {
+		match, err := matchesMetric(filter, run.Identity, run.Device)
+		if err != nil {
+			return result, err
+		}
+		if !match {
+			previous = dayRun{}
+			continue
+		}
+		if previous.Count > 0 && run.Metric.Counter() {
+			increment(&run.DailyMetric, previous.Last, run.First, stamp(run.FirstAt).Sub(stamp(previous.LastAt)))
+		}
+		result = mergeRuns(result, run.DailyMetric)
+		previous = run
+	}
+	if result.ElapsedSeconds > 0 && result.Metric.Counter() {
+		var n big.Int
+		n.SetString(result.Growth, 10)
+		growth, _ := n.Float64()
+		rate := growth / (result.ElapsedSeconds / 3600)
+		result.PerHour = &rate
+	}
+	return result, nil
+}
+
+func mergeRuns(a, b history.DailyMetric) history.DailyMetric {
+	if a.Count == 0 {
+		return b
+	}
+	if b.Metric.Counter() {
+		if counter(a.Min) < counter(b.Min) {
+			b.Min = a.Min
+		}
+		if counter(a.Max) > counter(b.Max) {
+			b.Max = a.Max
+		}
+		if a.Growth != "" {
+			var old, total big.Int
+			old.SetString(a.Growth, 10)
+			total.SetString(b.Growth, 10)
+			b.Growth = total.Add(&total, &old).String()
+		}
+		b.Intervals += a.Intervals
+		b.Resets += a.Resets
+		b.ElapsedSeconds += a.ElapsedSeconds
+	} else {
+		minA, _ := a.Min.Float64()
+		minB, _ := b.Min.Float64()
+		maxA, _ := a.Max.Float64()
+		maxB, _ := b.Max.Float64()
+		if minA < minB {
+			b.Min = a.Min
+		}
+		if maxA > maxB {
+			b.Max = a.Max
+		}
+		if a.Mean != nil && b.Mean != nil {
+			mean := (*a.Mean*float64(a.Count) + *b.Mean*float64(b.Count)) / float64(a.Count+b.Count)
+			b.Mean = &mean
+		}
+	}
+	b.Count += a.Count
+	return b
 }

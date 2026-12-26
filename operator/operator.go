@@ -67,7 +67,7 @@ func configure(s scope, item *op.Operation) {
 		}
 		args := maps.Clone(in)
 		call := invocation{scope: s}
-		defer call.files.Close()
+		defer func() { call.files.Close() }()
 		if err := call.prepare(ctx, id, args); err != nil {
 			return invalid(id), ctx.Err()
 		}

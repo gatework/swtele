@@ -5,13 +5,12 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/gatework/netops/iface"
+	"github.com/gatework/net-connector/profiles"
 )
 
-// extraFamilies are interface families netops iface does not know yet:
+// extraFamilies covers spellings absent from the shared connector profile:
 // logical and management interfaces, and Comware abbreviations that
 // collide with iface's prefixes. Each maps its spellings to one stem.
-// TODO(netops): move into netops iface and drop this table.
 var extraFamilies = []struct {
 	re   *regexp.Regexp
 	stem string
@@ -83,5 +82,5 @@ func interfaceKey(name string) string {
 			return f.stem + strings.ToLower(m[1])
 		}
 	}
-	return iface.Key(name)
+	return profiles.Interfaces().Key(name)
 }

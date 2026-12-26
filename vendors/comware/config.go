@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/parse"
@@ -22,7 +23,7 @@ import (
 // into dev.Config: the intent that drift checks compare with the runtime
 // state. It never overwrites runtime facts.
 func Overlay(ctx context.Context, dev *swtele.Device, text string, at time.Time) error {
-	doc, err := config.Parse(ctx, text, config.Comware(), parse.Limits{})
+	doc, err := config.Parse(ctx, text, profiles.Comware(), parse.Limits{})
 	if err != nil {
 		return fmt.Errorf("comware: config: %w", err)
 	}

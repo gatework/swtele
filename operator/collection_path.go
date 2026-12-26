@@ -38,10 +38,31 @@ type CollectionPath struct {
 	Issues       []evidence.CollectionGap `json:"issues"`
 }
 
+// TraceCollectionRequest identifies the stored collection, endpoint pair and optional routing scopes.
+// An empty Selector includes all attested members of the collection.
+type TraceCollectionRequest struct {
+	DBPath       string
+	CollectionID string
+	Source       string
+	Destination  string
+	SrcVRF       string
+	DstVRF       string
+	Selector     device.Selector
+}
+
 // TraceCollection replays a fixed SWTele collection using its original device identities.
-func TraceCollection(ctx context.Context, dbPath, collectionID, source, destination, srcVRF, dstVRF string, selector device.Selector) (CollectionPath, error) {
-	result := CollectionPath{Status: "partial", CollectionID: collectionID, Evidence: []string{}, Issues: []evidence.CollectionGap{}}
-	members, err := environment.CollectionMembers(ctx, dbPath, "swtele", collectionID, selector)
+func TraceCollection(ctx context.Context, req TraceCollectionRequest) (CollectionPath, error) {
+	result := CollectionPath{
+		Status: "partial", CollectionID: req.CollectionID,
+		Members: []PathMember{}, Evidence: []string{}, Issues: []evidence.CollectionGap{},
+	}
+	members, err := environment.CollectionMembers(
+		ctx,
+		req.DBPath,
+		"swtele",
+		req.CollectionID,
+		req.Selector,
+	)
 	if errors.Is(err, environment.ErrReplayUnavailable) {
 		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "private_evidence_unavailable"})
 		return result, nil
@@ -49,7 +70,7 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 	if err != nil {
 		return result, err
 	}
-	var devs []*swtele.Device
+	devs := make([]*swtele.Device, 0, len(members))
 	var latest time.Time
 	for _, m := range members {
 		if err := ctx.Err(); err != nil {
@@ -69,7 +90,7 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 		}
 		p := &result.Members[len(result.Members)-1]
 		p.Name = d.Name()
-		p.captureTimes(collectionID, m, cmp.Or(d.DetectedPlatform, d.Identity.Platform))
+		p.captureTimes(req.CollectionID, m, cmp.Or(d.DetectedPlatform, d.Identity.Platform))
 		result.Evidence = append(result.Evidence, p.Evidence...)
 		if p.FirstObservedAt.IsZero() {
 			result.Issues = append(result.Issues, evidence.CollectionGap{Code: "path_evidence_time_unavailable", DeviceKey: p.DeviceKey})
@@ -83,15 +104,15 @@ func TraceCollection(ctx context.Context, dbPath, collectionID, source, destinat
 		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "no_decoded_devices"})
 		return result, nil
 	}
-	l := ledger.New(collectionID, latest, devs)
+	l := ledger.New(req.CollectionID, latest, devs)
 	g := topology.Build(l)
-	options := locate.Options{MaxSkew: 30 * time.Minute, VRF: srcVRF}
+	options := locate.Options{MaxSkew: 30 * time.Minute, VRF: req.SrcVRF}
 	x := locate.New(l, g, options)
-	a := x.Locate(source)
-	a.RoutingVRF = srcVRF
-	options.VRF = dstVRF
-	b := locate.New(l, g, options).Locate(destination)
-	b.RoutingVRF = dstVRF
+	a := x.Locate(req.Source)
+	a.RoutingVRF = req.SrcVRF
+	options.VRF = req.DstVRF
+	b := locate.New(l, g, options).Locate(req.Destination)
+	b.RoutingVRF = req.DstVRF
 	result.Trace = path.New(l, g, x).TraceLocations(a, b)
 	if result.Trace.ResultStatus() != "ok" {
 		result.Issues = append(result.Issues, evidence.CollectionGap{Code: "forwarding_unconfirmed"})

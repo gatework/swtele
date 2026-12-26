@@ -47,7 +47,7 @@ func metricsPrefix(schema int, batch string, at time.Time) ([]byte, error) {
 }
 
 // writeMetricFiles retains the released metrics document. Its optional offset index
-// is published under the same lock. Readers of older schema-3 batches need no migration.
+// is published under the same lock.
 func writeMetricFiles(ctx context.Context, st *nstore.Store, prefix string, m metrics.Snapshot) error {
 	head, err := metricsPrefix(m.Schema, m.Batch, m.At)
 	if err != nil {
@@ -91,8 +91,7 @@ func writeMetricFiles(ctx context.Context, st *nstore.Store, prefix string, m me
 	return err
 }
 
-// MetricsFor reads the selected ranges of a committed batch. On old batches the
-// released metrics document is authoritative. Missing metrics are derived in memory.
+// MetricsFor reads selected ranges, deriving missing metrics in memory.
 func (s *Store) MetricsFor(ctx context.Context, batch string, hosts map[string]bool) (metrics.Snapshot, error) {
 	lock, err := s.lockPublished(ctx)
 	if err != nil {
@@ -123,7 +122,7 @@ func (s *Store) metricsForLocked(ctx context.Context, batch string, hosts map[st
 	}
 	// An unreadable or stale companion must not invalidate the committed metrics.
 	// readMetrics checks the context and propagates errors from the authoritative data.
-	m, err := s.readMetrics(ctx, batch)
+	m, err := s.readMetrics(ctx, mf)
 	if errors.Is(err, ErrNoMetrics) {
 		l, _, err := s.loadBatch(ctx, batch, &ledger.Selection{Hosts: hosts})
 		if err != nil {
@@ -169,18 +168,14 @@ func (s *Store) indexedMetrics(ctx context.Context, prefix string, idx metricInd
 	if _, err := f.ReadAt(prefixBytes, 0); err != nil {
 		return empty, false, nil
 	}
-	legacy := !bytes.Equal(prefixBytes, head)
-	if legacy {
-		head, err = metricsPrefix(2, mf.Batch, mf.At)
-		if err != nil {
-			return empty, false, err
-		}
-	}
 	if !bytes.Equal(prefixBytes, head) {
 		return empty, false, nil
 	}
 	m := metrics.Snapshot{Schema: metrics.Schema, Batch: mf.Batch, At: mf.At, Devices: map[string]metrics.Device{}}
-	for host := range hosts {
+	for host, selected := range hosts {
+		if !selected {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return empty, false, fmt.Errorf("store: read selected metrics: %w", err)
 		}
@@ -195,12 +190,9 @@ func (s *Store) indexedMetrics(ctx context.Context, prefix string, idx metricInd
 		if err != nil || !valid {
 			return empty, false, err
 		}
-		if legacy {
-			d.ID = mf.Index[host].Identity.Normalize().ID
-		}
 		m.Devices[host] = d
 	}
-	return m, true, validateMetrics(m)
+	return m, true, validateMetrics(m, mf, false)
 }
 
 func readMetricRange(f *os.File, host string, row metricRange, size int64) (metrics.Device, bool, error) {

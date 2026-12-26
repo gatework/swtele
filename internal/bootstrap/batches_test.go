@@ -23,6 +23,7 @@ import (
 	"github.com/gatework/swtele/adapter/store"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
+	"github.com/gatework/swtele/locate"
 )
 
 type onlineFixture struct {
@@ -55,7 +56,7 @@ func newOnlineFixture(t *testing.T) onlineFixture {
 	fd := &fakeDialer{offline: map[netip.Addr]bool{}}
 	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: fixtureInventory(t, devices...),
 		raw: raw, snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 1, timeout: time.Minute}
-	app := &workflow.App{Ledgers: st, Decoder: decoder{loc: time.UTC}, Collector: c, Refresher: c, Inventory: c.inv.Inventory, OpenSource: Source}
+	app := &workflow.App{Ledgers: st, StageInputs: func(ctx context.Context) (workflow.InputStage, error) { return st.StageInputs(ctx) }, Decoder: decoder{loc: time.UTC}, Collector: c, Refresher: c, Inventory: c.inv.Inventory, OpenSource: Source}
 	source, err := Source(seedDir(t, time.Now().Add(-48*time.Hour), hosts...))
 	if err != nil {
 		t.Fatal(err)
@@ -68,6 +69,30 @@ func newOnlineFixture(t *testing.T) onlineFixture {
 		t.Fatal(err)
 	}
 	return onlineFixture{app: app, c: c, dial: fd, source: source, parent: v}
+}
+
+func TestBuildReportsPartialCoverage(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	h := f.parent.Ledger.Devices()[0].Identity.Mgmt
+	c, err := f.source.Load(t.Context(), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Outputs = append(c.Outputs, capture.Output{
+		Command: "display arp all", Raw: "display arp all\nunrecognized synthetic row\n<sw>",
+		Prompt: c.Prompt, RecordedAt: c.Outputs[0].RecordedAt,
+	})
+	if err := nsnap.WriteDir(t.Context(), filepath.Join(f.source.Name(), h.String()), c); err != nil {
+		t.Fatal(err)
+	}
+	out, err := f.app.Build(t.Context(), f.source, nil, device.Selector{}, ledger.Manifest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(out.Manifest.Partial, []string{h.String()}) {
+		t.Fatalf("partial hosts = %v, want [%s]", out.Manifest.Partial, h)
+	}
 }
 
 func TestCollectUpdatesOnlySuccessfulTargets(t *testing.T) {
@@ -89,7 +114,7 @@ func TestCollectUpdatesOnlySuccessfulTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	var archived *workflow.View
-	f.app.ArchivePublished = func(_ context.Context, v *workflow.View) error {
+	f.app.ArchivePublished = func(_ context.Context, v *workflow.View, _ []locate.Sighting) error {
 		archived = v
 		return nil
 	}
@@ -124,6 +149,75 @@ func TestCollectUpdatesOnlySuccessfulTargets(t *testing.T) {
 	latest, lerr := f.app.Ledgers.Latest(t.Context())
 	if !errors.Is(err, workflow.ErrNoCaptures) || lerr != nil || latest != v.Manifest.Batch {
 		t.Fatalf("failed round published: %s %v %v", latest, err, lerr)
+	}
+}
+
+type stageFaultStore struct {
+	*store.Store
+	closeErr error
+	closes   int
+}
+
+func (s *stageFaultStore) StageInputs(ctx context.Context) (workflow.InputStage, error) {
+	stage, err := s.Store.StageInputs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return stageCloseFault{stage, s}, nil
+}
+
+type stageCloseFault struct {
+	workflow.InputStage
+	store *stageFaultStore
+}
+
+func (s stageCloseFault) Close() error {
+	s.store.closes++
+	return errors.Join(s.InputStage.Close(), s.store.closeErr)
+}
+
+func TestCollectStageCloseError(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name      string
+		primary   error
+		committed bool
+	}{
+		{"before publication", errors.New("freeze failed"), false},
+		{"after publication", context.Canceled, true},
+		{"cleanup only", nil, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f := newOnlineFixture(t)
+			st := &stageFaultStore{Store: f.app.Ledgers.(*store.Store), closeErr: errors.New("stage close failed")}
+			f.app.Ledgers = st
+			f.app.StageInputs = st.StageInputs
+			if tt.committed {
+				f.app.ArchivePublished = func(context.Context, *workflow.View, []locate.Sighting) error { return tt.primary }
+			} else {
+				f.app.FreezeExternal = func(context.Context, *ledger.Manifest) error { return tt.primary }
+			}
+			cr, ir, err := f.app.Collect(t.Context(), device.Selector{}, nil, workflow.CollectionEvents{})
+			if st.closes != 1 || !errors.Is(err, st.closeErr) || tt.primary != nil && !errors.Is(err, tt.primary) {
+				t.Fatalf("stage closes = %d, error = %v, primary = %v", st.closes, err, tt.primary)
+			}
+			latest, readErr := st.Latest(t.Context())
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			committed, ok := errors.AsType[*workflow.BatchCommittedError](err)
+			if !tt.committed {
+				if ok || ir.Manifest.Batch != "" || cr.View != nil || latest != f.parent.Manifest.Batch {
+					t.Fatalf("failed collection reported a new batch %q, latest %q, error %v", ir.Manifest.Batch, latest, err)
+				}
+				return
+			}
+			if !ok || latest == f.parent.Manifest.Batch || committed.Batch != latest || ir.Manifest.Batch != latest ||
+				cr.View == nil || cr.View.Manifest.Batch != latest {
+				t.Fatalf("lost published batch %q, latest %q, error %v", ir.Manifest.Batch, latest, err)
+			}
+		})
 	}
 }
 
@@ -208,7 +302,7 @@ func TestCPURefreshKeepsAttachmentObservationTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, err := f.app.History.Find(ctx, "192.0.2.10", "")
+	records, err := f.app.History.Records(ctx, "", "192.0.2.10", "")
 	if err != nil || len(records) != 1 || !records[0].Last.Equal(at) || records[0].Batch != v.Manifest.Batch || res.Batch == "" {
 		t.Fatalf("attachment observation %+v, %v", records, err)
 	}

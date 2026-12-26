@@ -11,14 +11,14 @@ import (
 
 // applyNativeBackup keeps raw configuration coverage independent of intent
 // decoding. A failed current read cannot resurrect a previous backup.
-func (a *App) applyNativeBackup(ctx context.Context, d *swtele.Device, n NativeBackup, load func(context.Context, evidence.Digest) (string, error)) bool {
+func (a *App) applyNativeBackup(ctx context.Context, d *swtele.Device, n NativeBackup, load BackupReader) bool {
 	b := n.Backup
 	if b == nil || load == nil || b.At.IsZero() || !b.Digest.Valid() || b.DeviceKey != cache.DeviceKey(d.Identity, d.Identity.Labels["view"]) {
 		d.Observe(swtele.DimConfigBackup, evidence.StatusFailed, evidence.Issue{Code: "config_backup_unavailable"})
 		return true
 	}
-	text, err := load(ctx, b.Digest)
-	if err != nil || evidence.DigestString(text) != b.Digest {
+	text, err := load(ctx, *b)
+	if err != nil || len(text) != b.Bytes || evidence.DigestString(text) != b.Digest {
 		d.Observe(swtele.DimConfigBackup, evidence.StatusFailed, evidence.Issue{Code: "config_backup_unreadable"})
 		return true
 	}

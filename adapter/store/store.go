@@ -12,6 +12,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -172,12 +173,8 @@ func (s *Store) Prune(ctx context.Context, keep int) (int, error) {
 		return 0, err
 	}
 	defer lock.Close()
-	all, err := s.batches()
+	all, latest, err := s.committedBatches(ctx, "")
 	if err != nil {
-		return 0, err
-	}
-	latest, err := s.readLatest(ctx)
-	if err != nil && !errors.Is(err, ErrNoBatch) {
 		return 0, err
 	}
 	n := 0
@@ -212,7 +209,11 @@ func (s *Store) Manifest(ctx context.Context, batch string) (ledger.Manifest, er
 // a few devices costs their files only and pruning either batch leaves
 // the other intact.
 func (s *Store) SaveDerived(ctx context.Context, parent ledger.Manifest, at time.Time, fresh []*swtele.Device, dims []evidence.Dimension) (ledger.Manifest, error) {
-	m := ledger.Manifest{At: at.UTC(), Parent: parent.Batch, Source: parent.Source, Refreshed: &ledger.Refreshed{Dims: dims}}
+	m := ledger.Manifest{
+		At: at.UTC(), Parent: parent.Batch, Source: parent.Source,
+		TrunkLimit: parent.TrunkLimit, ObservationSkew: parent.ObservationSkew,
+		Refreshed: &ledger.Refreshed{Dims: dims},
+	}
 	return s.Publish(ctx, parent.Batch, m, fresh, nil)
 }
 
@@ -289,8 +290,15 @@ func (s *Store) loadBatch(ctx context.Context, batch string, sel *ledger.Selecti
 	devs := make([]*swtele.Device, 0, len(hosts))
 	for _, f := range hosts {
 		d := &swtele.Device{}
-		if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/devices/"+f+".json", deviceLimit, d); err != nil {
+		body, err := s.root.Read(ctx, "ledger/"+batch+"/devices/"+f+".json", deviceLimit)
+		if err != nil {
 			return nil, ledger.Manifest{}, fmt.Errorf("store: %w", err)
+		}
+		if evidence.DigestOf(body) != m.DeviceDigests[f] {
+			return nil, ledger.Manifest{}, fmt.Errorf("store: device digest mismatch in %s/%s", batch, f)
+		}
+		if err := json.Unmarshal(body, d); err != nil {
+			return nil, ledger.Manifest{}, fmt.Errorf("store: decode device in %s/%s: %w", batch, f, err)
 		}
 		if d.Identity.Mgmt.String() != f {
 			return nil, ledger.Manifest{}, fmt.Errorf("store: device identity mismatch in %s/%s", batch, f)
@@ -320,12 +328,12 @@ func (s *Store) readManifest(ctx context.Context, batch string) (ledger.Manifest
 	if m.Schema != swtele.Schema {
 		return m, fmt.Errorf("%w: %s (schema %d)", ledger.ErrRebuildRequired, batch, m.Schema)
 	}
-	if m.Batch != batch || m.Index == nil || len(m.Devices) != len(m.Index) || m.Totals.Devices != len(m.Devices) {
+	if m.Batch != batch || m.Index == nil || len(m.Devices) != len(m.Index) || len(m.DeviceDigests) != len(m.Devices) || m.Totals.Devices != len(m.Devices) {
 		return m, fmt.Errorf("store: invalid device index in %s", batch)
 	}
 	for i, h := range m.Devices {
 		ip, err := netip.ParseAddr(h)
-		if err != nil || m.Index[h].Identity.Mgmt != ip || (i > 0 && m.Devices[i-1] >= h) {
+		if err != nil || !m.DeviceDigests[h].Valid() || m.Index[h].Identity.Mgmt != ip || (i > 0 && m.Devices[i-1] >= h) {
 			return m, fmt.Errorf("store: invalid indexed device %q in %s", h, batch)
 		}
 	}
@@ -340,7 +348,36 @@ func (s *Store) readLatest(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("store: %w", err)
 	}
-	return strings.TrimSpace(string(body)), nil
+	batch := strings.TrimSpace(string(body))
+	if !batchName.MatchString(batch) {
+		return "", errors.New("store: invalid LATEST batch name")
+	}
+	return batch, nil
+}
+
+// committedBatches verifies the commit record under the publication lock.
+// Only the journal's pending batch may have a manifest newer than LATEST.
+// A missing LATEST is valid only before the first successful publication.
+func (s *Store) committedBatches(ctx context.Context, pending string) ([]string, string, error) {
+	latest, err := s.latestOrEmpty(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	all, err := s.batches()
+	if err != nil {
+		return nil, "", err
+	}
+	if len(all) > 0 && all[len(all)-1] == pending && pending != latest {
+		all = all[:len(all)-1]
+	}
+	var head string
+	if len(all) > 0 {
+		head = all[len(all)-1]
+	}
+	if latest != head || pending != "" && latest > pending {
+		return nil, "", errors.New("store: inconsistent LATEST and published batches")
+	}
+	return all, latest, nil
 }
 
 func (s *Store) batches() ([]string, error) {
@@ -350,7 +387,7 @@ func (s *Store) batches() ([]string, error) {
 	}
 	var out []string
 	for _, n := range names {
-		if n == "LATEST" || strings.HasPrefix(n, ".") {
+		if !batchName.MatchString(n) {
 			continue
 		}
 		path, err := s.root.Path("ledger/" + n + "/manifest.json")

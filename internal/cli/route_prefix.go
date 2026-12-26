@@ -171,11 +171,11 @@ func renderPrefixTables(b *deviceRouteOutput, rows []query.RoutePrefixRow, oneDe
 	owners := prefixGatewayOwners(rows)
 	// Keep input order within each group, with a verified gateway's own table
 	// first even when its local VRF differs from the reporting devices' VRFs.
-	isOwner := func(r query.RoutePrefixRow) gatewayUse {
+	gatewayUses := func(r query.RoutePrefixRow) gatewayUse {
 		return owners[prefixRouteScope{r.Mgmt, cmp.Or(r.VRF, "default")}]
 	}
 	priority := func(row query.RoutePrefixRow) int {
-		if len(isOwner(row)) > 0 {
+		if len(gatewayUses(row)) > 0 {
 			return 3
 		}
 		if len(row.Gateways) > 0 {
@@ -190,7 +190,7 @@ func renderPrefixTables(b *deviceRouteOutput, rows []query.RoutePrefixRow, oneDe
 	represented := make(map[string]bool)
 	hidden, hiddenDirect := 0, 0
 	for _, row := range rows {
-		addresses := isOwner(row)
+		addresses := gatewayUses(row)
 		newKind, direct := recordPrefixKinds(represented, row.Covering.Choices)
 		if !oneDevice && len(addresses) == 0 && !newKind {
 			hidden++

@@ -43,7 +43,7 @@ func (a *app) pathCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			r := s.v.TraceLocations(from.traceLocation(), to.traceLocation(), locate.Options{TrunkLimit: s.r.Config.TrunkLimit, MaxSkew: s.v.Manifest.ObservationSkew})
+			r := s.v.TraceLocations(from.traceLocation(), to.traceLocation(), s.v.LocationOptions())
 			return a.printTrace(cmd, &o, s, r, from, to, detail)
 		},
 	}

@@ -18,6 +18,8 @@ import (
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/term"
+
+	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
@@ -71,6 +73,10 @@ func observedMembers(l *ledger.Ledger, m ledger.Manifest, sel device.Selector) m
 			continue
 		}
 		row := out[rc.Device.Mgmt]
+		if row.Device.Mgmt.IsValid() && swtele.ObservationKey(row.Device) != rc.DeviceKey() {
+			// The receipt describes a replacement, not the inherited measurements.
+			row = deviceCollection{Gap: "no_observation"}
+		}
 		row.Device, row.Receipt = rc.Device, rc
 		out[rc.Device.Mgmt] = row
 	}
@@ -193,8 +199,8 @@ func mergeAttempts(known map[netip.Addr]deviceCollection, attempts map[netip.Add
 		if !sel.Match(id) {
 			continue
 		}
-		key := cache.DeviceKey(id, id.Labels["view"])
-		if !row.Device.Mgmt.IsValid() || cache.DeviceKey(row.Device, row.Device.Labels["view"]) != key {
+		key := swtele.ObservationKey(id)
+		if !row.Device.Mgmt.IsValid() || swtele.ObservationKey(row.Device) != key {
 			row = deviceCollection{Device: id, Receipt: cache.Receipt{Device: id, Source: cache.SourceUnavailable}, Gap: "no_observation"}
 		}
 		if st.Receipt == nil || st.Receipt.DeviceKey() == key {

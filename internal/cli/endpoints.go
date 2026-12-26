@@ -18,7 +18,7 @@ import (
 
 type endpointFilters struct {
 	vlan, movesAbove            int
-	subnet, oui, desc           string
+	subnet, oui, desc, port     string
 	newSince, movedSince        string
 	behindUnmanaged, ipConflict bool
 }
@@ -29,6 +29,7 @@ func (f *endpointFilters) add(cmd *cobra.Command) {
 	fl.StringVar(&f.subnet, "subnet", "", flagSubnet)
 	fl.StringVar(&f.oui, "oui", "", flagOUI)
 	fl.StringVar(&f.desc, "desc", "", flagEPDesc)
+	fl.StringVar(&f.port, "port", "", flagPort)
 	fl.BoolVar(&f.behindUnmanaged, "behind-unmanaged", false, flagBehindUnmanaged)
 	fl.StringVar(&f.newSince, "new-since", "", flagNewSince)
 	fl.StringVar(&f.movedSince, "moved-since", "", flagMovedSince)
@@ -98,6 +99,9 @@ func (a *app) endpointsCmd() *cobra.Command {
 			"  swtele endpoints --new-since 1d          # 一天内首次出现的终端\n" +
 			"  swtele endpoints --ip-conflict           # 同一 IP 有多个 MAC",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("port") && swtele.InterfaceKey(f.port) == "" {
+				return invalid("--port 需要指定端口名")
+			}
 			pred, err := f.predicate(cmd)
 			if err != nil {
 				return err
@@ -113,7 +117,7 @@ func (a *app) endpointsCmd() *cobra.Command {
 			if s.runtime && (f.newSince != "" || f.movedSince != "" || cmd.Flags().Changed("moves-above")) {
 				return invalid("终端历史筛选需要已保存的批次，请指定 --batch")
 			}
-			all, err := s.endpointRows(cmd.Context())
+			all, err := s.endpointRows(cmd.Context(), f.port)
 			if err != nil {
 				return err
 			}
@@ -142,13 +146,11 @@ func (a *app) endpointsCmd() *cobra.Command {
 	return cmd
 }
 
-func (s *session) endpointRows(ctx context.Context) ([]query.EndpointRow, error) {
+func (s *session) endpointRows(ctx context.Context, port string) ([]query.EndpointRow, error) {
 	var hist []locate.Record
 	var err error
 	if s.runtime {
-		if s.r.App.History != nil {
-			hist, err = s.r.App.History.All(ctx)
-		}
+		hist, err = s.r.EndpointRecords(ctx, "", "", "")
 	} else {
 		hist, err = s.r.Archive().EndpointRecords(ctx, s.v.Manifest)
 	}
@@ -164,12 +166,27 @@ func (s *session) endpointRows(ctx context.Context) ([]query.EndpointRow, error)
 	if err != nil {
 		return nil, err
 	}
+	all := len(s.devs) == s.v.Ledger.Len()
 	for _, x := range rowsAtBatch {
-		if selectedEndpoint(x, in, len(s.devs) == len(s.v.Ledger.Devices())) {
+		if selectedEndpoint(x, in, all) {
 			seen = append(seen, x)
 		}
 	}
-	return s.q.Endpoints(seen, hist, s.r.OUI), nil
+	rows := s.q.Endpoints(seen, hist, s.r.OUI)
+	if port == "" {
+		return rows, nil
+	}
+	// Retain conflict counts across ports and keep each candidate set intact.
+	// Both device and port constraints must match the same attachment.
+	key := swtele.InterfaceKey(port)
+	return query.Filter(rows, func(row query.EndpointRow) bool {
+		if in[row.Mgmt] && swtele.InterfaceKey(row.Sighting.Port) == key {
+			return true
+		}
+		return slices.ContainsFunc(row.Ports, func(p locate.Port) bool {
+			return in[p.Mgmt] && swtele.InterfaceKey(p.Interface) == key
+		})
+	}), nil
 }
 
 func endpointVendor(r query.EndpointRow) string {

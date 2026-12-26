@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"net/netip"
 	"path/filepath"
@@ -61,7 +60,7 @@ func (round *CollectionRound) Workflow(events *workflow.CollectionEvents) *workf
 	events.RoundInputs = round.deviceInputs
 	app.FreezeExternal = func(_ context.Context, m *ledger.Manifest) error {
 		m.CollectionSources = round.sources
-		m.ObservationSkew = cmp.Or(r.Config.ObservationSkew, 30*time.Minute)
+		r.Config.SetLocationPolicy(m)
 		return stageObservations(m, round.snapshots)
 	}
 	return &app
@@ -349,8 +348,68 @@ type PlannedDevice struct {
 	Status string        `json:"status"`
 }
 
+// CollectionSelector intersects positional arguments and flags against the current inventory.
+// A single selector can be evaluated directly by the collector against its publication parent.
+func (r *Resources) CollectionSelector(
+	ctx context.Context,
+	positional device.Selector,
+	flags device.Selector,
+) (device.Selector, error) {
+	if flags.Empty() {
+		return positional, nil
+	}
+	if positional.Empty() {
+		return flags, nil
+	}
+	targets, _, err := r.collectionTargets(ctx, positional, flags)
+	if err != nil {
+		return device.Selector{}, err
+	}
+	hosts := make([]string, len(targets))
+	for i, d := range targets {
+		hosts[i] = d.Mgmt.String()
+	}
+	return device.ParseSelector(hosts...)
+}
+
+// Filter current inventory members before opening their full device files. Filtering
+// the old inventory first would discard exclusions on aliases and miss renamed devices.
+func (r *Resources) collectionTargets(
+	ctx context.Context,
+	selectors ...device.Selector,
+) ([]device.Device, string, error) {
+	if r.runtime == nil {
+		return nil, "", workflow.ErrNoCollector
+	}
+	var m ledger.Manifest
+	batch, err := r.App.Ledgers.Latest(ctx)
+	if err != nil && !errors.Is(err, ledger.ErrNoBatch) {
+		return nil, "", err
+	}
+	if err == nil {
+		m, err = r.App.Ledgers.Manifest(ctx, batch)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	targets := make([]device.Device, 0)
+	for _, d := range r.runtime.inv.all {
+		var old *swtele.Device
+		if e, ok := m.Index[d.Mgmt.String()]; ok {
+			old = e.SelectionDevice()
+		}
+		if !slices.ContainsFunc(selectors, func(sel device.Selector) bool { return !old.Matches(sel, d) }) {
+			targets = append(targets, d.Clone())
+		}
+	}
+	if len(targets) == 0 {
+		return nil, "", errors.New("清单中没有匹配的设备")
+	}
+	return targets, m.Batch, ctx.Err()
+}
+
 // PlanCollection resolves native reads and configured source memberships without opening a device.
-func (r *Resources) PlanCollection(ctx context.Context, sel device.Selector) (CollectionPlan, error) {
+func (r *Resources) PlanCollection(ctx context.Context, selectors ...device.Selector) (CollectionPlan, error) {
 	plan := CollectionPlan{Devices: []PlannedDevice{}, Sources: []ledger.CollectionSource{}}
 	if r.syncsInventory() && (r.runtime == nil || len(r.runtime.inv.all) == 0) {
 		plan.Sources = append(plan.Sources, ledger.CollectionSource{Name: "netdisco", Kind: "inventory", Status: "planned", Reason: "inventory_sync"})
@@ -361,19 +420,20 @@ func (r *Resources) PlanCollection(ctx context.Context, sel device.Selector) (Co
 		plan.Sources = appendUnconfigured(plan.Sources, sources)
 		return plan, ctx.Err()
 	}
-	if r.runtime == nil {
-		return plan, workflow.ErrNoCollector
-	}
-	previous, _, err := r.App.Ledgers.LoadSelected(ctx, "", ledger.Selection{Selectors: []device.Selector{sel}})
-	if err != nil && !errors.Is(err, ledger.ErrNoBatch) {
-		return plan, err
-	}
-	targets, err := r.runtime.Targets(sel, previous)
+	targets, batch, err := r.collectionTargets(ctx, selectors...)
 	if err != nil {
 		return plan, err
 	}
-	if len(targets) == 0 {
-		return plan, fmt.Errorf("清单中没有匹配的设备")
+	var previous *ledger.Ledger
+	if batch != "" {
+		hosts := make(map[string]bool, len(targets))
+		for _, d := range targets {
+			hosts[d.Mgmt.String()] = true
+		}
+		previous, _, err = r.App.Ledgers.LoadSelected(ctx, batch, ledger.Selection{Hosts: hosts})
+		if err != nil {
+			return plan, err
+		}
 	}
 	for _, d := range targets {
 		var old *swtele.Device

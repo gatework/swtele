@@ -5,16 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-
 	"slices"
-	"time"
 
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
-
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/locate"
@@ -34,7 +31,8 @@ func (a *App) latest(ctx context.Context) (string, error) {
 
 // Collect replaces the devices with usable answers in this round. Other
 // devices of the latest batch remain available for fleet-wide analysis.
-func (a *App) Collect(ctx context.Context, selection device.Selector, cfg Configs, events CollectionEvents) (CollectResult, ImportResult, error) {
+// A BatchCommittedError identifies a published batch even if cleanup fails.
+func (a *App) Collect(ctx context.Context, selection device.Selector, cfg Configs, events CollectionEvents) (cr CollectResult, result ImportResult, err error) {
 	if a.Collector == nil {
 		return CollectResult{}, ImportResult{}, ErrNoCollector
 	}
@@ -52,19 +50,17 @@ func (a *App) Collect(ctx context.Context, selection device.Selector, cfg Config
 		previous, m.Source = parent.Ledger, parent.Manifest.Source
 	}
 	publication := collectionBatch{app: a, previous: previous, cfg: cfg}
-	if stages, ok := a.Ledgers.(interface {
-		StageInputs(ctx context.Context) (InputStage, error)
-	}); ok {
-		publication.stage, err = stages.StageInputs(ctx)
+	if a.StageInputs != nil {
+		publication.stage, err = a.StageInputs(ctx)
 		if err != nil {
 			return CollectResult{}, ImportResult{}, err
 		}
-		defer publication.stage.Close()
+		defer func() { err = publication.closeStage(result.Manifest.Batch, err) }()
 	}
-	events.Consume = func(c capture.Capture, rc *cache.Receipt, n NativeBackup, load func(context.Context, evidence.Digest) (string, error)) error {
+	events.Consume = func(c capture.Capture, rc *cache.Receipt, n NativeBackup, load BackupReader) error {
 		return publication.consume(ctx, c, rc, &n, load)
 	}
-	cr, err := a.Collector.Collect(ctx, selection, previous, events)
+	cr, err = a.Collector.Collect(ctx, selection, previous, events)
 	if err != nil {
 		return cr, ImportResult{}, fmt.Errorf("workflow: %w", err)
 	}
@@ -114,6 +110,23 @@ type collectionBatch struct {
 	inputs   []capture.Capture
 }
 
+// publishWith marks post-commit failures. Mark a cleanup-only failure too
+// so callers can distinguish a published batch from an unsuccessful attempt.
+func (p *collectionBatch) closeStage(batch string, cause error) error {
+	err := p.stage.Close()
+	if err == nil {
+		return cause
+	}
+	err = fmt.Errorf("workflow: close input stage: %w", err)
+	if cause != nil {
+		return errors.Join(cause, err)
+	}
+	if batch != "" {
+		return &BatchCommittedError{Batch: batch, Err: err}
+	}
+	return err
+}
+
 func (p *collectionBatch) consumeRemaining(ctx context.Context, cr *CollectResult) error {
 	rcByHost := receiptIndex(cr.Receipts)
 	for _, fresh := range cr.Captures {
@@ -128,7 +141,7 @@ func (p *collectionBatch) consumeRemaining(ctx context.Context, cr *CollectResul
 	return nil
 }
 
-func (p *collectionBatch) consume(ctx context.Context, fresh capture.Capture, rc *cache.Receipt, native *NativeBackup, load func(context.Context, evidence.Digest) (string, error)) error {
+func (p *collectionBatch) consume(ctx context.Context, fresh capture.Capture, rc *cache.Receipt, native *NativeBackup, load BackupReader) error {
 	c := onlineInput(capture.Capture{}, fresh)
 	var old *swtele.Device
 	if p.previous != nil {
@@ -144,6 +157,9 @@ func (p *collectionBatch) consume(ctx context.Context, fresh capture.Capture, rc
 		}
 	}
 	r := p.app.decodeCapture(ctx, c, inputConfig, identity)
+	if r.err == nil && !admitsCapture(rc, r.dev) {
+		r.err = ErrNoCaptures
+	}
 	if native != nil && r.err == nil {
 		r.partial = p.app.applyNativeBackup(ctx, r.dev, *native, load) || r.partial
 	}
@@ -199,7 +215,6 @@ func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, r
 func (a *App) publishWith(ctx context.Context, expected string, m ledger.Manifest, results []decoded, parent *View, write func(context.Context, string, ledger.Manifest, []*swtele.Device) (ledger.Manifest, error)) (publishedBatch, error) {
 	out := publishedBatch{ImportResult: ImportResult{Failed: m.Failed, Unsupported: m.Unsupported}}
 	devs := make([]*swtele.Device, 0, len(results))
-	macTimes := map[string]time.Time{}
 	m.Inputs = make(map[string]evidence.Digest, len(results))
 	for _, r := range results {
 		host := r.host.String()
@@ -211,11 +226,6 @@ func (a *App) publishWith(ctx context.Context, expected string, m ledger.Manifes
 		default:
 			devs = append(devs, r.dev)
 			m.Inputs[host] = r.input
-			if !r.macAt.IsZero() && r.dev.Coverage.Complete(swtele.DimMAC) {
-				if at := r.dev.Collected[swtele.DimMAC]; !at.IsZero() {
-					macTimes[host] = at
-				}
-			}
 			if r.dev.Config != nil {
 				out.Configured++
 			}
@@ -250,11 +260,8 @@ func (a *App) publishWith(ctx context.Context, expected string, m ledger.Manifes
 	if published.Refreshed != nil || a.History != nil || a.ArchivePublished != nil {
 		out.view = publishedView(published, parent, devs)
 	}
-	if err == nil && a.ArchivePublished != nil {
-		err = a.ArchivePublished(ctx, out.view.WithPrevious(parent))
-	}
-	if err == nil && a.History != nil {
-		err = a.record(ctx, &out, macTimes)
+	if err == nil {
+		err = a.projectPublished(ctx, &out, parent)
 	}
 	if err == nil {
 		_, err = a.prune(ctx)
@@ -263,6 +270,44 @@ func (a *App) publishWith(ctx context.Context, expected string, m ledger.Manifes
 		return out, &BatchCommittedError{Batch: published.Batch, Err: err}
 	}
 	return out, nil
+}
+
+// Both projections consume the same scoped evidence, including ambiguous
+// observations that interrupt a sequence of verified endpoint moves.
+func (a *App) projectPublished(ctx context.Context, out *publishedBatch, parent *View) error {
+	if a.ArchivePublished == nil && a.History == nil {
+		return nil
+	}
+	var rows []locate.Sighting
+	var err error
+	if a.ProjectEndpoints != nil {
+		rows, err = a.ProjectEndpoints(ctx, out.view)
+		if err != nil {
+			return fmt.Errorf("workflow: project endpoints: %w", err)
+		}
+	} else {
+		round := out.Manifest.Round()
+		for _, x := range out.view.Sightings(out.view.LocationOptions()) {
+			d := out.view.Ledger.Device(x.Mgmt)
+			if d != nil && round.Status(d, swtele.DimMAC).Complete() && !x.ObservedAt.IsZero() {
+				rows = append(rows, x)
+			}
+		}
+	}
+	if a.ArchivePublished != nil {
+		err = a.ArchivePublished(ctx, out.view.WithPrevious(parent), rows)
+	}
+	if a.History != nil {
+		for _, s := range rows {
+			if s.Confidence == locate.Exact || s.Confidence == locate.Shared {
+				out.Endpoints++
+			}
+		}
+		var recordErr error
+		out.Moves, recordErr = a.History.Record(ctx, out.Manifest, rows, a.Keep)
+		err = errors.Join(err, recordErr)
+	}
+	return err
 }
 
 func (a *App) loadPublicationBase(ctx context.Context, batch string) (*View, error) {
@@ -320,26 +365,6 @@ func publishedView(m ledger.Manifest, parent *View, devs []*swtele.Device) *View
 	}
 	l := ledger.New(m.Batch, m.At, devs)
 	return &View{Manifest: m, Ledger: l, Graph: topology.Build(l), latestAtOpen: m.Batch}
-}
-
-func (a *App) record(ctx context.Context, out *publishedBatch, macTimes map[string]time.Time) error {
-	m := out.Manifest
-	var seen []locate.Sighting
-	if len(macTimes) > 0 {
-		for _, x := range out.view.Sightings(locate.Options{}) {
-			if at, ok := macTimes[x.Mgmt]; ok {
-				x.ObservedAt = at
-				seen = append(seen, x)
-			}
-		}
-	}
-	out.Endpoints = len(seen)
-	var err error
-	out.Moves, err = a.History.Record(ctx, m.Batch, m.At, seen, a.Keep)
-	if err != nil {
-		return fmt.Errorf("workflow: %w", err)
-	}
-	return nil
 }
 
 // observed tests only the dimensions supplied by this round's replies.

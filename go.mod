@@ -6,8 +6,9 @@ require (
 	github.com/gatework/expect v0.7.0
 	github.com/gatework/fabric v0.21.0
 	github.com/gatework/net-connector v0.21.0
-	github.com/gatework/netops v0.23.0
+	github.com/gatework/netops v0.25.0
 	github.com/gatework/wireless v0.16.0
+	github.com/gofrs/flock v0.13.2
 	github.com/spf13/cobra v1.10.2
 	modernc.org/sqlite v1.62.0
 )
@@ -21,7 +22,6 @@ require (
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/gobwas/glob v1.1.0 // indirect
-	github.com/gofrs/flock v0.13.2
 	github.com/google/renameio/v2 v2.0.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect

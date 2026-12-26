@@ -154,12 +154,24 @@ func IRFSplit() Device {
 	}
 }
 
+// BackupTime returns the verified native backup time or the imported configuration time.
+// Some platforms provide raw backups without an intent decoder.
+func BackupTime(d *swtele.Device) time.Time {
+	if b := d.Backup; b != nil && d.Coverage.Complete(swtele.DimConfigBackup) {
+		return b.At
+	}
+	if d.Config != nil {
+		return d.Config.At
+	}
+	return time.Time{}
+}
+
 // StaleConfig matches devices whose configuration backup is older than
 // age at the observation, or missing.
 func StaleConfig(age time.Duration) Device {
 	return func(r DeviceRow) bool {
-		c := r.Device.Config
-		return c == nil || r.Device.Observed.Sub(c.At) > age
+		at := BackupTime(r.Device)
+		return at.IsZero() || r.Device.Observed.Sub(at) > age
 	}
 }
 

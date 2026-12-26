@@ -23,6 +23,7 @@ import (
 	nsnap "github.com/gatework/netops/store/snapshot"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/ledger"
 
 	"github.com/gatework/swtele/internal/cli"
@@ -403,5 +404,23 @@ func TestSoftwareDetailOfflineCacheMiss(t *testing.T) {
 	doc := runDocument(t, home, 1, "assets", "software", "--detail", "--offline")
 	if err := json.Unmarshal(doc.Result, &rows); err != nil || len(rows) != 1 || rows[0].Coverage != "not_requested" || rows[0].Version != "" || string(rows[0].Uptime) != "null" {
 		t.Fatalf("empty offline cache: %+v, %v", rows, err)
+	}
+}
+
+func TestBackfillNeedsOnlyPublishedEvidence(t *testing.T) {
+	t.Parallel()
+	home, snapshots := t.TempDir(), t.TempDir()
+	dir := writeEnvironment(t, home, "devices:\n  - {id: leaf, platform: h3c, mgmt: 192.0.2.1}\n")
+	versionSnapshot(t, snapshots, "192.0.2.1", "SYNTHETIC", time.Now().UTC().Add(-time.Minute))
+	id := importSnapshot(t, home, snapshots, "")
+	runDocument(t, home, 0, "ledger", "build", "--snapshot", id, "--offline")
+	// The named environment also references an unavailable credential file.
+	if err := os.Remove(filepath.Join(dir, "devices.yml")); err != nil {
+		t.Fatal(err)
+	}
+	doc := runDocument(t, home, 0, "ledger", "backfill")
+	var result history.BackfillResult
+	if err := json.Unmarshal(doc.Result, &result); err != nil || result.Indexed != 0 || result.Skipped != 1 {
+		t.Fatalf("backfill: %+v: %v", result, err)
 	}
 }

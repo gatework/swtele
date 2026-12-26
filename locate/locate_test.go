@@ -219,3 +219,14 @@ func TestAccessPeerIdentity(t *testing.T) {
 		t.Fatalf("several neighbors on one port: %+v", got)
 	}
 }
+
+func TestPartialFDBCannotVerifyEdge(t *testing.T) {
+	t.Parallel()
+	l := fleet()
+	d := l.Device("access")
+	d.Coverage = d.Coverage.With(swtele.DimMAC, evidence.StatusPartial)
+	p := locate.New(l, topology.Build(l), locate.Options{}).Locate("192.0.2.10")
+	if p.Confidence != locate.Candidate || len(p.Access) != 0 || len(p.Candidates) != 1 {
+		t.Fatal(p)
+	}
+}

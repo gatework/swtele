@@ -89,9 +89,15 @@ func Read(ctx context.Context, root string, query func(*sql.DB) error) error {
 		read = environment.ReadSQLite
 	}
 	for attempt := range 3 {
-		err := read(ctx, path, query)
+		// Only an absent database means "no history". The query may itself
+		// read a required pending ledger that disappeared during rotation.
+		opened := false
+		err := read(ctx, path, func(db *sql.DB) error {
+			opened = true
+			return query(db)
+		})
 		switch {
-		case errors.Is(err, fs.ErrNotExist):
+		case !opened && errors.Is(err, fs.ErrNotExist):
 			if attempt == 0 {
 				return nil
 			}

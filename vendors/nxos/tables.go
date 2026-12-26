@@ -4,7 +4,6 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/gatework/netops/parse"
 
@@ -102,7 +101,7 @@ func decodeErrDisabled(doc *clidoc.Doc, st *state) {
 				continue
 			}
 			i := port(st, cells[0])
-			i.Oper, i.DownCause = swtele.StateDown, swtele.CauseErrDisabled
+			clidoc.CiscoPortStatus(i, "err-disabled")
 		default:
 			continue
 		}
@@ -375,49 +374,6 @@ func decodeBGPSection(doc *clidoc.Doc, st *state, lines []parse.Line) {
 			doc.Issue(clidoc.IssueMismatch, &lines[0])
 		}
 	}
-}
-
-var (
-	arpLegend = regexp.MustCompile(`^(?:Flags:|\s+[*+#D] - |\s+(?:CP|PS|RO) - |IP ARP Table|Total number of entries)`)
-	arpHead   = regexp.MustCompile(`^Address\s+Age\s+MAC Address\s+Interface`)
-	arpRow    = regexp.MustCompile(`^(\d+\.\d+\.\d+\.\d+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$`)
-)
-
-func decodeARP(doc *clidoc.Doc, st *state) {
-	for _, l := range doc.Lines {
-		text := l.Text
-		switch {
-		case blank(text), arpLegend.MatchString(text), arpHead.MatchString(text):
-		case arpRow.MatchString(text):
-			m := arpRow.FindStringSubmatch(text)
-			e := swtele.ARPEntry{Interface: longName(m[4]), Kind: strings.TrimSpace(m[5])}
-			e.IP, _ = netip.ParseAddr(m[1])
-			if mac, err := swtele.ParseMAC(m[3]); err == nil {
-				e.MAC = mac
-			} else {
-				e.Incomplete = true
-			}
-			e.Age = arpAge(m[2])
-			if id, ok := strings.CutPrefix(e.Interface, "Vlan"); ok {
-				e.VLAN = clidoc.Int(id).Or(0)
-			}
-			st.dev.L3.ARP = append(st.dev.L3.ARP, e)
-		default:
-			continue
-		}
-		doc.Mark(l)
-	}
-}
-
-// arpAge parses "00:02:50" or the fractional seconds some releases print.
-func arpAge(s string) swtele.Opt[time.Duration] {
-	if strings.Contains(s, ":") {
-		return clidoc.Duration(s)
-	}
-	if f := clidoc.Float(s); f.OK {
-		return swtele.Some(time.Duration(f.V * float64(time.Second)))
-	}
-	return swtele.Opt[time.Duration]{}
 }
 
 var (

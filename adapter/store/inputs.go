@@ -15,6 +15,7 @@ import (
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/store/disk"
 	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/swtele/ledger"
 )
 
 // Changed hosts occupy three temporary directories under raw. Until LATEST
@@ -166,19 +167,31 @@ func (s *Store) recoverInputsLocked(ctx context.Context) error {
 	if !batchName.MatchString(batch) {
 		return errors.New("store: invalid input transaction record")
 	}
-	latest, err := s.latestOrEmpty(ctx)
+	_, latest, err := s.committedBatches(ctx, batch)
 	if err != nil {
 		return err
 	}
-	if latest != batch {
-		cache, err := snapshot.Open(filepath.Dir(tx))
+	hadInput, err := rollbackPlan(tx)
+	if err != nil {
+		return err
+	}
+	cache, err := snapshot.Open(filepath.Dir(tx))
+	if err != nil {
+		return err
+	}
+	if latest == batch {
+		// A durable pointer alone is insufficient evidence for discarding
+		// the last backup after an interrupted publication.
+		m, err := s.readManifest(ctx, batch)
 		if err != nil {
+			return fmt.Errorf("store: verify committed manifest: %w", err)
+		}
+		if err := verifyInstalled(ctx, cache, hadInput, m); err != nil {
 			return err
 		}
-		for _, area := range []string{"old", "absent"} {
-			if err := restoreHosts(ctx, cache, tx, area); err != nil {
-				return err
-			}
+	} else {
+		if err := restoreHosts(ctx, cache, tx, hadInput); err != nil {
+			return err
 		}
 		if err := s.root.Remove("ledger/" + batch); err != nil {
 			return err
@@ -190,24 +203,66 @@ func (s *Store) recoverInputsLocked(ctx context.Context) error {
 	return s.clearInputs()
 }
 
-func restoreHosts(ctx context.Context, cache *snapshot.Store, tx, area string) error {
-	dir := filepath.Join(tx, area)
-	hosts, err := os.ReadDir(dir)
-	if err != nil {
-		return fmt.Errorf("enumerate previous inputs: %w", err)
-	}
-	for _, entry := range hosts {
-		h, err := netip.ParseAddr(entry.Name())
-		if err != nil || h.Unmap().String() != entry.Name() {
-			return errors.New("store: invalid pending input host")
+// Verify the entire rollback plan before removing a single live generation.
+// Each host has either a saved directory or an empty absence marker.
+func rollbackPlan(tx string) (map[netip.Addr]bool, error) {
+	hadInput := map[netip.Addr]bool{}
+	for _, area := range []string{"old", "absent"} {
+		entries, err := os.ReadDir(filepath.Join(tx, area))
+		if err != nil {
+			return nil, fmt.Errorf("enumerate previous inputs: %w", err)
 		}
-		live := filepath.Join(cache.Root(), entry.Name())
-		err = withHost(ctx, cache, h, func() error {
+		for _, e := range entries {
+			h, err := netip.ParseAddr(e.Name())
+			_, duplicate := hadInput[h]
+			if err != nil || h.Zone() != "" || h.Unmap().String() != e.Name() || duplicate {
+				return nil, errors.New("store: invalid or conflicting pending input host")
+			}
+			old := area == "old"
+			info, err := e.Info()
+			if err != nil {
+				return nil, fmt.Errorf("inspect pending input: %w", err)
+			}
+			if old && !info.IsDir() || !old && (!info.Mode().IsRegular() || info.Size() != 0) {
+				return nil, errors.New("store: invalid pending input generation")
+			}
+			hadInput[h] = old
+		}
+	}
+	return hadInput, nil
+}
+
+func verifyInstalled(ctx context.Context, cache *snapshot.Store, hosts map[netip.Addr]bool, m ledger.Manifest) error {
+	for host := range hosts {
+		if c, ok, err := cache.Load(ctx, host); err != nil {
+			return fmt.Errorf("store: verify committed input %s: %w", host, err)
+		} else if !ok {
+			return fmt.Errorf("store: missing committed input %s", host)
+		} else if !ledger.MatchesInput(c, m.Inputs[host.String()]) {
+			return fmt.Errorf("store: input does not match committed batch for %s", host)
+		}
+	}
+	return nil
+}
+
+func restoreHosts(ctx context.Context, cache *snapshot.Store, tx string, hadInput map[netip.Addr]bool) error {
+	// Check all previous generations before replacing any live directory.
+	for h, old := range hadInput {
+		if !old {
+			continue
+		}
+		if _, err := snapshot.ReadDir(ctx, filepath.Join(tx, "old", h.String())); err != nil {
+			return fmt.Errorf("store: verify rollback input %s: %w", h, err)
+		}
+	}
+	for h, old := range hadInput {
+		live := filepath.Join(cache.Root(), h.String())
+		err := withHost(ctx, cache, h, func() error {
 			if err := os.RemoveAll(live); err != nil {
 				return fmt.Errorf("discard unpublished input: %w", err)
 			}
-			if area == "old" {
-				return moveInput(filepath.Join(dir, entry.Name()), live)
+			if old {
+				return moveInput(filepath.Join(tx, "old", h.String()), live)
 			}
 			return disk.SyncDir(cache.Root())
 		})
@@ -219,6 +274,10 @@ func restoreHosts(ctx context.Context, cache *snapshot.Store, tx, area string) e
 }
 
 func (s *Store) removeEmptyAllocations(ctx context.Context) error {
+	_, latest, err := s.committedBatches(ctx, "")
+	if err != nil {
+		return err
+	}
 	root := filepath.Join(s.Root(), "ledger")
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -228,7 +287,7 @@ func (s *Store) removeEmptyAllocations(ctx context.Context) error {
 		return fmt.Errorf("inspect ledger allocations: %w", err)
 	}
 	for _, e := range entries {
-		if !e.IsDir() || !batchName.MatchString(e.Name()) {
+		if !e.IsDir() || !batchName.MatchString(e.Name()) || e.Name() <= latest {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -239,10 +298,11 @@ func (s *Store) removeEmptyAllocations(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("inspect batch allocation: %w", err)
 		}
-		if len(children) == 0 {
-			if err := os.Remove(dir); err != nil {
-				return fmt.Errorf("remove empty allocation: %w", err)
-			}
+		if len(children) != 0 {
+			return errors.New("store: nonempty unpublished batch without a transaction marker")
+		}
+		if err := os.Remove(dir); err != nil {
+			return fmt.Errorf("remove empty allocation: %w", err)
 		}
 	}
 	return disk.SyncDir(root)

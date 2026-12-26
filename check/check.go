@@ -17,6 +17,18 @@ import (
 	"github.com/gatework/swtele/topology"
 )
 
+// DimRoutingPeers is satisfied by a complete OSPF or BGP observation.
+// Each finding still requires complete coverage of its own protocol.
+const DimRoutingPeers evidence.Dimension = "routing_peers"
+
+// Coverage derives the rule inputs for Catalog from device or receipt coverage.
+func Coverage(c evidence.Coverage) evidence.Coverage {
+	if c.Complete(swtele.DimOSPF) || c.Complete(swtele.DimBGP) {
+		return c.With(DimRoutingPeers, evidence.StatusComplete)
+	}
+	return c
+}
+
 // Target is what a rule evaluates: one device, the fleet around it, and
 // the same device in the previous batch (nil when there is none).
 type Target struct {

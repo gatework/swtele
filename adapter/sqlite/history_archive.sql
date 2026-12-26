@@ -1,8 +1,8 @@
 CREATE TABLE IF NOT EXISTS history_schema (version INTEGER PRIMARY KEY);
-INSERT OR IGNORE INTO history_schema VALUES (5);
+INSERT OR IGNORE INTO history_schema VALUES (6);
 CREATE TABLE IF NOT EXISTS hist_batch (
   batch TEXT PRIMARY KEY, at INTEGER NOT NULL, detail INTEGER NOT NULL,
-  manifest BLOB, receipts BLOB
+  manifest BLOB, receipts BLOB, digest TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS hist_batch_at ON hist_batch(at,batch);
 CREATE TABLE IF NOT EXISTS hist_device (id TEXT PRIMARY KEY, model BLOB NOT NULL);
@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS hist_port (
   source TEXT NOT NULL REFERENCES hist_table ON DELETE CASCADE, port_key TEXT NOT NULL, n INTEGER NOT NULL,
   PRIMARY KEY(source,port_key)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS hist_identity (id TEXT PRIMARY KEY, identity BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS hist_identity (id TEXT PRIMARY KEY, device_id TEXT NOT NULL, identity BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS hist_sample (
   metric TEXT NOT NULL, host TEXT NOT NULL, generation TEXT NOT NULL, port_key TEXT NOT NULL, sampled INTEGER NOT NULL,
   batch TEXT NOT NULL, name TEXT NOT NULL, port TEXT NOT NULL, value TEXT NOT NULL, identity TEXT NOT NULL REFERENCES hist_identity,

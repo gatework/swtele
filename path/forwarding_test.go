@@ -182,9 +182,30 @@ func TestTraceRequiresBothEndpointSamplesInOneWindow(t *testing.T) {
 		end.Access[0].ObservedAt = l.At
 		end.Access[0].RoleObservedAt = l.At
 	}
+	for _, d := range l.Devices() {
+		for _, dim := range []evidence.Dimension{swtele.DimSTP, swtele.DimInterfaces, swtele.DimNeighbors} {
+			d.Observe(dim, evidence.StatusComplete)
+			d.Collect(dim, l.At)
+		}
+	}
 	tr := path.New(l, g, locate.New(l, g, locate.Options{MaxSkew: time.Minute}))
 	if r := tr.TraceLocations(a, b); r.Status != path.Found {
 		t.Fatalf("fresh physical path: %s", r.Reason)
+	}
+	core := l.Device("core")
+	for _, dim := range []evidence.Dimension{swtele.DimInterfaces, swtele.DimSTP, swtele.DimNeighbors} {
+		for _, at := range []time.Time{{}, l.At.Add(-2 * time.Hour)} {
+			core.Collected[dim] = at
+			if r := tr.TraceLocations(a, b); r.Status != path.Partial {
+				t.Errorf("accepted %s evidence at %v", dim, at)
+			}
+		}
+		core.Collected[dim] = l.At
+		core.Coverage = core.Coverage.With(dim, evidence.StatusPartial)
+		if r := tr.TraceLocations(a, b); r.Status != path.Partial {
+			t.Errorf("accepted partial %s", dim)
+		}
+		core.Coverage = core.Coverage.With(dim, evidence.StatusComplete)
 	}
 	b.Access[0].ObservedAt = b.Access[0].ObservedAt.Add(2 * time.Hour)
 	b.Access[0].RoleObservedAt = b.Access[0].ObservedAt
