@@ -1,19 +1,16 @@
 module github.com/gatework/swtele
 
-go 1.26.0
+go 1.27.0
 
 require (
-	github.com/gatework/fabric v0.26.1
-	github.com/gatework/net-connector v0.27.0
-	github.com/gatework/netops v1.2.1
-	github.com/gatework/wireless v0.20.1
+	github.com/gatework/fabric v0.27.0
+	github.com/gatework/net-connector v0.28.0
+	github.com/gatework/netops v1.3.0
+	github.com/gatework/netparse v0.3.0
+	github.com/gatework/wireless v0.21.0
+	github.com/gofrs/flock v0.13.2
 	github.com/spf13/cobra v1.10.2
 	modernc.org/sqlite v1.62.0
-)
-
-require (
-	github.com/gatework/expect v0.10.2 // indirect
-	github.com/google/jsonschema-go v0.4.3 // indirect
 )
 
 require (
@@ -21,9 +18,9 @@ require (
 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
-	github.com/gatework/netparse v0.2.0
+	github.com/gatework/expect v0.11.0 // indirect
 	github.com/gobwas/glob v1.1.0 // indirect
-	github.com/gofrs/flock v0.13.2
+	github.com/google/jsonschema-go v0.4.3 // indirect
 	github.com/google/renameio/v2 v2.0.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect

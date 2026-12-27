@@ -46,7 +46,7 @@ func BenchmarkFleet(b *testing.B) {
 	ev := overlay.Evidence{Device: devices[0].Identity.Mgmt, Status: evidence.StatusComplete, At: at}
 	snap := overlay.Snapshot{Kind: overlay.Wireless, Origin: "controller", APs: []overlay.AccessPoint{{Name: "ap", IP: ap, Evidence: ev}}}
 	for i := range 64 {
-		snap.Bindings = append(snap.Bindings, overlay.Binding{Evidence: ev, Scope: overlay.Scope{Origin: snap.Origin}, MAC: fmt.Sprintf("02:00:00:00:01:%02x", i), IP: netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)}), AP: "ap"})
+		snap.Bindings = append(snap.Bindings, overlay.Binding{Evidence: ev, Origin: snap.Origin, MAC: fmt.Sprintf("02:00:00:00:01:%02x", i), IP: netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)}), AP: "ap"})
 	}
 	b.Run("Ledger", func(b *testing.B) {
 		for b.Loop() {
@@ -88,7 +88,7 @@ func TestExternalHistoryKeepsScopesAndConflicts(t *testing.T) {
 	at := time.Unix(1, 0)
 	ip := netip.MustParseAddr("192.0.2.1")
 	binding := func(origin, vrf string, vni int) overlay.Binding {
-		return overlay.Binding{Scope: overlay.Scope{Origin: origin, VRF: vrf, VLAN: 10, VNI: vni}, Evidence: overlay.Evidence{At: at, Status: evidence.StatusComplete}, IP: ip, MAC: "02:00:00:00:00:01", AP: "ap"}
+		return overlay.Binding{Origin: origin, VRF: vrf, VLAN: 10, VNI: vni, At: at, Status: evidence.StatusComplete, IP: ip, MAC: "02:00:00:00:00:01", AP: "ap"}
 	}
 	snaps := []overlay.Snapshot{{Kind: overlay.Wireless, Origin: "one", Bindings: []overlay.Binding{binding("one", "blue", 100), binding("one", "red", 200)}}, {Kind: overlay.Wireless, Origin: "two", Bindings: []overlay.Binding{binding("two", "blue", 300)}}}
 	l := ledger.New("", at, nil)

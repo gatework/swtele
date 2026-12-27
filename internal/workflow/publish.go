@@ -213,7 +213,7 @@ func (a *App) publish(ctx context.Context, expected string, m ledger.Manifest, r
 }
 
 func (a *App) publishWith(ctx context.Context, expected string, m ledger.Manifest, results []decoded, parent *View, write func(context.Context, string, ledger.Manifest, []*swtele.Device) (ledger.Manifest, error)) (publishedBatch, error) {
-	out := publishedBatch{ImportResult: ImportResult{Failed: m.Failed, Unsupported: m.Unsupported}}
+	out := publishedBatch{Failed: m.Failed, Unsupported: m.Unsupported}
 	devs := make([]*swtele.Device, 0, len(results))
 	m.Inputs = make(map[string]evidence.Digest, len(results))
 	for _, r := range results {

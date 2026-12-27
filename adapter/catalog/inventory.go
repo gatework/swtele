@@ -397,7 +397,7 @@ func (s *Store) EditDevice(ctx context.Context, action string, addr netip.Addr, 
 		if action == "add" {
 			source = "manual"
 		}
-		r := record{source: source, Device: device.Device{Mgmt: addr}}
+		r := record{source: source, Mgmt: addr}
 		if i := slices.IndexFunc(all, func(row record) bool { return (row.source == "manual" || row.source == "override") && row.Mgmt == addr }); i >= 0 {
 			r = all[i]
 		}

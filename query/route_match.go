@@ -66,7 +66,7 @@ func (c Context) MatchRoutes(devices []*swtele.Device, ip netip.Addr, vrf string
 	scopes := make(map[string]*routeFocus)
 	scope := func(name string) *routeFocus {
 		if scopes[name] == nil {
-			scopes[name] = &routeFocus{RouteScopeMatch: RouteScopeMatch{VRF: name}}
+			scopes[name] = &routeFocus{VRF: name}
 		}
 		return scopes[name]
 	}

@@ -65,7 +65,7 @@ type accessView struct {
 func (v *accessView) resolve(ctx context.Context, q string) (located, error) {
 	f := v.options
 	addr, _ := netip.ParseAddr(q)
-	answer := located{Location: locate.Location{Query: q, IP: addr.Unmap(), Confidence: locate.Unknown}, Level: "unknown"}
+	answer := located{Query: q, IP: addr.Unmap(), Confidence: locate.Unknown, Level: "unknown"}
 	answer.bindNetwork(v.manual, f)
 	if f.scope != "" && len(answer.Networks) != 1 {
 		return answer, nil
