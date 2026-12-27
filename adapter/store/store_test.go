@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
@@ -116,6 +116,7 @@ func TestMetricsRebuildFromOwningBatch(t *testing.T) {
 	d.Observed = at.Add(time.Hour)
 	d.Collect(swtele.DimCPU, d.Observed)
 	d.Collect(swtele.DimCounters, at)
+	d.Observe(swtele.DimCounters, evidence.StatusComplete)
 	child, err := s.SaveDerived(t.Context(), parent, d.Observed, []*swtele.Device{d}, []evidence.Dimension{swtele.DimCPU})
 	if err != nil {
 		t.Fatal(err)

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // Header is one spelling of a table header: the labels, left to right.

@@ -12,8 +12,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/delta"
 	"github.com/gatework/swtele/ledger"
@@ -50,10 +50,12 @@ type App struct {
 	StageInputs func(context.Context) (InputStage, error)
 	// ManagedAddresses distinguishes retired inventory members from standalone observations.
 	ManagedAddresses map[netip.Addr]bool
-	// FreezeExternal stages external observations before the batch becomes visible.
-	FreezeExternal func(context.Context, *ledger.Manifest) error
+	// FreezeExternal receives exactly the decoded members before publication.
+	// The persistent manifest index is created later by the ledger store.
+	FreezeExternal func(context.Context, *ledger.Manifest, map[netip.Addr]device.Device) error
 	// PublishedPolicy freezes the effective risk policy alongside the ledger evidence.
-	PublishedPolicy []byte
+	PublishedPolicy    []byte
+	PublishedLifecycle []byte
 	// PruneFiles verifies archival before automatic file retention.
 	PruneFiles       func(context.Context, int) (int, error)
 	ProjectEndpoints func(context.Context, *View) ([]locate.Sighting, error)

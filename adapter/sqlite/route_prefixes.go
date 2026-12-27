@@ -9,8 +9,8 @@ import (
 	"errors"
 	"net/netip"
 
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/set/ipset"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/set/ipset"
 	"github.com/gatework/swtele"
 )
 

@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
 
 	"github.com/gatework/swtele"
 )

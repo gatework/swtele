@@ -3,12 +3,14 @@ package workflow
 import (
 	"cmp"
 	"context"
+	"errors"
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 )
@@ -53,32 +55,49 @@ func onlineInput(base, fresh capture.Capture) capture.Capture {
 	return c
 }
 
-func (a *App) parentSources(name string, cache Source) []Source {
+func (a *App) parentSources(name string, cache Source) ([]Source, error) {
+	if cache == nil {
+		return nil, ErrNoSource
+	}
 	sources := []Source{cache}
 	if name != "" && name != cache.Name() && a.OpenSource != nil {
-		if src, err := a.OpenSource(name); err == nil {
+		src, err := a.OpenSource(name)
+		// An unavailable import source still allows a digest-matched cache.
+		if err != nil && !errors.Is(err, ErrNoSource) && !errors.Is(err, ledger.ErrNoInput) {
+			return nil, failure.Wrap(failure.CodeStorage, "open parent input", err)
+		}
+		if src != nil && err == nil {
 			sources = append(sources, src)
 		}
 	}
-	return sources
+	return sources, nil
 }
 
 // parentInput accepts only a source verified against this device in the
 // selected parent. A rolling cache for a different batch is not a seed.
-func (a *App) parentInput(ctx context.Context, old *swtele.Device, digest evidence.Digest, sources []Source) (capture.Capture, bool) {
+func (a *App) parentInput(ctx context.Context, old *swtele.Device, digest evidence.Digest, sources []Source) (capture.Capture, bool, error) {
 	if digest == "" {
-		return capture.Capture{}, false
+		return capture.Capture{}, false, ctx.Err()
 	}
 	for _, src := range sources {
 		c, err := src.Load(ctx, old.Identity.Mgmt)
-		if err != nil || c.Empty() || c.Host != old.Identity.Mgmt {
+		if ctx.Err() != nil {
+			return capture.Capture{}, false, ctx.Err()
+		}
+		if errors.Is(err, ledger.ErrNoInput) {
+			continue
+		}
+		if err != nil {
+			return capture.Capture{}, false, failure.Wrap(failure.CodeStorage, "read parent input", err)
+		}
+		if c.Empty() || c.Host != old.Identity.Mgmt || ledger.CaptureConflict(c) {
 			continue
 		}
 		if ledger.MatchesInput(c, digest) {
-			return c, true
+			return c, true, nil
 		}
 	}
-	return capture.Capture{}, false
+	return capture.Capture{}, false, ctx.Err()
 }
 
 // superseded distinguishes a retired or reassigned member from an unmanaged snapshot device.

@@ -5,7 +5,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	op "github.com/gatework/netops/operator"
+	op "github.com/gatework/netops/v2/operator"
 )
 
 // Routes expose business filters explicitly. The CLI owns flag types and defaults.
@@ -22,7 +22,7 @@ func routes(root *cobra.Command, bound bool) []op.Route {
 		{Path: "errors", Flags: ports}, {Path: "flap", Flags: findings}, {Path: "health", Flags: findings},
 		{Path: "history", Operands: "target", Flags: "from to"},
 		{Path: "ledger.arp", Flags: "ip mac device vlan vrf from to"}, {Path: "ledger.fdb", Flags: "ip mac device vlan from to"},
-		{Path: "ledger.changes", Flags: "kind from to"}, {Path: "ledger.diff", Flags: "kind"},
+		{Path: "ledger.changes", Flags: "kind gaps from to"}, {Path: "ledger.diff", Flags: "kind"},
 		{Path: "ledger.evpn", Flags: "ip mac vrf fabric vni at"},
 		{Path: "locate", Flags: place + " exact-only"},
 		{Path: "optics", Flags: "abnormal abnormal-margin abnormal-spread dark idle-module level margin-below no-dom non-original port speed swapped type vendor"},
@@ -60,7 +60,13 @@ func routes(root *cobra.Command, bound bool) []op.Route {
 			items = append(items, export)
 		}
 	}
-	return append(items, catalogRoutes()...)
+	items = append(items, catalogRoutes()...)
+	for i := range items {
+		if cmd, _, err := root.Find(strings.Split(items[i].Path, ".")); err == nil && cmd.Flag("offset") != nil {
+			items[i].Flags += " offset"
+		}
+	}
+	return items
 }
 
 func serviceRoutes(bound bool) []op.Route {

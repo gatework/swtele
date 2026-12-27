@@ -5,7 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/metrics"
@@ -13,8 +14,11 @@ import (
 
 func snap(batch string, at time.Time, crc uint64, rx, cpu float64) metrics.Snapshot {
 	d := swtele.New(device.Device{Name: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+	d.Observe(swtele.DimCounters, evidence.StatusComplete)
 	d.Collect(swtele.DimCounters, at)
+	d.Observe(swtele.DimOptics, evidence.StatusComplete)
 	d.Collect(swtele.DimOptics, at)
+	d.Observe(swtele.DimCPU, evidence.StatusComplete)
 	d.Collect(swtele.DimCPU, at)
 	i := d.Interfaces.Ensure("GE1/0/1")
 	i.Kind, i.Oper = swtele.KindPhysical, swtele.StateUp
@@ -64,7 +68,9 @@ func TestTrendObservationTimesAndExactGrowth(t *testing.T) {
 	build := func(batch string, deviceHour, counterHour int, count uint64) metrics.Snapshot {
 		observed := at.Add(time.Duration(deviceHour) * time.Hour)
 		d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, observed)
+		d.Observe(swtele.DimCPU, evidence.StatusComplete)
 		d.Collect(swtele.DimCPU, observed)
+		d.Observe(swtele.DimCounters, evidence.StatusComplete)
 		d.Collect(swtele.DimCounters, at.Add(time.Duration(counterHour)*time.Hour))
 		name := "GE1/0/1"
 		if batch == "c" {
@@ -117,6 +123,7 @@ func TestObservationBoundaries(t *testing.T) {
 	for n, label := range []struct{ platform, view string }{{"h3c", "blue"}, {"h3c", "red"}, {"ios", "red"}} {
 		at := time.Unix(int64(n+1), 0)
 		d := swtele.New(device.Device{ID: "edge", Platform: label.platform, Mgmt: netip.MustParseAddr("192.0.2.1"), Labels: map[string]string{"view": label.view}}, at)
+		d.Observe(swtele.DimCounters, evidence.StatusComplete)
 		d.Collect(swtele.DimCounters, at)
 		i := d.Interfaces.Ensure("GE1/0/1")
 		i.Kind = swtele.KindPhysical
@@ -140,5 +147,24 @@ func TestObservationBoundaries(t *testing.T) {
 	ms[0] = ""
 	if metrics.Metrics()[0] == "" {
 		t.Fatal("shared metric slice")
+	}
+}
+
+func TestIncompleteCoverageInterruptsTrend(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	snaps := []metrics.Snapshot{snap("a", at, 1, -1, 10), snap("b", at.Add(time.Hour), 2, -2, 20), snap("c", at.Add(2*time.Hour), 3, -3, 30), snap("d", at.Add(3*time.Hour), 4, -4, 40)}
+	const host = "192.0.2.1"
+	d := snaps[1].Devices[host]
+	d.Coverage = d.Coverage.With(swtele.DimCounters, evidence.StatusPartial).With(swtele.DimCPU, evidence.StatusFailed)
+	snaps[1].Devices[host] = d
+	for _, metric := range []metrics.Metric{metrics.CRC, metrics.CPU} {
+		got := metrics.Trend(snaps, metric, nil, nil)
+		if len(got) != 1 || len(got[0].Points) != 3 || got[0].Sustained() || !got[0].Points[1].AfterGap || got[0].Points[1].Delta.OK {
+			t.Fatalf("bridged %s: %+v", metric, got)
+		}
+		if metric == metrics.CRC && got[0].Growth() != 1 {
+			t.Fatal(got)
+		}
 	}
 }

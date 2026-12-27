@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/topology"
@@ -286,7 +286,8 @@ func pvidMismatch(in assess.Input[*Target]) []assess.Finding {
 		}
 		n := link.Neighbor
 		i := t.Device.Interfaces.Get(link.A.Port)
-		if !n.PVID.OK || i == nil || i.Switching == nil || !i.Switching.PVID.OK || i.Aggregate != "" {
+		remote := link.B.Device.Interfaces.Get(link.B.Port)
+		if !n.PVID.OK || i == nil || remote == nil || !remote.Up() || !i.Up() || i.Switching == nil || !i.Switching.PVID.OK || i.Aggregate != "" {
 			continue
 		}
 		if n.PVID.V != i.Switching.PVID.V {
@@ -301,7 +302,7 @@ func oneWay(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	var out []assess.Finding
 	for _, l := range t.Graph.LinksOf(t.Device) {
-		if l.State == topology.OneWay && l.Neighbor.LocalPort != "" && t.complete(l.B.Device, swtele.DimNeighbors) {
+		if l.State == topology.OneWay && l.Neighbor.LocalPort != "" && t.observedLink(l) {
 			out = append(out, finding(t, portSubject(t.Device, l.A.Port), "邻居单向可见",
 				fmt.Sprintf("本端看到 %s %s，对端未看到本端（对端 LLDP 关闭或链路异常）", l.B.Device.Name(), l.B.Port), field("peer_mgmt", l.B.Device.Identity.Mgmt), field("peer_port", l.B.Port)))
 		}
@@ -327,6 +328,10 @@ func peers(t *Target, yield func(a, b *swtele.Interface, remote *swtele.Device))
 	}
 }
 
+func trunksObserved(a, b *swtele.Interface) bool {
+	return a.Switching != nil && b.Switching != nil && a.Switching.Mode == swtele.ModeTrunk && b.Switching.Mode == swtele.ModeTrunk && a.Switching.Allowed != nil && b.Switching.Allowed != nil
+}
+
 func allowedMismatch(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	var out []assess.Finding
@@ -339,7 +344,7 @@ func allowedMismatch(in assess.Input[*Target]) []assess.Finding {
 		}
 		seen[k] = true
 		sa, sb := la.Switching, lb.Switching
-		if sa == nil || sb == nil || sa.Mode != swtele.ModeTrunk || sb.Mode != swtele.ModeTrunk || sa.Allowed == nil || sb.Allowed == nil {
+		if !trunksObserved(la, lb) {
 			return
 		}
 		if sa.Allowed.Equal(*sb.Allowed) {

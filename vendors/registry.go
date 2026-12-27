@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/alteon"
@@ -75,97 +75,105 @@ func Resolve(platform string, c capture.Capture) (string, bool) {
 	if name := platformName(platform); name != "" {
 		return name, true
 	}
-	switch {
-	case has(c, "show port-channel summary"), has(c, "show interface transceiver details"):
-		return NXOS, true
-	case has(c, "display ip routing-table"), has(c, "display ip routing-table all-routes"), has(c, "display ipv6 routing-table"), has(c, "display interface brief"), has(c, "display interface"):
-		return Comware, true
-	case has(c, "show statistics-set predef_if_bw current"):
-		return Hillstone, true
-	case has(c, "/info/l3/route/dump"), has(c, "/info/sys/general"), has(c, "/info/link"):
-		return Alteon, true
-	case has(c, "show routing fib"), has(c, "show counter interface all"), has(c, "show interface all"):
-		return PANOS, true
-	case has(c, "show etherchannel summary"), has(c, "show interfaces"):
-		return IOS, true
-	}
-	if name, ok := routePlatform(c); ok {
-		return name, true
-	}
-	return versionPlatform(c)
-}
-
-// Version-only snapshots share command spellings across several platforms.
-// Select a decoder only when the last successful reply has an OS signature.
-func versionPlatform(c capture.Capture) (string, bool) {
+	// Infer only from the last response, matching the decoder. A failed
+	// probe can name a different OS and contradictory signatures must not
+	// be resolved by the order of a switch statement.
+	seen := make(map[string]bool)
 	var name string
-	for _, cmd := range []string{"display version", "show version", "show system info"} {
-		out, ok := c.Output(cmd)
-		if !ok || !out.OK() {
+	for _, out := range slices.Backward(c.Outputs) {
+		if seen[out.Command] {
 			continue
 		}
-		for line := range strings.SplitSeq(out.Raw, "\n") {
-			text := strings.TrimSpace(line)
-			var candidate string
-			switch {
-			case cmd == "display version" && comware.RecognizesVersion(text):
-				candidate = Comware
-			case cmd == "show version" && (strings.HasPrefix(text, "Cisco Nexus Operating System") || strings.HasPrefix(text, "NXOS: version ")):
-				candidate = NXOS
-			case cmd == "show version" && ios.RecognizesVersion(text):
-				candidate = IOS
-			case cmd == "show version" && hillstone.RecognizesVersion(text):
-				candidate = Hillstone
-			case cmd == "show system info" && strings.HasPrefix(text, "sw-version: "):
-				candidate = PANOS
-			default:
-				continue
-			}
-			if name != "" && name != candidate {
-				return "", false
-			}
+		seen[out.Command] = true
+		if !out.OK() || out.Identity == evidence.IdentityMismatch || clidoc.RejectedOutput(out) {
+			continue
+		}
+		candidate, ambiguous := identify(out)
+		if ambiguous || candidate != "" && name != "" && candidate != name {
+			return "", false
+		}
+		if candidate != "" {
 			name = candidate
 		}
 	}
 	return name, name != ""
 }
 
-// IOS, NX-OS and StoneOS share show ip route. Identify the syntax from
-// a table header; a rejected or filtered probe is insufficient.
-func routePlatform(c capture.Capture) (string, bool) {
-	for _, out := range c.Outputs {
-		if out.OK() && ios.RecognizesLookup(out.Command, out.Raw) {
-			return IOS, true
-		}
-		fields := strings.Fields(out.Command)
-		if !out.OK() || len(fields) < 3 || fields[0] != "show" || (fields[1] != "ip" && fields[1] != "ipv6") || fields[2] != "route" {
-			continue
-		}
-		if len(fields) != 3 && !(len(fields) == 5 && (fields[3] == "vrf" || fields[3] == "vrouter")) {
-			continue
-		}
-		for line := range strings.SplitSeq(out.Raw, "\n") {
-			s := strings.TrimSpace(line)
-			switch {
-			case strings.HasPrefix(s, "Routing Table for Virtual Router <") && strings.HasSuffix(s, ">"):
-				return Hillstone, true
-			case strings.HasPrefix(s, `IP Route Table for VRF "`), strings.HasPrefix(s, `IPv6 Routing Table for VRF "`):
-				return NXOS, true
-			case strings.HasPrefix(s, "Gateway of last resort is "), strings.HasPrefix(s, "IPv6 Routing Table - "):
-				return IOS, true
+// identify returns the decoder and whether one answer contains conflicting signatures.
+func identify(out capture.Output) (string, bool) {
+	switch out.Command {
+	case "show port-channel summary", "show interface transceiver details":
+		return NXOS, false
+	case "display ip routing-table", "display ip routing-table all-routes", "display ipv6 routing-table", "display interface brief", "display interface":
+		return Comware, false
+	case "show statistics-set predef_if_bw current":
+		return Hillstone, false
+	case "/info/l3/route/dump", "/info/sys/general", "/info/link":
+		return Alteon, false
+	case "show routing fib", "show counter interface all", "show interface all":
+		return PANOS, false
+	case "show etherchannel summary", "show interfaces":
+		return IOS, false
+	case "display version", "show version", "show system info":
+		return identifyLines(out.Raw, func(line string) string { return versionPlatform(out.Command, line) })
+	}
+	if ios.RecognizesLookup(out.Command, out.Raw) {
+		return IOS, false
+	}
+	fields := strings.Fields(out.Command)
+	if len(fields) < 3 || fields[0] != "show" || (fields[1] != "ip" && fields[1] != "ipv6") || fields[2] != "route" {
+		return "", false
+	}
+	if len(fields) != 3 && !(len(fields) == 5 && (fields[3] == "vrf" || fields[3] == "vrouter")) {
+		return "", false
+	}
+	return identifyLines(out.Raw, routePlatform)
+}
+
+func identifyLines(raw string, signature func(string) string) (string, bool) {
+	var name string
+	for line := range strings.SplitSeq(raw, "\n") {
+		if candidate := signature(strings.TrimSpace(line)); candidate != "" {
+			if name != "" && candidate != name {
+				return "", true
 			}
+			name = candidate
 		}
 	}
-	return "", false
+	return name, false
+}
+
+func versionPlatform(cmd, text string) string {
+	switch {
+	case cmd == "display version" && comware.RecognizesVersion(text):
+		return Comware
+	case cmd == "show version" && (strings.HasPrefix(text, "Cisco Nexus Operating System") || strings.HasPrefix(text, "NXOS: version ")):
+		return NXOS
+	case cmd == "show version" && ios.RecognizesVersion(text):
+		return IOS
+	case cmd == "show version" && hillstone.RecognizesVersion(text):
+		return Hillstone
+	case cmd == "show system info" && strings.HasPrefix(text, "sw-version: "):
+		return PANOS
+	}
+	return ""
+}
+
+// IOS, NX-OS and StoneOS share show ip route. Identify the syntax from a table header.
+func routePlatform(s string) string {
+	switch {
+	case strings.HasPrefix(s, "Routing Table for Virtual Router <") && strings.HasSuffix(s, ">"):
+		return Hillstone
+	case strings.HasPrefix(s, `IP Route Table for VRF "`), strings.HasPrefix(s, `IPv6 Routing Table for VRF "`):
+		return NXOS
+	case strings.HasPrefix(s, "Gateway of last resort is "), strings.HasPrefix(s, "IPv6 Routing Table - "):
+		return IOS
+	}
+	return ""
 }
 
 func platformName(platform string) string {
 	return decoders[DriverPlatform(platform)]
-}
-
-func has(c capture.Capture, cmd string) bool {
-	_, ok := c.Output(cmd)
-	return ok
 }
 
 // Decode builds the device model of one capture.

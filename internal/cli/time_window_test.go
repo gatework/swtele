@@ -3,13 +3,14 @@ package cli
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"net/netip"
 	"os"
 	"reflect"
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sightings"
 	"github.com/gatework/swtele/adapter/sqlite"
@@ -72,7 +73,7 @@ func TestArchiveTimeWindows(t *testing.T) {
 	}
 	var currentTrend []metrics.Series
 	l.run(t, 0, &currentTrend, "trend", "current", "--select", "site=west", "--batch", batches[4], "--batches", "1", "--port", port)
-	if len(currentTrend) != 1 || len(currentTrend[0].Points) != 1 || currentTrend[0].Points[0].Batch != batches[4] || currentTrend[0].DeviceID != "" {
+	if len(currentTrend) != 1 || len(currentTrend[0].Points) != 1 || currentTrend[0].Points[0].Batch != batches[4] || currentTrend[0].DeviceID != "replacement" || currentTrend[0].DeviceKey == "" {
 		t.Fatal(currentTrend)
 	}
 	l.run(t, 0, &currentTrend, "trend", "current", "--batch", batches[4], "--batches", "5", "--port", port)
@@ -92,6 +93,16 @@ func TestArchiveTimeWindows(t *testing.T) {
 	l.run(t, 0, &series, "trend", "--resolution", "raw", "--select", "id=first", "--port", port, "--from", at, "--to", to)
 	if len(series) != 1 || len(series[0].Points) != 3 || series[0].Points[0].Value.String() != "18014398509481987" || series[0].Points[1].Delta.V != 2 || !series[0].Points[2].Reset {
 		t.Fatal(series)
+	}
+	var stdout, stderr bytes.Buffer
+	var doc struct {
+		Evidence struct {
+			Comparison string `json:"comparison_status"`
+		}
+	}
+	code := Run(t.Context(), []string{"trend", "former", "--select", "site=west", "--metric", "crc", "--port", port, "--from", at, "--to", to, "--offline", "--json"}, Env{Home: l.home, Stdout: &stdout, Stderr: &stderr})
+	if code != 0 || json.Unmarshal(stdout.Bytes(), &doc) != nil || doc.Evidence.Comparison != "previous_sample_required" {
+		t.Fatalf("split samples require a new baseline: %d %s %s", code, &stdout, &stderr)
 	}
 	var daily []history.DailyMetric
 	l.run(t, 0, &daily, "trend", "--metric", "crc", "--resolution", "day", "--from", day.Format(time.DateOnly), "--to", day.AddDate(0, 0, 1).Format(time.DateOnly), "--select", "id=first", "--port", port)

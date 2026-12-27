@@ -1,7 +1,6 @@
 package alteon
 
 import (
-	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -99,9 +98,9 @@ func decodeMPCPU(doc *clidoc.Doc, st *state) {
 			m := mpCPU.FindStringSubmatch(l.Text)
 			switch m[1] {
 			case "1Second":
-				c.Now = clidoc.Float(m[2])
+				c.Now = doc.Percentage(swtele.DimCPU, &l, m[2])
 			case "64Seconds":
-				c.Min1 = clidoc.Float(m[2])
+				c.Min1 = doc.Percentage(swtele.DimCPU, &l, m[2])
 			}
 		default:
 			continue
@@ -121,11 +120,12 @@ func decodeSP(doc *clidoc.Doc, st *state) {
 		case spRow.MatchString(l.Text):
 			m := spRow.FindStringSubmatch(l.Text)
 			u := swtele.Unit{Slot: 1, CPU: clidoc.Int(m[1]).Or(0)}
-			v := clidoc.Float(m[2])
 			if mem {
-				st.dev.System.Memory = append(st.dev.System.Memory, swtele.MemoryUsage{Unit: u, FreeRatio: swtele.Some(100 - v.V)})
+				if v := doc.Percentage(swtele.DimMemory, &l, m[2]); v.OK {
+					st.dev.System.Memory = append(st.dev.System.Memory, swtele.MemoryUsage{Unit: u, FreeRatio: swtele.Some(100 - v.V)})
+				}
 			} else {
-				st.dev.System.CPU = append(st.dev.System.CPU, swtele.CPULoad{Unit: u, Now: v})
+				st.dev.System.CPU = append(st.dev.System.CPU, swtele.CPULoad{Unit: u, Now: doc.Percentage(swtele.DimCPU, &l, m[2])})
 			}
 		default:
 			continue
@@ -285,9 +285,11 @@ func decodeARP(doc *clidoc.Doc, st *state) {
 		case blank(l.Text), arpInfo.MatchString(l.Text):
 		case arpRow.MatchString(l.Text):
 			m := arpRow.FindStringSubmatch(l.Text)
-			e := swtele.ARPEntry{VLAN: clidoc.Int(m[4]).Or(0), Interface: m[5], Kind: strings.TrimSpace(m[2])}
-			e.IP, _ = netip.ParseAddr(m[1])
-			e.MAC, _ = swtele.ParseMAC(m[3])
+			e, ok := (clidoc.ARPCells{IP: m[1], MAC: m[3], VLAN: m[4]}).Entry()
+			if !ok {
+				continue
+			}
+			e.Interface, e.Kind = m[5], strings.TrimSpace(m[2])
 			st.dev.L3.ARP = append(st.dev.L3.ARP, e)
 		default:
 			continue

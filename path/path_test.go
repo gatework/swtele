@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -254,6 +254,14 @@ func TestTraceRespectsSTP(t *testing.T) {
 		t.Fatalf("missing aggregate: %s, %v", p.Status, p.Hops)
 	}
 	port(core, "Bridge-Aggregation1", trunk(10, 20))
+	if p := trace(); p.ResultStatus() != "partial" || len(p.Hops) != 3 || !p.Hops[2].Unchecked {
+		t.Fatalf("missing member selection: %+v", p)
+	}
+	core.Aggregates = []swtele.Aggregate{{Name: "Bridge-Aggregation1", Members: []swtele.AggMember{{Port: "XGE1/0/2"}}}}
+	if p := trace(); p.Status != path.Partial || len(p.Hops) != 0 {
+		t.Fatalf("unselected member forwarded: %+v", p)
+	}
+	core.Aggregates[0].Members[0].Selected = true
 	p = trace()
 	if p.Status != path.Found || len(p.Hops) != 3 || p.Hops[1].Unchecked || p.Hops[2].Unchecked {
 		t.Errorf("checked carriage: %s, %v", p.Status, p.Hops)

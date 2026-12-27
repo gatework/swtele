@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
@@ -59,7 +59,7 @@ func TestInterruptedCommandPlanSurvivesRefreshAndReplay(t *testing.T) {
 		d := v.Ledger.Device(h.String())
 		rc := workflow.StoredReceipt(d, cache.SourceStored, dims)
 		got := dimension(rc, swtele.DimInterfaces)
-		if !rc.Stored || d.Coverage.Status(swtele.DimInterfaces) != evidence.StatusPartial ||
+		if rc.Stored || rc.BatchStored || d.Coverage.Status(swtele.DimInterfaces) != evidence.StatusPartial ||
 			got.Status != original.Status || !got.ObservedAt.Equal(at) || len(got.Commands) != len(original.Commands) {
 			t.Fatalf("batch %s stored interfaces: %+v", v.Manifest.Batch, got)
 		}
@@ -77,7 +77,7 @@ func TestInterruptedCommandPlanSurvivesRefreshAndReplay(t *testing.T) {
 	v := open()
 	f.dial.stopAt = "display interface brief down"
 	if live, err := f.app.Live(ctx, []*swtele.Device{v.Ledger.ByMgmt(h)}, dims); err == nil || live != nil {
-		t.Fatalf("strict live query accepted an incomplete command plan: %v", err)
+		t.Fatalf("failed interface dimension should not produce a live result: %v", err)
 	}
 	f.dial.stopAt, f.dial.at = "", at.Add(time.Minute)
 	for _, id := range f.c.inv.all[:2] {

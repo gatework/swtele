@@ -3,7 +3,7 @@ package catalog
 import (
 	"slices"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 )
 
 type scalarField struct {

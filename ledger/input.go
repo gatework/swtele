@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // InputDigest binds command order and metadata to the digest of each

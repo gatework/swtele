@@ -14,9 +14,9 @@ func (h *History) Counts(ctx context.Context) (history.PruneResult, error) {
 	var out history.PruneResult
 	err := h.db.QueryRowContext(ctx, `SELECT
 		(SELECT count(*) FROM hist_batch WHERE detail=1), (SELECT count(*) FROM hist_sample),
-		(SELECT count(*) FROM hist_day), (SELECT count(*) FROM hist_change),
+		(SELECT count(*) FROM hist_day), (SELECT count(*) FROM hist_change),(SELECT count(*) FROM hist_gap),
 		(SELECT count(*) FROM hist_risk), (SELECT count(*) FROM hist_endpoint)`).Scan(
-		&out.Details, &out.Samples, &out.Daily, &out.Changes, &out.Risks, &out.Endpoints)
+		&out.Details, &out.Samples, &out.Daily, &out.Changes, &out.Gaps, &out.Risks, &out.Endpoints)
 	return out, storageError("count retained history", err)
 }
 
@@ -46,6 +46,7 @@ func (h *History) Prune(ctx context.Context, now time.Time, p history.Retention,
 			{"SELECT count(*) FROM hist_sample WHERE sampled<?", raw, &out.Samples},
 			{"SELECT count(*) FROM hist_day WHERE day<?", daily, &out.Daily},
 			{"SELECT count(*) FROM hist_change WHERE at<?", daily, &out.Changes},
+			{"SELECT count(*) FROM hist_gap WHERE at<?", daily, &out.Gaps},
 			{"SELECT count(*) FROM hist_risk WHERE at<?", daily, &out.Risks},
 			{"SELECT count(*) FROM hist_endpoint WHERE sampled<?", endpoint, &out.Endpoints},
 		} {
@@ -74,6 +75,8 @@ func (h *History) Prune(ctx context.Context, now time.Time, p history.Retention,
 			{"DELETE FROM hist_sample WHERE sampled<?", raw},
 			{"DELETE FROM hist_day WHERE day<?", daily},
 			{"DELETE FROM hist_change WHERE at<?", daily},
+			{"DELETE FROM hist_gap WHERE at<?", daily},
+			{"DELETE FROM hist_metric_gap WHERE at<?", daily},
 			{"DELETE FROM hist_risk WHERE at<?", daily},
 			{"DELETE FROM hist_endpoint WHERE sampled<?", endpoint},
 		} {

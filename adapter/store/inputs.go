@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/store/disk"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/store/disk"
+	"github.com/gatework/netops/v2/store/snapshot"
 	"github.com/gatework/swtele/ledger"
 )
 

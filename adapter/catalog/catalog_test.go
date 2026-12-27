@@ -10,7 +10,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 	store "github.com/gatework/swtele/adapter/catalog"
 )
 

@@ -4,26 +4,13 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/topology"
 )
 
 // All observations contributing to an attachment must fit in one interval.
-type observationWindow struct{ first, last time.Time }
-
-func (w observationWindow) add(at time.Time, limit time.Duration) (observationWindow, bool) {
-	if at.IsZero() {
-		return w, false
-	}
-	if w.first.IsZero() || at.Before(w.first) {
-		w.first = at
-	}
-	if w.last.IsZero() || at.After(w.last) {
-		w.last = at
-	}
-	return w, limit <= 0 || w.last.Sub(w.first) <= limit
-}
+type observationWindow = topology.Window
 
 func sameWindow(a, b time.Time, limit time.Duration) bool {
 	return !a.IsZero() && !b.IsZero() && a.Sub(b).Abs() <= limit
@@ -65,18 +52,18 @@ func (x *Locator) attachmentEvidence(bindings []Binding, edge *swtele.Device, p 
 	if skew <= 0 {
 		return ""
 	}
-	base, ok := (observationWindow{}).add(p.ObservedAt, skew)
+	base, ok := (observationWindow{}).Add(p.ObservedAt, skew)
 	if !ok {
 		return "MAC 表采样时间未知"
 	}
 	for _, at := range portEvidence(edge, p.Interface, peer) {
 		p.RoleObservedAt = at
-		w, ok := base.add(at, skew)
+		w, ok := base.Add(at, skew)
 		if !ok {
 			continue
 		}
 		if len(bindings) == 0 || slices.ContainsFunc(bindings, func(b Binding) bool {
-			bound, contemporaneous := w.add(b.ObservedAt, skew)
+			bound, contemporaneous := w.Add(b.ObservedAt, skew)
 			return contemporaneous && x.connectedDuring(x.l.Device(b.Mgmt), edge, bound)
 		}) {
 			return ""
@@ -113,7 +100,7 @@ func (x *Locator) pathWithin(from, to *swtele.Device, w observationWindow) bool 
 		d *swtele.Device
 		w observationWindow
 	}
-	w, ok := w.add(from.CollectedAt(swtele.DimNeighbors), x.options.MaxSkew)
+	w, ok := w.Add(from.CollectedAt(swtele.DimNeighbors), x.options.MaxSkew)
 	if !ok {
 		return false
 	}
@@ -127,9 +114,9 @@ func (x *Locator) pathWithin(from, to *swtele.Device, w observationWindow) bool 
 			if link.State != topology.Confirmed || peer == nil {
 				continue
 			}
-			next, ok := n.w.add(peer.CollectedAt(swtele.DimNeighbors), x.options.MaxSkew)
+			next, ok := n.w.Add(peer.CollectedAt(swtele.DimNeighbors), x.options.MaxSkew)
 			if !ok || slices.ContainsFunc(seen[peer], func(old observationWindow) bool {
-				return !old.first.Before(next.first) && !old.last.After(next.last)
+				return !old.First.Before(next.First) && !old.Last.After(next.Last)
 			}) {
 				continue
 			}

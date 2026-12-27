@@ -124,7 +124,7 @@ func (w *routingWalk) follow(key routeKey, win sampleWindow, steps []RouteStep) 
 		w.finish(key, steps, "转发表覆盖不完整，无法确认最长匹配", false)
 		return
 	}
-	win = win.add(tab.ObservedAt)
+	win = win.With(tab.ObservedAt)
 	if tab.ObservedAt.IsZero() || w.expired(win) {
 		w.finish(key, steps, "转发表采样时间未知或超出关联窗口", false)
 		return
@@ -152,7 +152,7 @@ func (w *routingWalk) follow(key routeKey, win sampleWindow, steps []RouteStep) 
 }
 
 func (w *routingWalk) expired(win sampleWindow) bool {
-	return w.skew > 0 && win.last.Sub(win.first) > w.skew
+	return !win.Within(w.skew)
 }
 
 func (w *routingWalk) advance(key routeKey, win sampleWindow, steps []RouteStep, n swtele.NextHop) {
@@ -198,7 +198,7 @@ func (w *routingWalk) localDestination(key routeKey, port string, win sampleWind
 	o := to.Owners[0]
 	at := key.host.CollectedAt(swtele.DimAddresses)
 	return o.Mgmt == key.host.Identity.Mgmt.String() && routingVRF(o.VRF) == key.vrf && swtele.InterfaceKey(o.Interface) == swtele.InterfaceKey(port) &&
-		ownsInterfaceIP(key.host, port, key.vrf, w.target) && (w.skew <= 0 || !at.IsZero() && !w.expired(win.add(at)))
+		ownsInterfaceIP(key.host, port, key.vrf, w.target) && (w.skew <= 0 || !at.IsZero() && !w.expired(win.With(at)))
 }
 
 func (w *routingWalk) deliver(key routeKey, port string, win sampleWindow, steps []RouteStep) {
@@ -251,14 +251,14 @@ func (w *routingWalk) forward(key routeKey, ip netip.Addr, out string, win sampl
 	}
 	peer := peers[0]
 	srcAt, dstAt := key.host.CollectedAt(swtele.DimAddresses), peer.device.CollectedAt(swtele.DimAddresses)
-	win = win.add(srcAt).add(dstAt)
+	win = win.With(srcAt).With(dstAt)
 	if w.skew > 0 && (srcAt.IsZero() || dstAt.IsZero() || w.expired(win)) {
 		w.finish(key, steps, "下一跳接口地址采样时间未知或超出关联窗口", false)
 		return
 	}
 	if adjacent {
 		a, b := key.host.CollectedAt(swtele.DimNeighbors), peer.device.CollectedAt(swtele.DimNeighbors)
-		win = win.add(a).add(b)
+		win = win.With(a).With(b)
 		if w.skew > 0 && (a.IsZero() || b.IsZero() || w.expired(win)) {
 			w.finish(key, steps, "互联端口的邻接记录缺少时间或超出关联窗口", false)
 			return

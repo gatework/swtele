@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/history"
@@ -93,7 +93,15 @@ func TestLocateAccessEquipment(t *testing.T) {
 			run := func(args ...string) string {
 				t.Helper()
 				var out, diag bytes.Buffer
-				if code := Run(t.Context(), args, Env{Home: fixture.home, Stdout: &out, Stderr: &diag}); code != 0 {
+				code := Run(t.Context(), args, Env{Home: fixture.home, Stdout: &out, Stderr: &diag})
+				// Unconfirmed attachments and incomplete forwarding remain visible
+				// in the v2 document with a partial outcome and exit code 1.
+				if slices.Contains(args, "--json") && (args[0] == "path" || args[0] == "locate" && tc.level != "wireless_ap") {
+					var doc struct{ Schema, Operation, Status string }
+					if err := json.Unmarshal(out.Bytes(), &doc); err != nil || code != 1 || doc.Schema != "gatework.operation.v2" || doc.Operation != "swtele."+args[0] || doc.Status != "partial" {
+						t.Fatalf("%v: expected partial, exit=%d status=%+v err=%v", args, code, doc, err)
+					}
+				} else if code != 0 {
 					t.Fatalf("%v: exit %d, %s", args, code, &diag)
 				}
 				return out.String()
@@ -122,10 +130,11 @@ func TestLocateAccessEquipment(t *testing.T) {
 				t.Fatalf("targeted path differs from full view for %s", tc.level)
 			}
 			var endpoints struct {
-				Schema string
-				Result []locate.Sighting
+				Schema, Operation string
+				ResultVersion     int `json:"result_version"`
+				Result            []locate.Sighting
 			}
-			if err := json.Unmarshal([]byte(run("endpoints", "--json")), &endpoints); err != nil || endpoints.Schema != "swtele.endpoints.v2" || len(endpoints.Result) != 1 || endpoints.Result[0].Level != tc.level {
+			if err := json.Unmarshal([]byte(run("endpoints", "--json")), &endpoints); err != nil || endpoints.Schema != "gatework.operation.v2" || endpoints.Operation != "swtele.endpoints" || endpoints.ResultVersion != 2 || len(endpoints.Result) != 1 || endpoints.Result[0].Level != tc.level {
 				t.Fatalf("endpoints and locate disagree: %+v %v", endpoints, err)
 			}
 			for _, args := range [][]string{{"history", query.String(), "--json"}, {"history", query.String(), "--batch", m.Batch, "--json"}} {

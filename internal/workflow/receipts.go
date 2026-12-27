@@ -4,16 +4,16 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 )
 
 // StoredReceipt records the covered dimensions of an existing observation.
 func StoredReceipt(d *swtele.Device, source cache.Source, dims []evidence.Dimension) cache.Receipt {
-	r := cache.Receipt{Device: d.Identity, Source: source, Stored: true}
+	r := cache.Receipt{Device: d.Identity, Source: source}
 	if len(dims) == 0 {
 		dims = d.Coverage.Dimensions()
 	}
@@ -25,14 +25,18 @@ func StoredReceipt(d *swtele.Device, source cache.Source, dims []evidence.Dimens
 		}
 		r.Dimensions = append(r.Dimensions, observation)
 	}
+	r.Identity = cache.ObservationIdentity(r.Dimensions)
 	return r
 }
 
-// An unpublished acquisition need not be marked Stored yet. Its identity
-// and provenance must already agree with the capture it describes.
+// Identity and provenance are independent of both persistence outcomes.
 func admitsCapture(rc *cache.Receipt, d *swtele.Device) bool {
 	if rc == nil {
 		return true
+	}
+	if ledger.IdentityConflict(*rc) {
+		rc.Failure = failure.CodeDrifted
+		return false
 	}
 	if !receiptIdentity(rc, d) || duplicateDimensions(rc) {
 		rc.Failure = failure.CodeProtocol
@@ -82,7 +86,7 @@ func parsedReceipt(r *cache.Receipt, d *swtele.Device) bool {
 }
 
 func receiptMatches(rc *cache.Receipt, d *swtele.Device) bool {
-	return rc.Stored && receiptIdentity(rc, d)
+	return !ledger.IdentityConflict(*rc) && receiptIdentity(rc, d)
 }
 
 func receiptIdentity(rc *cache.Receipt, d *swtele.Device) bool {

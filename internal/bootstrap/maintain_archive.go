@@ -10,8 +10,8 @@ import (
 	"io/fs"
 	"time"
 
-	"github.com/gatework/netops/evidence"
-	nstore "github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/evidence"
+	nstore "github.com/gatework/netops/v2/store"
 	"github.com/gatework/swtele/adapter/observations"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/adapter/store"
@@ -228,7 +228,7 @@ func (r *Resources) projectArchive(ctx context.Context, h *sqlite.History, v, pa
 		}
 	}
 	snap := metrics.From(v.Ledger.Batch, v.Ledger.At, v.Ledger.Devices())
-	projection, err := workflow.ProjectArchive(ctx, v, parent, r.Policy, source, snap)
+	projection, err := workflow.ProjectArchive(ctx, v, parent, r.Policy, source, snap, workflow.AssessmentOptions{Lifecycle: r.Lifecycle, Logger: r.Logger})
 	if err != nil {
 		return err
 	}

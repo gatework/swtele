@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/secret"
-	nsnap "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/secret"
+	nsnap "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sightings"
@@ -196,7 +196,7 @@ func TestCollectStageCloseError(t *testing.T) {
 			if tt.committed {
 				f.app.ArchivePublished = func(context.Context, *workflow.View, []locate.Sighting) error { return tt.primary }
 			} else {
-				f.app.FreezeExternal = func(context.Context, *ledger.Manifest) error { return tt.primary }
+				f.app.FreezeExternal = func(context.Context, *ledger.Manifest, map[netip.Addr]device.Device) error { return tt.primary }
 			}
 			cr, ir, err := f.app.Collect(t.Context(), device.Selector{}, nil, workflow.CollectionEvents{})
 			if st.closes != 1 || !errors.Is(err, st.closeErr) || tt.primary != nil && !errors.Is(err, tt.primary) {

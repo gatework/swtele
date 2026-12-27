@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	nsnap "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	nsnap "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/bootstrap"

@@ -4,8 +4,8 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/set"
 )
 
 // PortConfig is the configured intent of an interface, kept apart from

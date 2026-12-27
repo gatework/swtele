@@ -10,13 +10,12 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
@@ -76,6 +75,9 @@ type nativeSession struct {
 }
 
 func (r *nativeRound) Open(ctx context.Context, d device.Device, fn func(context.Context, ops.Session) error) (error, error) {
+	if err := authorizeDevice(ctx, d); err != nil {
+		return err, nil
+	}
 	s := &nativeSession{round: r, d: d, state: r.devices[d.Mgmt]}
 	if r.events.RoundInputs != nil {
 		raw, commands, err := r.events.RoundInputs(ctx, d)
@@ -108,9 +110,6 @@ func (r *nativeRound) Open(ctx context.Context, d device.Device, fn func(context
 		})
 		return errors.Join(opErr, moreErr), errors.Join(closeErr, moreClose)
 	}
-	if !entered && errors.Is(opErr, credential.ErrNotFound) {
-		opErr = failure.Wrap(failure.CodeNoCreds, "credentials", opErr)
-	}
 	if !entered && len(s.available) > 0 && ctx.Err() == nil {
 		s.unavailable = opErr
 		return errors.Join(opErr, fn(ctx, s)), closeErr
@@ -131,17 +130,22 @@ func verifiedCommands(d device.Device, raw capture.Capture, commands []cache.Com
 			if prior.ObservedAt.After(cmd.ObservedAt) {
 				continue
 			}
-			if prior.ObservedAt.Equal(cmd.ObservedAt) && (prior.Digest != cmd.Digest || prior.Failure != cmd.Failure) {
+			if prior.ObservedAt.Equal(cmd.ObservedAt) && (prior.Digest != cmd.Digest || prior.Failure != cmd.Failure || prior.Identity != cmd.Identity || prior.CollectionID != cmd.CollectionID) {
 				cmd.Failure = failure.CodeIncomplete
 			}
 		}
 		proven[cmd.Command] = cmd
 	}
 	out := map[string]capture.Output{}
+	seen := map[string]bool{}
 	for _, o := range raw.Outputs {
-		delete(out, o.Command)
+		if seen[o.Command] {
+			delete(out, o.Command)
+			continue
+		}
+		seen[o.Command] = true
 		cmd, ok := proven[o.Command]
-		if ok && cmd.Failure == "" && (cmd.Source == cache.SourceCollected || cmd.Source == cache.SourceReused) && cmd.Digest.Valid() && o.OK() && o.RecordedAt.Equal(cmd.ObservedAt) && o.Digest() == cmd.Digest && !vendors.RejectedOutput(o) {
+		if ok && cmd.Failure == "" && (cmd.Source == cache.SourceCollected || cmd.Source == cache.SourceReused) && cmd.Digest.Valid() && o.OK() && o.RecordedAt.Equal(cmd.ObservedAt) && o.Digest() == cmd.Digest && matchesCollection(o, cmd) && !vendors.RejectedOutput(o) {
 			out[o.Command] = o
 		}
 	}
@@ -154,7 +158,17 @@ type nativeContinuation struct {
 	afterStatic bool
 }
 
-func (s *nativeSession) Collect(ctx context.Context, _ []string) (capture.Capture, error) {
+func matchesCollection(o capture.Output, cmd cache.CommandReceipt) bool {
+	return o.Identity != cache.IdentityMismatch && o.CollectionID == cmd.CollectionID && o.Identity == cmd.Identity && (o.Identity == "" || o.Identity.Valid()) && (o.Identity != cache.IdentityMatched || o.CollectionID != "")
+}
+
+// RunPlan coordinates this device's static and dependent reads. The live
+// session (if any) only receives each authorized physical stage.
+func (r *nativeRound) RunPlan(ctx context.Context, session ops.Session, d device.Device, static []string) (capture.Capture, error) {
+	s, ok := session.(*nativeSession)
+	if !ok || s.round != r || s.state != r.devices[d.Mgmt] || s.state == nil || cache.DeviceKey(s.d, s.d.Labels["view"]) != cache.DeviceKey(d, d.Labels["view"]) || !slices.Equal(static, s.state.profile.runtime) {
+		return capture.Capture{}, failure.New(failure.CodeProtocol, "collection plan")
+	}
 	if remaining := s.resume; remaining != nil {
 		s.resume = nil
 		more, err := s.collectCommands(ctx, remaining.pending)
@@ -167,7 +181,6 @@ func (s *nativeSession) Collect(ctx context.Context, _ []string) (capture.Captur
 	text, cfgErr := s.configuration(ctx)
 	s.configText = text
 	s.state.backup.Failure = failure.Primary(cfgErr)
-	static := s.state.profile.runtime
 	raw, err := s.collectCommands(ctx, static)
 	if err != nil {
 		s.saveContinuation(raw, static, true, err)
@@ -248,7 +261,7 @@ func (s *nativeSession) configuration(ctx context.Context) (string, error) {
 		if s.unavailable != nil {
 			return "", s.unavailable
 		}
-		s.configText, s.configRaw, err = ops.CaptureConfig(ctx, s.Session)
+		s.configText, s.configRaw, err = ops.CaptureConfigFor(ctx, s.d, s.Session)
 	}
 	s.configRaw, err = ops.BindCapture(s.d, s.configRaw, err)
 	if s.round.events.Observe != nil {
@@ -278,22 +291,10 @@ func (s *nativeSession) fromAvailable(commands []string) capture.Capture {
 	return c
 }
 
-// Check each exchange before combining it with other sessions or producer
-// answers. The combined capture no longer carries the original identities.
+// The shared runner binds and charges each physical call before merging
+// answers from another session or producer.
 func (s *nativeSession) readCommands(ctx context.Context, commands []string) (capture.Capture, error) {
-	raw, err := s.Session.Collect(ctx, commands)
-	raw, err = ops.BindCapture(s.d, raw, err)
-	remaining := make(map[string]int, len(commands))
-	for _, cmd := range commands {
-		remaining[cmd]++
-	}
-	for _, o := range raw.Outputs {
-		if remaining[o.Command] == 0 {
-			return capture.Capture{}, errors.Join(failure.New(failure.CodeProtocol, "unexpected command response"), err)
-		}
-		remaining[o.Command]--
-	}
-	return raw, err
+	return ops.CollectStage(ctx, s.Session, s.d, commands)
 }
 
 func (s *nativeSession) collectCommands(ctx context.Context, commands []string) (capture.Capture, error) {
@@ -349,7 +350,7 @@ func (s *nativeDevice) reconcile(rc *cache.Receipt) {
 			*dim = s.configReceipt()
 			continue
 		}
-		all := len(dim.Commands) > 0
+
 		for j := range dim.Commands {
 			cmd := &dim.Commands[j]
 			if cmd.Source == cache.SourceUnavailable && cmd.ObservedAt.IsZero() && cmd.Digest == "" && (cmd.Failure == failure.CodeTimeout || cmd.Failure == failure.CodeClosed) {
@@ -357,14 +358,13 @@ func (s *nativeDevice) reconcile(rc *cache.Receipt) {
 			}
 			if s.reused[cmd.Command] && cmd.Failure == "" {
 				cmd.Source = cache.SourceReused
-			} else {
-				all = false
 			}
 		}
-		if all {
-			dim.Source = cache.SourceReused
+		if len(dim.Commands) > 0 {
+			*dim = cache.SummarizeCommands(dim.Dimension, dim.Commands)
 		}
 	}
+	rc.Identity = cache.ObservationIdentity(rc.Dimensions)
 	if s.backup.Backup != nil && rc.Failure == "" && !slices.ContainsFunc(rc.Dimensions, func(d cache.DimensionReceipt) bool { return len(d.Commands) > 0 && d.Source != cache.SourceReused }) {
 		rc.Source = cache.SourceReused
 	}
@@ -393,10 +393,11 @@ func (c *collector) full(ctx context.Context, targets []device.Device, events wo
 		return out, workflow.ErrNoCaptures
 	}
 	if events.RoundInputs == nil {
-		ready = r.withCredentials(ctx, ready, dims, &out)
-	}
-	if len(ready) == 0 {
-		return out, ErrNoCredentials
+		var err error
+		ready, err = r.withCredentials(ctx, ready, dims, &out)
+		if len(ready) == 0 {
+			return out, err
+		}
 	}
 	if c.raw == nil {
 		return out, fmt.Errorf("%w: native raw store unavailable", ErrCollect)
@@ -432,6 +433,9 @@ func (c *collector) full(ctx context.Context, targets []device.Device, events wo
 	}) {
 		return out, ErrNoCredentials
 	}
+	if err != nil && out.Collected == 0 {
+		return out, errors.Join(err, workflow.ErrNoCaptures)
+	}
 	if err != nil && processed != len(ready) {
 		return out, fmt.Errorf("%w: %w", ErrCollect, err)
 	}
@@ -447,7 +451,6 @@ func (r *nativeRound) acceptGroup(group ops.Refreshed, out *workflow.CollectResu
 		h := rc.Device.Mgmt
 		member := r.devices[h]
 		member.reconcile(&rc)
-		rc.Stored = false
 
 		raw := fresh[h]
 		if r.events.Observe != nil {
@@ -478,17 +481,20 @@ func (r *nativeRound) acceptGroup(group ops.Refreshed, out *workflow.CollectResu
 	return nil
 }
 
-func (r *nativeRound) withCredentials(ctx context.Context, targets []device.Device, dims []evidence.Dimension, out *workflow.CollectResult) []device.Device {
+func (r *nativeRound) withCredentials(ctx context.Context, targets []device.Device, dims []evidence.Dimension, out *workflow.CollectResult) ([]device.Device, error) {
+	var blocked []error
 	live := make([]device.Device, 0, len(targets))
 	for _, d := range targets {
-		if r.CanConnect(ctx, d) {
+		err := r.CheckCredentials(ctx, d)
+		if err == nil {
 			live = append(live, d)
 			continue
 		}
-		rc := ops.Receipt(d, r, dims, capture.Capture{}, cache.SourceUnavailable, failure.New(failure.CodeNoCreds, "credentials"))
+		blocked = append(blocked, err)
+		rc := ops.Receipt(d, r, dims, capture.Capture{}, cache.SourceUnavailable, err)
 		r.devices[d.Mgmt].reconcile(&rc)
 		out.Receipts = append(out.Receipts, rc)
 		out.Failed = append(out.Failed, d.Mgmt.String())
 	}
-	return live
+	return live, credentialsError(blocked)
 }

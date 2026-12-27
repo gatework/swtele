@@ -13,8 +13,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/report"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/delta"
 	"github.com/gatework/swtele/history"
@@ -99,6 +99,7 @@ func (a *app) pruneCmd() *cobra.Command {
 			kept.Samples -= counts.Samples
 			kept.Daily -= counts.Daily
 			kept.Changes -= counts.Changes
+			kept.Gaps -= counts.Gaps
 			kept.Risks -= counts.Risks
 			kept.Endpoints -= counts.Endpoints
 		}
@@ -122,7 +123,7 @@ func (a *app) pruneCmd() *cobra.Command {
 			counts history.PruneResult
 		}{{action, counts}, {remain, kept}} {
 			c := line.counts
-			fmt.Fprintf(a.out(), "%s：文件批次 %d，外部观测 %d，明细批次 %d，指标样本 %d，日汇总 %d，变化 %d，评估 %d，终端观测 %d\n", line.label, c.FileBatches, c.ExternalPublications, c.Details, c.Samples, c.Daily, c.Changes, c.Risks, c.Endpoints)
+			fmt.Fprintf(a.out(), "%s：文件批次 %d，外部观测 %d，明细批次 %d，指标样本 %d，日汇总 %d，变化 %d，无法比较 %d，评估 %d，终端观测 %d\n", line.label, c.FileBatches, c.ExternalPublications, c.Details, c.Samples, c.Daily, c.Changes, c.Gaps, c.Risks, c.Endpoints)
 		}
 		if preview && counts.BackfillBatches > 0 {
 			fmt.Fprintln(a.out(), "预览统计现有索引，实际数量还会包含补录或修复的记录")
@@ -240,6 +241,7 @@ func (a *app) addressCoverage(batches []history.Batch, tables []history.TableEvi
 
 func (a *app) historicalAnalysisCmd(risks bool) *cobra.Command {
 	var w dateRange
+	var gaps bool
 	var kinds []string
 	var o outFlags
 	cmd := &cobra.Command{Use: "changes", Short: "查询已保存的批次变化", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
@@ -265,6 +267,13 @@ func (a *app) historicalAnalysisCmd(risks bool) *cobra.Command {
 			rows = slices.DeleteFunc(rows, func(row history.Risk) bool { return a.batch != "" && row.Batch != a.batch })
 			return emitArchiveRisks(a, &o, rows)
 		}
+		if gaps {
+			rows, err := r.Archive().Gaps(cmd.Context(), from, to)
+			if err != nil {
+				return err
+			}
+			return emitArchiveGaps(a, &o, rows, kinds)
+		}
 		rows, err := r.Archive().Changes(cmd.Context(), from, to)
 		if err != nil {
 			return err
@@ -282,6 +291,7 @@ func (a *app) historicalAnalysisCmd(risks bool) *cobra.Command {
 		cmd.Use = "history"
 		cmd.Short = "查询当时的风险评估"
 	} else {
+		cmd.Flags().BoolVar(&gaps, "gaps", false, "仅列出无法比较的观测及原因")
 		cmd.Flags().StringSliceVar(&kinds, "kind", nil, flagChangeKind)
 	}
 	w.flags(cmd)
@@ -614,4 +624,16 @@ func emitArchiveRisks(a *app, o *outFlags, rows []history.Risk) error {
 		t.Add(row.Batch, row.Mgmt, chineseScope(row.Scope), count, chinesePolicy(row.PolicySource), row.Policy[:min(12, len(row.Policy))])
 	}
 	return emitRows(a, o, "风险评估历史", t, rows)
+}
+
+func emitArchiveGaps(a *app, o *outFlags, rows []history.ComparisonGap, kinds []string) error {
+	rows = slices.DeleteFunc(rows, func(row history.ComparisonGap) bool {
+		return a.batch != "" && row.Batch != a.batch || len(kinds) > 0 && row.Gap.Kind != "" && !slices.Contains(kinds, string(row.Gap.Kind))
+	})
+	t := &report.Table{Columns: []string{"基线", "批次", "缺测批次", "设备", "维度", "类别", "对象", "原因"}}
+	for _, row := range rows {
+		g := row.Gap
+		t.Add(row.Previous, row.Batch, g.Batch, g.Mgmt, string(g.Dimension), string(g.Kind), dash(g.Key), g.Reason)
+	}
+	return emitRows(a, o, "不可比较的历史观测", t, rows)
 }

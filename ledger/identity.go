@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 
 	"github.com/gatework/swtele"
 )

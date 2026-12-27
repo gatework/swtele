@@ -10,10 +10,10 @@ import (
 
 	"testing"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
 	"github.com/gatework/swtele/ledger"
@@ -152,5 +152,29 @@ func TestFileRotationPreservesDetailedReplayAndAssetObservations(t *testing.T) {
 	rows, err = r.Assets(ctx, first.Batch, time.Time{}, time.Time{}, device.Selector{})
 	if err != nil || len(rows) != 1 || rows[0].Version != "old" || rows[0].Device.ID != "edge" || !rows[0].SystemAt.Equal(at) {
 		t.Fatalf("asset observation after detail expiry: %+v %v", rows, err)
+	}
+}
+
+func TestIsolateOldArchive(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	env := nboot.Env{App: App, Home: home}
+	data := env.ToolDir("")
+	if err := os.MkdirAll(data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(data, "swtele.db")
+	if err := os.WriteFile(old, []byte("untouched"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	r, err := LoadSettings(t.Context(), env, Settings{Disabled: true, Pinned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.database() == data || filepath.Ext(r.database()) != ".sqlite" {
+		t.Fatalf("database %q", r.database())
+	}
+	if got, err := os.ReadFile(old); err != nil || string(got) != "untouched" {
+		t.Fatal("modified old database", err)
 	}
 }

@@ -23,12 +23,14 @@ fi
 # single path. Bind the siblings only inside this disposable workspace.
 "$go" work init "$root"
 for module in netops net-connector netparse expect fabric wireless; do
-    "$go" work edit "-replace=github.com/gatework/$module=$root/../$module"
+    path="github.com/gatework/$module"
+    if [ "$module" = netops ]; then path="$path/v2"; fi
+    "$go" work edit "-replace=$path=$root/../$module"
 done
 export GOFLAGS="-mod=readonly"
 "$go" version
 "$go" list -m -f '{{.Path}} {{.Version}} {{.Dir}}' github.com/gatework/swtele \
-    github.com/gatework/netops github.com/gatework/net-connector github.com/gatework/fabric \
+    github.com/gatework/netops/v2 github.com/gatework/net-connector github.com/gatework/fabric \
     github.com/gatework/wireless github.com/gatework/expect github.com/gatework/netparse
 case "${1:-check-integration}" in
     check-integration)

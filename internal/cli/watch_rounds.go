@@ -7,9 +7,9 @@ import (
 	"slices"
 	"time"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/job"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/job"
 )
 
 // The scheduler treats history failures as warnings. A completed CLI
@@ -44,7 +44,10 @@ func (h *watchHistory) receipt(run job.Run) job.Run {
 	return run
 }
 
+const watchReceiptLimit = 200
+
 type watchReport struct {
+	Omitted  int       `json:"omitted_receipts,omitempty"`
 	Rounds   int       `json:"rounds"`
 	Failed   int       `json:"failed"`
 	Receipts []job.Run `json:"receipts"`
@@ -82,6 +85,10 @@ func (a *app) watchRounds(ctx context.Context, count int, spec job.Spec, runNow 
 			}
 		}
 		if a.json {
+			if len(report.Receipts) == watchReceiptLimit {
+				report.Receipts = slices.Delete(report.Receipts, 0, 1)
+				report.Omitted++
+			}
 			report.Receipts = append(report.Receipts, run)
 		} else if _, err := fmt.Fprintln(ncli.CheckedWriter(a.out()), run.Status, run.Summary); err != nil {
 			return errors.Join(ctx.Err(), cause, fmt.Errorf("输出巡检结果：%w", err))

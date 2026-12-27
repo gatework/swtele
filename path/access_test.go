@@ -156,3 +156,24 @@ func TestAccessMapGroupsProvenBundleMembers(t *testing.T) {
 		t.Fatalf("parallel bundle members: %+v", tree)
 	}
 }
+
+func TestAccessMapRejectsAmbiguousAliases(t *testing.T) {
+	t.Parallel()
+	base := fleet()
+	a, b := base.Device("a1"), base.Device("a2")
+	a.Identity.Name, b.Identity.Name = "access", "access"
+	a.Identity.ID, b.Identity.ID = "first", "second"
+	l := ledger.New("", base.At, base.Devices())
+	catalogData := catalog.Snapshot{Nodes: []catalog.Node{{ID: "manual", Name: "access"}, {ID: "other", Name: "first"}}}
+	m := path.BuildAccessMap(l, topology.Build(l), catalogData, "", "", 10)
+	for _, tree := range []path.AccessTree{m.Trace("access", "core"), m.Trace("core", "access")} {
+		if len(tree.Branches) != 0 || tree.Reason == "" || !slices.Equal(tree.Targets, []string{"192.0.2.2", "192.0.2.3", "manual"}) {
+			t.Fatalf("ambiguous name picked a node: %+v", tree)
+		}
+	}
+	for _, id := range []string{"192.0.2.2", "first"} {
+		if tree := m.Trace(id, "core"); tree.Start != "192.0.2.2" || len(tree.Branches) != 1 {
+			t.Fatalf("stable identity lost: %+v", tree)
+		}
+	}
+}

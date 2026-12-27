@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 )
@@ -40,15 +40,24 @@ func TestSoftwareDetailPinned(t *testing.T) {
 	legacy.System.Version, legacy.System.Uptime = "configuration-only", swtele.Some(time.Hour)
 	legacy.Observe(swtele.DimSystem, evidence.StatusComplete)
 	legacy.Collect(swtele.DimSystem, at)
-	batch := l.save(t, current, legacy)
+	saved, err := l.store.Publish(t.Context(), "", ledger.Manifest{At: current.Observed, LifecyclePolicy: []byte("rules:\n  - {name: lab, target: '2.0'}\n")}, []*swtele.Device{current, legacy}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := saved.Batch
+	// The publication remains reproducible after the active policy is retired.
+	if err := os.Remove(filepath.Join(l.home, "lifecycle.yml")); err != nil {
+		t.Fatal(err)
+	}
 	var out, diag bytes.Buffer
 	args := []string{"assets", "software", "--detail", "--batch", batch, "--settings", settings, "--json"}
 	if code := Run(t.Context(), args, Env{Home: l.home, Stdout: &out, Stderr: &diag}); code != 0 {
 		t.Fatalf("exit %d: %s", code, &diag)
 	}
 	var doc struct {
-		Schema string
-		Result []struct {
+		Schema, Operation string
+		ResultVersion     int `json:"result_version"`
+		Result            []struct {
 			Device, Version, Coverage, Compliance string
 			Uptime                                json.RawMessage `json:"uptime_seconds"`
 			At                                    time.Time       `json:"observed_at"`
@@ -57,7 +66,7 @@ func TestSoftwareDetailPinned(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
 		t.Fatal(err)
 	}
-	if doc.Schema != "swtele.assets.software.detail.v1" || len(doc.Result) != 2 {
+	if doc.Schema != "gatework.operation.v2" || doc.Operation != "swtele.assets.software.detail" || doc.ResultVersion != 1 || len(doc.Result) != 2 {
 		t.Fatal(doc.Schema, len(doc.Result))
 	}
 	a, b := doc.Result[0], doc.Result[1]

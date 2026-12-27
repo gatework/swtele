@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/history"
@@ -253,7 +253,11 @@ func TestAddressTableCoverageAndReporter(t *testing.T) {
 		}
 		out.Reset()
 		diag.Reset()
-		if n := Run(t.Context(), []string{"ledger", "arp", "--batch", current, "--offline", "--device", "missing", "--ip", target.String(), "--json"}, Env{Home: l.home, Stdout: &out, Stderr: &diag}); n != 1 || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), `"code": "operation_failed"`) || strings.Contains(diag.String(), "missing") {
+		var missing struct {
+			Schema, Operation string
+			Issues            []struct{ Code string }
+		}
+		if n := Run(t.Context(), []string{"ledger", "arp", "--batch", current, "--offline", "--device", "missing", "--ip", target.String(), "--json"}, Env{Home: l.home, Stdout: &out, Stderr: &diag}); n != 1 || json.Unmarshal(out.Bytes(), &missing) != nil || missing.Schema != "gatework.operation.v2" || missing.Operation != "swtele.ledger.arp" || len(missing.Issues) != 1 || missing.Issues[0].Code != "device_unavailable" || strings.Contains(diag.String(), "missing") {
 			t.Fatalf("missing reporter returned %d: %s %s", n, &out, &diag)
 		}
 		prior := query(t, 0, "ledger", "fdb", "--batch", old, "--device", "switch", "--ip", target.String())

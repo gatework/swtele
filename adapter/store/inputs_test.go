@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	nstore "github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	nstore "github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"

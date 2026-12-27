@@ -6,8 +6,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/bootstrap"

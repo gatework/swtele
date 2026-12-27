@@ -7,11 +7,11 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/locate"
@@ -75,24 +75,13 @@ func (a *App) Collect(ctx context.Context, selection device.Selector, cfg Config
 	slices.Sort(cr.Partial)
 	cr.Partial = slices.Compact(cr.Partial)
 	m.Partial = slices.Clone(cr.Partial)
-	writer := func(ctx context.Context, expected string, m ledger.Manifest, devs []*swtele.Device) (ledger.Manifest, error) {
-		return a.Ledgers.Publish(ctx, expected, m, devs, publication.inputs)
-	}
-	if publication.stage != nil {
-		writer = publication.stage.Publish
-	}
-	ir, err := a.publishWith(ctx, expected, m, publication.results, parent, writer)
+	ir, err := publication.publish(ctx, expected, m, parent)
 	cr.View, cr.Collected = ir.view, ir.Decoded
 	if ir.Manifest.Batch != "" {
 		cr.BackedUp = publication.backedUp
 	}
 	if cr.View != nil && parent != nil {
 		cr.View = cr.View.WithPrevious(parent)
-	}
-	for i, rc := range cr.Receipts {
-		if (rc.Source == cache.SourceCollected || rc.Source == cache.SourceReused) && ir.Manifest.Refreshed != nil {
-			_, cr.Receipts[i].Stored = slices.BinarySearch(ir.Manifest.Refreshed.Hosts, rc.Device.Mgmt.String())
-		}
 	}
 	cr.Failed = slices.Concat(ir.Failed, ir.Unsupported)
 	slices.Sort(cr.Failed)
@@ -110,10 +99,17 @@ type collectionBatch struct {
 	inputs   []capture.Capture
 }
 
+func (pub *collectionBatch) publish(ctx context.Context, expected string, m ledger.Manifest, parent *View) (publishedBatch, error) {
+	if pub.stage != nil {
+		return pub.app.publishWith(ctx, expected, m, pub.results, parent, pub.stage.Publish)
+	}
+	return pub.app.publish(ctx, expected, m, pub.results, pub.inputs, parent)
+}
+
 // publishWith marks post-commit failures. Mark a cleanup-only failure too
 // so callers can distinguish a published batch from an unsuccessful attempt.
-func (p *collectionBatch) closeStage(batch string, cause error) error {
-	err := p.stage.Close()
+func (pub *collectionBatch) closeStage(batch string, cause error) error {
+	err := pub.stage.Close()
 	if err == nil {
 		return cause
 	}
@@ -127,27 +123,27 @@ func (p *collectionBatch) closeStage(batch string, cause error) error {
 	return err
 }
 
-func (p *collectionBatch) consumeRemaining(ctx context.Context, cr *CollectResult) error {
+func (pub *collectionBatch) consumeRemaining(ctx context.Context, cr *CollectResult) error {
 	rcByHost := receiptIndex(cr.Receipts)
 	for _, fresh := range cr.Captures {
 		var native *NativeBackup
 		if n, ok := cr.Backups[fresh.Host]; ok {
 			native = &n
 		}
-		if err := p.consume(ctx, fresh, rcByHost[fresh.Host], native, cr.BackupText); err != nil {
+		if err := pub.consume(ctx, fresh, rcByHost[fresh.Host], native, cr.BackupText); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (p *collectionBatch) consume(ctx context.Context, fresh capture.Capture, rc *cache.Receipt, native *NativeBackup, load BackupReader) error {
+func (pub *collectionBatch) consume(ctx context.Context, fresh capture.Capture, rc *cache.Receipt, native *NativeBackup, load BackupReader) error {
 	c := onlineInput(capture.Capture{}, fresh)
 	var old *swtele.Device
-	if p.previous != nil {
-		old = p.previous.ByMgmt(c.Host)
+	if pub.previous != nil {
+		old = pub.previous.ByMgmt(c.Host)
 	}
-	inputConfig, identity := p.cfg, old
+	inputConfig, identity := pub.cfg, old
 	if native != nil {
 		if old != nil {
 			identity = &swtele.Device{Identity: old.Identity}
@@ -156,34 +152,36 @@ func (p *collectionBatch) consume(ctx context.Context, fresh capture.Capture, rc
 			inputConfig = nil
 		}
 	}
-	r := p.app.decodeCapture(ctx, c, inputConfig, identity)
+	r := pub.app.decodeCapture(ctx, c, inputConfig, identity)
 	if r.err == nil && !admitsCapture(rc, r.dev) {
 		r.err = ErrNoCaptures
 	}
 	if native != nil && r.err == nil {
-		r.partial = p.app.applyNativeBackup(ctx, r.dev, *native, load) || r.partial
+		r.partial = pub.app.applyNativeBackup(ctx, r.dev, *native, load) || r.partial
 	}
 	if r.err == nil && !observed(r.dev, nil) {
 		r.err = ErrNoCaptures
 	}
-	p.results = append(p.results, r)
+	pub.results = append(pub.results, r)
 	if r.err != nil {
-		if rc != nil && rc.Failure == "" {
+		if rc != nil && (ledger.IdentityConflict(*rc) || ledger.CaptureConflict(c)) {
+			rc.Failure = failure.CodeDrifted
+		} else if rc != nil && rc.Failure == "" {
 			rc.Failure = failure.CodeIncomplete
 		}
 		return nil
 	}
 	if (rc != nil && !parsedReceipt(rc, r.dev)) || r.partial || incompleteRouting(r.dev) {
-		p.partial = append(p.partial, c.Host.String())
+		pub.partial = append(pub.partial, c.Host.String())
 	}
 	retainForwarding(r.dev, old, r.dev, rc)
 	if native != nil && r.dev.Backup != nil {
-		p.backedUp++
+		pub.backedUp++
 	}
-	if p.stage != nil {
-		return p.stage.Put(ctx, c)
+	if pub.stage != nil {
+		return pub.stage.Put(ctx, c)
 	}
-	p.inputs = append(p.inputs, c)
+	pub.inputs = append(pub.inputs, c)
 	return nil
 }
 
@@ -245,7 +243,7 @@ func (a *App) publishWith(ctx context.Context, expected string, m ledger.Manifes
 	if m.Refreshed != nil {
 		m.Failed = slices.Concat(m.Failed, out.Unsupported)
 	}
-	if err := a.preparePublication(ctx, expected, &m); err != nil {
+	if err := a.preparePublication(ctx, expected, &m, devs); err != nil {
 		return out, err
 	}
 	parent, err := a.publicationParent(ctx, &m, parent)
@@ -327,7 +325,7 @@ func (a *App) completePublicationBase(ctx context.Context, parent *View) (*View,
 	return a.loadPublicationBase(ctx, parent.Manifest.Batch)
 }
 
-func (a *App) preparePublication(ctx context.Context, expected string, m *ledger.Manifest) error {
+func (a *App) preparePublication(ctx context.Context, expected string, m *ledger.Manifest, devs []*swtele.Device) error {
 	m.Unavailable = map[string]device.Device{}
 	for _, h := range slices.Concat(m.Failed, m.Unsupported) {
 		if ip, err := netip.ParseAddr(h); err == nil {
@@ -335,8 +333,13 @@ func (a *App) preparePublication(ctx context.Context, expected string, m *ledger
 		}
 	}
 	m.Previous, m.AssessPolicy = expected, a.PublishedPolicy
+	m.LifecyclePolicy = a.PublishedLifecycle
 	if a.FreezeExternal != nil {
-		if err := a.FreezeExternal(ctx, m); err != nil {
+		selected := make(map[netip.Addr]device.Device, len(devs))
+		for _, d := range devs {
+			selected[d.Identity.Mgmt.Unmap()] = d.Identity.Clone()
+		}
+		if err := a.FreezeExternal(ctx, m, selected); err != nil {
 			return fmt.Errorf("workflow: freeze external observations: %w", err)
 		}
 	}

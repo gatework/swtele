@@ -5,7 +5,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/set"
 )
 
 // Kind classifies an interface.
@@ -191,7 +191,7 @@ type Flap struct {
 }
 
 // Interfaces is the interface table of a device, kept in device order.
-type Interfaces struct {
+type Interfaces struct { //nolint:recvcheck // MarshalJSON must also encode non-addressable table values; mutators rebuild the receiver.
 	list  []*Interface
 	index map[string]int
 }

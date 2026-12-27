@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -227,18 +227,7 @@ var (
 				i.Media = strings.TrimSpace(m[3])
 			}
 		}},
-		{regexp.MustCompile(`^(\d+) (minute|second)s? (input|output) rate (\d+) bits/sec, (\d+) packets/sec`), func(m []string, i *swtele.Interface) {
-			unit := time.Second
-			if m[2] == "minute" {
-				unit = time.Minute
-			}
-			i.Rates.Window = time.Duration(clidoc.Int(m[1]).Or(0)) * unit
-			if m[3] == "input" {
-				i.Rates.InBps, i.Rates.InPps = clidoc.Float(m[4]), clidoc.Float(m[5])
-			} else {
-				i.Rates.OutBps, i.Rates.OutPps = clidoc.Float(m[4]), clidoc.Float(m[5])
-			}
-		}},
+
 		{regexp.MustCompile(`^Input queue: .*Total output drops: (\d+)`), func(m []string, i *swtele.Interface) { i.Counters.Out.Discards = clidoc.Uint(m[1]) }},
 		{regexp.MustCompile(`^Received (\d+) broadcasts \((\d+) (?:IP )?multicasts?\)`), func(m []string, i *swtele.Interface) {
 			i.Counters.In.Bcast, i.Counters.In.Multicst = clidoc.Uint(m[1]), clidoc.Uint(m[2])
@@ -270,7 +259,7 @@ func decodeInterfaces(doc *clidoc.Doc, st *state) {
 		}
 		doc.Mark(block[0])
 		for _, l := range block[1:] {
-			if ifLine(strings.TrimSpace(l.Text), i) {
+			if doc.CiscoRate(l, &i.Rates) || ifLine(strings.TrimSpace(l.Text), i) {
 				doc.Mark(l)
 			}
 		}

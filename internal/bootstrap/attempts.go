@@ -5,9 +5,9 @@ import (
 	"net/netip"
 	"path/filepath"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 // Attempts reads the selected current inventory's latest attempts. Historical batches never call it.

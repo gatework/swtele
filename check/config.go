@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/v2/assess"
 
 	"github.com/gatework/swtele"
 )
@@ -60,6 +60,9 @@ func each(t *Target, f func(i *swtele.Interface, p *swtele.PortConfig) *assess.F
 func configStale(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	c := t.Device.Config
+	if c == nil {
+		return nil
+	}
 	age := t.Device.Observed.Sub(c.At)
 	if c.At.IsZero() || age < time.Duration(in.Params.Integer("days"))*24*time.Hour {
 		return nil
@@ -134,7 +137,7 @@ func aggregateDrift(in assess.Input[*Target]) []assess.Finding {
 // global nor a port BPDU protection covers.
 func edgeUnguarded(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
-	if t.Device.Config.BPDUProtection.Or(false) {
+	if t.Device.Config == nil || t.Device.Config.BPDUProtection.Or(false) {
 		return nil
 	}
 	var ports []string
@@ -149,12 +152,18 @@ func edgeUnguarded(in assess.Input[*Target]) []assess.Finding {
 	f := finding(t, deviceSubject(t.Device), "边缘端口未开启 BPDU 保护",
 		fmt.Sprintf("%d 个边缘端口未受 BPDU 保护（如 %s），接入非法交换机时可能引发环路或根桥抢占", len(ports), strings.Join(ports[:min(3, len(ports))], "、")),
 		field("ports", len(ports)))
+	for _, port := range ports {
+		f.Fields = append(f.Fields, field("edge_port", port))
+	}
 	f.Remediation = &assess.Remediation{Summary: "全局开启 BPDU 保护", Commands: []string{"stp bpdu-protection", "spanning-tree port type edge bpduguard default"}}
 	return []assess.Finding{f}
 }
 
 func stpDisabled(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
+	if t.Device.Config == nil {
+		return nil
+	}
 	if en, ok := t.Device.Config.STPEnabled.Get(); !ok || en {
 		return nil
 	}

@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/overlay"

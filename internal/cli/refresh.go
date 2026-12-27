@@ -10,9 +10,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
@@ -21,7 +22,7 @@ import (
 
 // maxRefresh bounds a refresh from an analysis command; a whole-fleet
 // collection is swtele collect.
-const maxRefresh = 50
+const maxRefresh = workflow.MaxQueryRefresh
 
 // refreshSpec describes the runtime evidence an analysis requires:
 // the dimensions it reads, and the devices beyond the selection its
@@ -125,31 +126,17 @@ func (a *app) readLive(cmd *cobra.Command, s *session, args []string) error {
 	}
 	// A standalone live query starts with ledger identities. Do not dial a
 	// replacement that has inherited a selected management address.
-	for _, target := range targets {
-		if id, ok := s.r.Inventory.ByAddr(target.Identity.Mgmt); ok && !target.SameObservation(id) {
-			return invalid("设备 %s 的清单身份或视图已变更，请先采集新台账", target.Identity.Mgmt)
+	ids := make([]device.Device, 0, len(targets))
+	for _, d := range targets {
+		id, ok := s.r.Inventory.ByAddr(d.Identity.Mgmt)
+		if !ok {
+			id = d.Identity
+		} else if !d.SameObservation(id) {
+			return invalid("设备 %s 的清单身份或视图已变更，请先采集新台账", d.Identity.Mgmt)
 		}
+		ids = append(ids, id)
 	}
-	v, err := s.r.App.Live(cmd.Context(), targets, sp.dims)
-	if v == nil {
-		return err
-	}
-	a.readErr = err
-	s.r.Config.SetLocationPolicy(&v.Manifest)
-	s.replaceView(v)
-	if a.json {
-		a.freshness = ledgerFreshness(s, targets, sp)
-	}
-	return nil
-}
-
-func (s *session) replaceView(nv *workflow.View) {
-	keep := map[string]bool{}
-	for _, d := range s.devs {
-		keep[d.Identity.Mgmt.String()] = true
-	}
-	s.setView(nv)
-	s.devs = slices.DeleteFunc(nv.Ledger.Devices(), func(d *swtele.Device) bool { return !keep[d.Identity.Mgmt.String()] })
+	return a.readRuntimeTargets(cmd, s, sp, ids, cache.ModeLive, false)
 }
 
 // refreshNote tells on stderr what was collected, so that table output
@@ -203,23 +190,9 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	if err != nil {
 		return nil, err
 	}
-	ids, err := app.Refresher.Targets(sel.flags, base.Ledger)
+	targets, err := refreshTargets(app, base, sel)
 	if err != nil {
 		return nil, err
-	}
-	var targets []*swtele.Device
-	for _, id := range ids {
-		d := base.Ledger.ByMgmt(id.Mgmt)
-		if !d.Matches(sel.positional, id) {
-			continue
-		}
-		if d == nil {
-			d = swtele.New(id, time.Time{})
-		}
-		targets = append(targets, d)
-	}
-	if len(targets) == 0 {
-		return nil, errors.New("设备清单没有匹配的采集目标")
 	}
 	cfg, _, err := a.configs(ctx, s.r, configs)
 	if err != nil {
@@ -227,6 +200,9 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	}
 	events, finish := a.collectionProgress(cmd)
 	res, v, err := app.Refresh(ctx, base, workflow.RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, Configs: cfg, Inventory: true, Events: events})
+	if errors.Is(err, workflow.ErrRefreshLimit) {
+		return nil, errors.Join(invalid("查询补采超过 %d 台上限，请缩小选择范围或用 swtele collect 全量采集", maxRefresh), finish(""))
+	}
 	err = errors.Join(err, finish(res.Batch))
 	if err != nil && res.Batch != "" {
 		return nil, a.publishedError(err, nil, &res)
@@ -255,4 +231,26 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	s.setView(v.ForDevices(current, s.r.Inventory.All()))
 	s.devs = s.v.Ledger.Devices()
 	return s, nil
+}
+
+func refreshTargets(app *workflow.App, base *workflow.View, sel selection) ([]*swtele.Device, error) {
+	ids, err := app.Refresher.Targets(sel.flags, base.Ledger)
+	if err != nil {
+		return nil, err
+	}
+	var targets []*swtele.Device
+	for _, id := range ids {
+		d := base.Ledger.ByMgmt(id.Mgmt)
+		if !d.Matches(sel.positional, id) {
+			continue
+		}
+		if d == nil {
+			d = swtele.New(id, time.Time{})
+		}
+		targets = append(targets, d)
+	}
+	if len(targets) == 0 {
+		return nil, errors.New("设备清单没有匹配的采集目标")
+	}
+	return targets, nil
 }

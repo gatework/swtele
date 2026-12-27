@@ -8,20 +8,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"sync"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/lifecycle"
-	"github.com/gatework/netops/notify"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/assess"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/lifecycle"
+	"github.com/gatework/netops/v2/notify"
+	"github.com/gatework/netops/v2/secret"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/backup"
 	"github.com/gatework/swtele/adapter/oui"
@@ -88,6 +89,14 @@ type Config struct {
 	EventsFile string `yaml:"events_file"`
 }
 
+func (cfg Config) location() *time.Location {
+	hours := 8
+	if cfg.Timezone != nil {
+		hours = *cfg.Timezone
+	}
+	return time.FixedZone(fmt.Sprintf("UTC%+d", hours), hours*3600)
+}
+
 // Webhook posts watch events as signed JSON.
 type Webhook struct {
 	URL string `yaml:"url"`
@@ -100,6 +109,7 @@ type Webhook struct {
 
 // Resources are the wired dependencies of one run.
 type Resources struct {
+	Logger        *slog.Logger
 	boot          nboot.Env
 	settings      Settings
 	Environment   *nboot.Environment
@@ -135,6 +145,7 @@ func Load(ctx context.Context, env nboot.Env, explicit string) (*Resources, erro
 
 // Settings selects the configuration, network and optional historical input.
 type Settings struct {
+	Logger                     *slog.Logger
 	Path, EnvFile, Environment string
 	Disabled, Pinned, Offline  bool
 	// BoundEnvironment selects the service environment, including standalone mode.
@@ -170,40 +181,31 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 		return nil, ErrNoDataDir
 	}
 
-	hours := 8
-	if cfg.Timezone != nil {
-		hours = *cfg.Timezone
-	}
-	r := &Resources{boot: env, settings: opts, Environment: profile, Config: cfg, Path: path, Data: data, ConfigsDir: resolve(cfg.Configs), EventsFile: resolve(cfg.EventsFile),
-		Location: time.FixedZone(fmt.Sprintf("UTC%+d", hours), hours*3600)}
+	r := &Resources{Logger: opts.Logger, boot: env, settings: opts, Environment: profile, Config: cfg, Path: path, Data: data, ConfigsDir: resolve(cfg.Configs), EventsFile: resolve(cfg.EventsFile),
+		Location: cfg.location()}
 	if err := r.openApp(ctx, opts.ReadOnly); err != nil {
 		return nil, err
 	}
-	envFile := opts.EnvFile
-	if profile != nil {
-		envFile = cmp.Or(envFile, profile.EnvFile)
-	}
-	credentials := sync.OnceValues(func() (map[string]string, error) {
-		values, err := env.LoadCredentials(ctx, path, envFile, opts.Disabled)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
-		}
-		return values, nil
-	})
+	credentials := r.roundCredentials(ctx)
 	r.credentials = credentials
 	if !opts.Pinned && (cfg.Inventory != "" || cfg.Netdisco != nil || profile == nil) {
 		if err := wireInventory(ctx, r, resolve(cfg.Inventory), credentials, opts.Offline, opts.ReadOnly); err != nil {
 			return nil, err
 		}
 	}
-	if cfg.Policy != "" {
+	if cfg.Policy != "" && !opts.Pinned {
 		if r.Policy, err = loadPolicy(ctx, resolve(cfg.Policy)); err != nil {
 			return nil, err
 		}
 	}
-	if cfg.Lifecycle != "" {
+	r.App.PublishedLifecycle = []byte{}
+	if cfg.Lifecycle != "" && !opts.Pinned {
 		if r.Lifecycle, err = loadLifecycle(ctx, resolve(cfg.Lifecycle)); err != nil {
 			return nil, err
+		}
+		r.App.PublishedLifecycle, err = r.Lifecycle.Encode()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 		}
 	}
 	if !opts.Query && !opts.Pinned && !opts.Offline {
@@ -224,6 +226,22 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 		return nil, err
 	}
 	return r, nil
+}
+
+// Credentials are memoized only for the duration of one collection.
+func (r *Resources) roundCredentials(ctx context.Context) credentialSource {
+	env, opts, profile, path := r.boot, r.settings, r.Environment, r.Path
+	envFile := opts.EnvFile
+	if profile != nil {
+		envFile = cmp.Or(envFile, profile.EnvFile)
+	}
+	return sync.OnceValues(func() (map[string]string, error) {
+		values, err := env.LoadCredentials(ctx, path, envFile, opts.Disabled)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
+		}
+		return values, nil
+	})
 }
 
 func (r *Resources) openApp(ctx context.Context, readOnly bool) error {
@@ -333,10 +351,6 @@ func newApp(ctx context.Context, cfg Config, data string, readOnly bool) (*workf
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: %w", err)
 	}
-	hours := 8
-	if cfg.Timezone != nil {
-		hours = *cfg.Timezone
-	}
 	keep := 90
 	if cfg.HistoryDays > 0 {
 		keep = cfg.HistoryDays
@@ -346,7 +360,7 @@ func newApp(ctx context.Context, cfg Config, data string, readOnly bool) (*workf
 		Dimensions: func(platform string) []evidence.Dimension {
 			return vendors.ProfileDimensions(platform, cfg.ExtraCommands)
 		},
-		Decoder:    decoder{loc: time.FixedZone(fmt.Sprintf("UTC%+d", hours), hours*3600)},
+		Decoder:    decoder{loc: cfg.location()},
 		OpenSource: Source,
 	}
 	if cfg.RetentionBatches != nil {

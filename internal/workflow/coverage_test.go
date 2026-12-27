@@ -5,10 +5,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 )
@@ -24,7 +24,7 @@ func TestProjectionRespectsRound(t *testing.T) {
 		{Dimension: swtele.DimMemory, Status: evidence.StatusComplete, Source: cache.SourceFallback},
 	}}}}
 	v := &View{Manifest: m, Ledger: ledger.New("test", d.Observed, []*swtele.Device{d})}
-	risks, err := archiveAssess(t.Context(), v, assess.Policy{})
+	risks, err := archiveAssess(t.Context(), v, assess.Policy{}, AssessmentOptions{})
 	if err != nil || len(risks) != 1 {
 		t.Fatal(err, len(risks))
 	}

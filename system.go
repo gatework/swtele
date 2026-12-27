@@ -89,6 +89,17 @@ type CPULoad struct {
 	Min5 Opt[float64] `json:"min5,omitzero"` // last 5 minutes
 }
 
+// Utilization prefers a five-minute sample, then current utilization.
+// A device reporting only a one-minute sample is still measurable.
+func (c CPULoad) Utilization() (float64, bool) {
+	for _, p := range [...]Opt[float64]{c.Min5, c.Now, c.Min1} {
+		if p.OK && p.V >= 0 && p.V <= 100 {
+			return p.V, true
+		}
+	}
+	return 0, false
+}
+
 // MemoryUsage is the memory of one unit, in bytes.
 type MemoryUsage struct {
 	Unit  Unit        `json:"unit"`
@@ -102,10 +113,10 @@ type MemoryUsage struct {
 
 // UsedPercent returns the memory utilization in percent.
 func (m MemoryUsage) UsedPercent() (float64, bool) {
-	if r, ok := m.FreeRatio.Get(); ok {
+	if r, ok := m.FreeRatio.Get(); ok && r >= 0 && r <= 100 {
 		return 100 - r, true
 	}
-	if m.Total.OK && m.Total.V > 0 && m.Used.OK {
+	if m.Total.OK && m.Total.V > 0 && m.Used.OK && m.Used.V <= m.Total.V {
 		return float64(m.Used.V) * 100 / float64(m.Total.V), true
 	}
 	return 0, false

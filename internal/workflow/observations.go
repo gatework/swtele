@@ -3,8 +3,8 @@ package workflow
 import (
 	"net/netip"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -31,7 +31,7 @@ func observations(v *View) batchObservations {
 		}
 	}
 	for _, rc := range m.Receipts {
-		if !rc.Stored {
+		if ledger.IdentityConflict(rc) || rc.Source == cache.SourceUnavailable {
 			o.unavailable[rc.Device.Mgmt.String()] = true
 		}
 	}

@@ -9,12 +9,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/lifecycle"
-	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/lifecycle"
+	"github.com/gatework/netops/v2/report"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 )
@@ -142,7 +142,6 @@ func compareUptime(a, b string) int {
 }
 
 func (a *app) softwareDetails(o *outFlags, s *session, devices []*swtele.Device, verdicts map[*swtele.Device]lifecycle.Verdict) error {
-	o.schema = "swtele.assets.software.detail.v1"
 	t := &report.Table{Columns: []string{"设备", "地址", "平台", "型号", "运行版本", "在线时长", "观测时间", "证据状态", "合规"}}
 	rows := make([]softwareDetail, 0, len(devices))
 	for _, d := range devices {

@@ -7,8 +7,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
 )
 
 // OperatorCommands returns a fresh command tree for operation discovery.

@@ -7,15 +7,15 @@ import (
 
 	"strconv"
 
-	ncli "github.com/gatework/netops/cli"
+	ncli "github.com/gatework/netops/v2/cli"
 
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/swtele/internal/bootstrap"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/report"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/report"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/swtele"
 

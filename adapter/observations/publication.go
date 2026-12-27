@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/overlay"
 )

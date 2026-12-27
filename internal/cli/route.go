@@ -10,9 +10,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/report"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/query"
@@ -46,7 +46,7 @@ func (a *app) routeCmd() *cobra.Command {
 			}
 			skew := cmp.Or(s.v.Manifest.ObservationSkew, s.r.Config.ObservationSkew, 30*time.Minute)
 			flags := cmd.Flags()
-			focused := a.human(&o) && !detail && !flags.Changed("sort") && !flags.Changed("desc-order") && !flags.Changed("limit")
+			focused := a.human(&o) && !detail && !flags.Changed("sort") && !flags.Changed("desc-order") && !o.paged()
 			if prefix.IsValid() {
 				return a.showRoutePrefix(cmd, s, prefix, vrf, skew, focused, &o)
 			}

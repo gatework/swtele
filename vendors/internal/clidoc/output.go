@@ -6,10 +6,10 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // Issue codes.
@@ -46,6 +46,8 @@ type Doc struct {
 	scan    *parse.Scanner
 	failed  string
 	failure failure.Code
+	// Local errors limit only the named dimension of a multi-purpose command.
+	partial map[evidence.Dimension][]evidence.Issue
 }
 
 // open prepares output o of device. A transport failure, or a body the CLI
@@ -151,6 +153,21 @@ func (d *Doc) Issue(code string, l *parse.Line, fields ...evidence.Field) {
 		n = l.Number
 	}
 	d.scan.Issue(code, n, fields...)
+}
+
+// Degrade marks a recognized but invalid field, or a missing required fact.
+// Unknown syntax and command failures still apply to every dimension.
+func (d *Doc) Degrade(dim evidence.Dimension, code string, l *parse.Line) {
+	if d.partial == nil {
+		d.partial = make(map[evidence.Dimension][]evidence.Issue)
+	}
+	source := d.Source
+	if l != nil {
+		source = source.At(l.Number)
+	}
+	d.partial[dim] = append(d.partial[dim], evidence.Issue{
+		Code: code, Source: &source, Fields: []evidence.Field{{Key: "dimension", Value: string(dim)}},
+	})
 }
 
 // CheckCount consumes a labelled total and compares it with decoded records.

@@ -11,8 +11,8 @@ import (
 	"strings"
 
 	"github.com/gatework/fabric/observation"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/store/snapshot"
 	wireless "github.com/gatework/wireless/observation"
 
 	"github.com/gatework/swtele/overlay"

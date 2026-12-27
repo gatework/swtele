@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/metrics"

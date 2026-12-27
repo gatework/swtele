@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
-	netop "github.com/gatework/netops/operator"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	netop "github.com/gatework/netops/v2/operator"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"

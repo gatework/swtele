@@ -6,13 +6,13 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
 )
@@ -47,7 +47,7 @@ func (a *nativeConfigArchive) save(ctx context.Context, state *nativeDevice, tex
 	key := raw.DeviceKey
 	state.configCommands = make([]cache.CommandReceipt, 0, len(raw.Outputs))
 	for _, o := range raw.Outputs {
-		state.configCommands = append(state.configCommands, cache.CommandReceipt{Command: o.Command, Source: source, ObservedAt: o.RecordedAt, Digest: o.Digest(), Failure: o.Failure})
+		state.configCommands = append(state.configCommands, cache.CommandReceipt{CollectionID: o.CollectionID, Identity: o.Identity, Command: o.Command, Source: source, ObservedAt: o.RecordedAt, Digest: o.Digest(), Failure: o.Failure})
 	}
 	if err != nil {
 		return "", err
@@ -57,6 +57,9 @@ func (a *nativeConfigArchive) save(ctx context.Context, state *nativeDevice, tex
 	}
 	now := time.Now()
 	for i, o := range raw.Outputs {
+		if o.Identity == cache.IdentityMismatch {
+			return "", failure.New(failure.CodeDrifted, "configuration identity")
+		}
 		if !o.OK() || o.Command != state.profile.config[i] || o.RecordedAt.IsZero() || o.RecordedAt.After(now) {
 			return "", failure.New(failure.CodeIncomplete, "configuration procedure")
 		}
@@ -79,31 +82,28 @@ func (a *nativeConfigArchive) save(ctx context.Context, state *nativeDevice, tex
 }
 
 func (s *nativeDevice) configReceipt() cache.DimensionReceipt {
-	rc := cache.DimensionReceipt{Dimension: swtele.DimConfigBackup, Source: cache.SourceCollected, Commands: s.configCommands, Status: evidence.StatusFailed}
-	if s.backup.Backup != nil {
-		if len(rc.Commands) > 0 {
-			rc.Source = rc.Commands[0].Source
-		}
-		rc.ObservedAt = s.backup.Backup.At
-		rc.Status = evidence.StatusComplete
-	} else if len(rc.Commands) == 0 {
-		rc.Source = cache.SourceUnavailable
+	commands := s.configCommands
+	if len(commands) == 0 {
 		for _, cmd := range s.profile.config {
-			rc.Commands = append(rc.Commands, cache.CommandReceipt{Command: cmd, Source: cache.SourceUnavailable, Failure: s.backup.Failure})
+			commands = append(commands, cache.CommandReceipt{Command: cmd, Source: cache.SourceUnavailable, Failure: s.backup.Failure})
 		}
+	}
+	rc := cache.SummarizeCommands(swtele.DimConfigBackup, commands)
+	if s.backup.Backup == nil {
+		rc.Status = evidence.StatusFailed
 	}
 	return rc
 }
 
 func procedureDigest(raw capture.Capture) evidence.Digest {
-	h := evidence.NewHasher("swtele.configuration-procedure.v1").String("key", raw.DeviceKey)
+	h := evidence.NewHasher("swtele.configuration-procedure.v2").String("key", raw.DeviceKey)
 	for _, o := range raw.Outputs {
 		prompt := cmp.Or(o.Prompt, raw.Prompt)
 		before, after := prompt, prompt
 		if o.RecordedPrompts != nil {
 			before, after = o.RecordedPrompts.Before, o.RecordedPrompts.After
 		}
-		h.String("command", o.Command).String("sha256", string(o.Digest())).String("at", o.RecordedAt.UTC().Format(time.RFC3339Nano)).Int("duration_ms", o.Duration.Milliseconds()).String("before", before).String("after", after)
+		h.String("command", o.Command).String("collection", o.CollectionID).String("identity", string(o.Identity)).String("sha256", string(o.Digest())).String("at", o.RecordedAt.UTC().Format(time.RFC3339Nano)).Int("duration_ms", o.Duration.Milliseconds()).String("before", before).String("after", after)
 	}
 	return h.Sum()
 }

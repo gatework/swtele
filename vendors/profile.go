@@ -1,8 +1,11 @@
 package vendors
 
 import (
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"maps"
+	"slices"
+
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // HasProfile reports whether the platform has online collection commands.
@@ -23,11 +26,5 @@ func ProfileDimensions(platform string, extra bool) []evidence.Dimension {
 	return (RuntimeProfile{Extra: extra}).Dimensions(platform)
 }
 
-// Platforms lists the platform keys with a profile.
-func Platforms() []string {
-	out := make([]string, 0, len(aliases))
-	for k := range aliases {
-		out = append(out, k)
-	}
-	return out
-}
+// Platforms lists the platform keys with a profile in lexical order.
+func Platforms() []string { return slices.Sorted(maps.Keys(aliases)) }

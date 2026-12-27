@@ -1,12 +1,11 @@
 package nxos
 
 import (
-	"net/netip"
 	"regexp"
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/parse"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -59,22 +58,14 @@ func decodeARPSection(doc *clidoc.Doc, st *state, vrf string, lines []parse.Line
 }
 
 func arpEntry(m []string) (swtele.ARPEntry, bool) {
-	e := swtele.ARPEntry{Interface: longName(m[4]), Kind: strings.TrimSpace(m[5])}
-	ip, err := netip.ParseAddr(m[1])
-	if err != nil || !ip.Is4() {
-		return e, false
+	e, ok := (clidoc.ARPCells{IP: m[1], MAC: m[3]}).Entry()
+	if !ok {
+		return swtele.ARPEntry{}, false
 	}
-	e.IP = ip
+	e.Interface, e.Kind = longName(m[4]), strings.TrimSpace(m[5])
 	if !clidoc.Null(m[2]) {
 		e.Age = arpAge(m[2])
 		if !e.Age.OK {
-			return e, false
-		}
-	}
-	e.Incomplete = strings.EqualFold(m[3], "incomplete")
-	if !e.Incomplete {
-		e.MAC, err = swtele.ParseMAC(m[3])
-		if err != nil || e.MAC.IsZero() {
 			return e, false
 		}
 	}

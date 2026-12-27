@@ -9,7 +9,7 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 )

@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	op "github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store/artifact"
+	op "github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store/artifact"
 )
 
 func declareHandoff(s scope, id string, item *op.Operation, properties fields) {
@@ -83,7 +83,7 @@ func declareHandoff(s scope, id string, item *op.Operation, properties fields) {
 func renderHandoff(id string, spec op.Operation, required []string, properties, args fields) fields {
 	for _, key := range required {
 		if args[key] == nil {
-			return invalid(id)
+			return invalid(id, args)
 		}
 	}
 	spec.Route = slices.Clone(spec.Route)
@@ -95,26 +95,26 @@ func renderHandoff(id string, spec op.Operation, required []string, properties, 
 	for _, key := range slices.Sorted(maps.Keys(args)) {
 		field, ok := properties[key].(fields)
 		if !ok {
-			return invalid(id)
+			return invalid(id, args)
 		}
 		value := args[key]
 		if key == "file" {
 			name, ok := value.(string)
 			if !ok || !artifact.ValidRef(name) {
-				return invalid(id)
+				return invalid(id, args)
 			}
 		}
 		if _, ok := field["x-gatework-cli-placeholder"].(string); ok {
 			s, ok := value.(string)
 			if !ok || s == "" || strings.ContainsAny(s, "\x00\r\n") {
-				return invalid(id)
+				return invalid(id, args)
 			}
 			spec.Route[len(spec.Route)-1] = s
 			continue
 		}
 		words := handoffFlags(key, value)
 		if len(words) == 0 {
-			return invalid(id)
+			return invalid(id, args)
 		}
 		flags = append(flags, words...)
 	}

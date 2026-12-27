@@ -43,7 +43,10 @@ func decodeMonitor(doc *clidoc.Doc, st *state) {
 			if inCores && !done {
 				sum, n := 0.0, 0
 				for f := range strings.FieldsSeq(text) {
-					if v := clidoc.Float(f); v.OK {
+					if f == "*" {
+						continue
+					}
+					if v := doc.Percentage(swtele.DimCPU, &l, f); v.OK {
 						sum += v.V
 						n++
 					}
@@ -61,7 +64,7 @@ func decodeMonitor(doc *clidoc.Doc, st *state) {
 }
 
 var (
-	topCPU  = regexp.MustCompile(`^%Cpu\(s\):.*?([\d.]+) id`)
+	topCPU  = regexp.MustCompile(`^%Cpu\(s\):.*?\s(\S+) id\b`)
 	topMem  = regexp.MustCompile(`^MiB Mem\s*:\s*([\d.]+) total,\s*([\d.]+) free,\s*([\d.]+) used`)
 	topAvl  = regexp.MustCompile(`^MiB Swap:.*?([\d.]+) avail Mem`)
 	topSkip = regexp.MustCompile(`^(?:top - |Tasks:|MiB Swap:|\s*PID\s+USER|\s*\d+\s+\S*\s+-?\d+|\s*\d+\s+-?\d+\s+-?\d+)`)
@@ -76,15 +79,19 @@ func decodeResources(doc *clidoc.Doc, st *state) {
 		switch {
 		case blank(text):
 		case topCPU.MatchString(text):
-			idle := clidoc.Float(topCPU.FindStringSubmatch(text)[1])
-			st.dev.System.CPU = append(st.dev.System.CPU, swtele.CPULoad{Unit: swtele.Unit{Slot: 0}, Now: swtele.Some(100 - idle.V)})
+			if idle := doc.Percentage(swtele.DimCPU, &l, topCPU.FindStringSubmatch(text)[1]); idle.OK {
+				st.dev.System.CPU = append(st.dev.System.CPU, swtele.CPULoad{Unit: swtele.Unit{Slot: 0}, Now: swtele.Some(100 - idle.V)})
+			}
 		case topMem.MatchString(text):
 			m := topMem.FindStringSubmatch(text)
-			mib := func(s string) swtele.Opt[uint64] { return swtele.Some(uint64(clidoc.Float(s).V * 1024 * 1024)) }
-			mem.Total, mem.Free, mem.Used = mib(m[1]), mib(m[2]), mib(m[3])
+			mem.Total, mem.Free, mem.Used = doc.MiB(&l, m[1]), doc.MiB(&l, m[2]), doc.MiB(&l, m[3])
 		case topAvl.MatchString(text):
-			if avail := clidoc.Float(topAvl.FindStringSubmatch(text)[1]); avail.OK && mem.Total.V > 0 {
-				mem.FreeRatio = swtele.Some(avail.V * 1024 * 1024 * 100 / float64(mem.Total.V))
+			if avail := doc.MiB(&l, topAvl.FindStringSubmatch(text)[1]); avail.OK && mem.Total.V > 0 {
+				if avail.V <= mem.Total.V {
+					mem.FreeRatio = swtele.Some(float64(avail.V) * 100 / float64(mem.Total.V))
+				} else {
+					doc.Degrade(swtele.DimMemory, clidoc.IssueValue, &l)
+				}
 			}
 		case topSkip.MatchString(text):
 		default:
@@ -173,19 +180,15 @@ func decodeARP(doc *clidoc.Doc, st *state) {
 		case blank(l.Text), tblInfo.MatchString(l.Text):
 		case arpRow.MatchString(l.Text):
 			m := arpRow.FindStringSubmatch(l.Text)
-			e := swtele.ARPEntry{Interface: m[1], Kind: m[5]}
-			e.IP, _ = netip.ParseAddr(m[2])
-			if mac, err := swtele.ParseMAC(m[3]); err == nil {
-				e.MAC = mac
-			} else {
-				e.Incomplete = true
+			vlan, named := strings.CutPrefix(m[1], "vlan.")
+			if !named {
+				vlan = ""
 			}
-			if ttl := clidoc.Int(m[6]); ttl.OK {
-				e.Age = swtele.Some(time.Duration(ttl.V) * time.Second)
+			e, ok := (clidoc.ARPCells{IP: m[2], MAC: m[3], Age: m[6], AgeUnit: time.Second, VLAN: vlan}).Entry()
+			if !ok {
+				continue
 			}
-			if vlan, ok := strings.CutPrefix(m[1], "vlan."); ok {
-				e.VLAN = clidoc.Int(vlan).Or(0)
-			}
+			e.Interface, e.Kind = m[1], m[5]
 			st.dev.L3.ARP = append(st.dev.L3.ARP, e)
 		default:
 			continue

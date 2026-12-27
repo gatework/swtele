@@ -49,7 +49,7 @@ func (l *attachment) overlayLevel(matches []Match, skew time.Duration) {
 		l.MAC, _ = swtele.ParseMAC(matches[0].MAC)
 	}
 	for _, m := range matches {
-		if !l.MAC.IsZero() && l.MAC.String() != m.MAC {
+		if !l.MAC.IsZero() && l.MAC.String() != m.MAC || slices.ContainsFunc(l.Bindings, func(b locate.Binding) bool { return !sameNetwork(b.VRF, b.VLAN, m.Binding) }) {
 			l.ScopeAmbiguous = true
 		}
 		switch {
@@ -60,7 +60,7 @@ func (l *attachment) overlayLevel(matches []Match, skew time.Duration) {
 			}
 			l.ScopeAmbiguous = l.ScopeAmbiguous || conflict
 		case level == "wireless_ap":
-		case len(m.Ports) > 0:
+		case m.Status.Complete() && slices.ContainsFunc(m.Ports, func(p Binding) bool { return p.Status.Complete() }):
 			level = "leaf_port"
 		case m.Remote.IsValid() && level == "binding":
 			level = "vtep"
@@ -124,8 +124,15 @@ func withinWindow(skew time.Duration, times ...time.Time) bool {
 	if skew <= 0 {
 		return true
 	}
-	first, last := slices.MinFunc(times, time.Time.Compare), slices.MaxFunc(times, time.Time.Compare)
-	return !first.IsZero() && last.Sub(first) <= skew
+	var w topology.Window
+	for _, at := range times {
+		var ok bool
+		w, ok = w.Add(at, skew)
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // Parallel VTEP or leaf paths establish one attachment only if they converge.
@@ -161,6 +168,9 @@ func Downstream(result Result, l *ledger.Ledger, g *topology.Graph, opts locate.
 	var locations []locate.Location
 	x := locate.New(l, g, opts)
 	for _, m := range result.Matches {
+		if !m.Status.Complete() {
+			continue
+		}
 		for _, p := range m.Ports {
 			k := key{p.Device, swtele.InterfaceKey(p.Port), p.MAC, p.VLAN}
 			d := l.Device(p.Device.String())

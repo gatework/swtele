@@ -8,17 +8,20 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/batch"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/job"
-	"github.com/gatework/netops/notify"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/batch"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/job"
+	"github.com/gatework/netops/v2/notify"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele/adapter/observations"
 	"github.com/gatework/swtele/adapter/sqlite"
@@ -85,13 +88,20 @@ func validateSettings(cfg *Config) error {
 	return nil
 }
 
+// WatchSchedule resolves cron in the configured display timezone. Intervals
+// remain elapsed durations independent of the process host's timezone.
+func (cfg Config) WatchSchedule(expr string) (job.Spec, error) {
+	return job.ParseSpec(expr, cfg.location())
+}
+
 // Validate operators' settings before opening a store or resolving any secrets.
 func validateOperations(cfg *Config) error {
+	const maxDays = int(math.MaxInt64 / (24 * time.Hour))
 	p := cfg.retention()
 	switch {
 	case cfg.InventorySyncInterval < 0:
 		return nboot.FieldError("inventory_sync_interval")
-	case cfg.HistoryDays < 0:
+	case cfg.HistoryDays < 0 || cfg.HistoryDays > maxDays:
 		return nboot.FieldError("history_days")
 	case cfg.RetentionBatches != nil && *cfg.RetentionBatches < 0:
 		return nboot.FieldError("retention_batches")
@@ -99,20 +109,19 @@ func validateOperations(cfg *Config) error {
 		return nboot.FieldError("trunk_limit")
 	case cfg.Timezone != nil && (*cfg.Timezone < -12 || *cfg.Timezone > 14):
 		return nboot.FieldError("timezone")
-	case p.DetailDays < 1 || p.SampleDays < 1 || p.DailyDays < p.SampleDays || p.EndpointDays < 1:
+	case max(p.DetailDays, p.SampleDays, p.DailyDays, p.EndpointDays) > maxDays || p.DetailDays < 1 || p.SampleDays < 1 || p.DailyDays < p.SampleDays || p.EndpointDays < 1:
 		return nboot.FieldError("history_retention")
 	case cfg.SSH.Port < 0 || cfg.SSH.Port > 65535:
 		return nboot.FieldError("ssh.port")
-	case cfg.SSH.ConnectRetries < 0:
+	case cfg.SSH.ConnectRetries < 0 || cfg.SSH.ConnectRetries > 5:
 		return nboot.FieldError("ssh.connect_retries")
 	}
-	switch cfg.SSH.HostKeyPolicy {
-	case "", "strict", "accept-new", "replace":
-	default:
+	ssh := nboot.SSHSettings{Port: cfg.SSH.Port, ConnectRetries: cfg.SSH.ConnectRetries, HostKeyPolicy: cfg.SSH.HostKeyPolicy, KnownHosts: cfg.SSH.KnownHosts}
+	if err := ssh.Validate(); err != nil {
 		return nboot.FieldError("ssh.host_key_policy")
 	}
 	if cfg.Schedule != "" {
-		if _, err := job.ParseSpec(cfg.Schedule, time.UTC); err != nil {
+		if _, err := cfg.WatchSchedule(cfg.Schedule); err != nil {
 			return nboot.FieldError("schedule")
 		}
 	}
@@ -135,7 +144,7 @@ func (cfg Config) SetLocationPolicy(m *ledger.Manifest) {
 	m.ObservationSkew = cmp.Or(cfg.ObservationSkew, 30*time.Minute)
 }
 
-func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) error {
+func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest, selected map[netip.Addr]device.Device) error {
 	// A scoped refresh carries the exact external evidence of its baseline.
 	// A full collection stages freshly prepared sources through CollectionRound.
 	parentID := m.ReplayedFrom
@@ -169,17 +178,13 @@ func (r *Resources) freezeObservations(ctx context.Context, m *ledger.Manifest) 
 	if r.settings.NativeOnly || len(r.Config.ObservationSources) == 0 {
 		return nil
 	}
-	return r.freezeConfiguredSources(ctx, m)
+	return r.freezeConfiguredSources(ctx, m, selected)
 }
 
-func (r *Resources) freezeConfiguredSources(ctx context.Context, m *ledger.Manifest) error {
+func (r *Resources) freezeConfiguredSources(ctx context.Context, m *ledger.Manifest, selected map[netip.Addr]device.Device) error {
 	sources := make([]overlay.Snapshot, 0, len(r.Config.ObservationSources))
 	for _, src := range r.Config.ObservationSources {
 		if src.CollectionID != "" {
-			selected := make(map[netip.Addr]device.Device, len(m.Index))
-			for _, e := range m.Index {
-				selected[e.Identity.Mgmt.Unmap()] = e.Identity
-			}
 			round := r.NewCollectionRound(nil, nil)
 			rec := ledger.CollectionSource{Name: src.Name, Kind: string(src.Kind), CollectionID: src.CollectionID}
 			round.consumeCollection(ctx, &rec, selected, time.Time{}, time.Now().UTC(), false, false)
@@ -193,13 +198,41 @@ func (r *Resources) freezeConfiguredSources(ctx context.Context, m *ledger.Manif
 		if src.Path == "" {
 			continue
 		}
-		snap, err := observations.Read(ctx, src.Kind, src.Name, src.Path)
+		snap, err := r.readConfiguredExport(ctx, src, selected)
 		if err != nil {
 			return fmt.Errorf("bootstrap: freeze observation source %s: %w", src.Name, err)
 		}
 		sources = append(sources, snap)
 	}
 	return stageObservations(m, sources)
+}
+
+func (r *Resources) readConfiguredExport(ctx context.Context, src ObservationSource, selected map[netip.Addr]device.Device) (overlay.Snapshot, error) {
+	snap := overlay.Snapshot{Kind: src.Kind, Origin: src.Name}
+	path, err := filepath.EvalSymlinks(src.Path)
+	if err != nil {
+		return snap, err
+	}
+	dirs, err := snapshot.List(path)
+	if err != nil {
+		return snap, err
+	}
+	for _, dir := range dirs {
+		h, err := netip.ParseAddr(filepath.Base(dir))
+		d, ok := selected[h.Unmap()]
+		if err != nil || !ok {
+			continue
+		}
+		c, err := snapshot.ReadExport(ctx, dir, r.boot.EnvironmentName(r.Environment), d)
+		if err != nil {
+			return snap, err
+		}
+		if ledger.CaptureConflict(c) {
+			return snap, errors.New("bootstrap: external observation identity mismatch")
+		}
+		observations.AppendDevice(ctx, &snap, c)
+	}
+	return snap, ctx.Err()
 }
 
 func stageObservations(m *ledger.Manifest, sources []overlay.Snapshot) error {

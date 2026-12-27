@@ -10,8 +10,8 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/ledger"
@@ -21,7 +21,7 @@ import (
 //go:embed history_archive.sql
 var schema string
 
-const historySchemaVersion = 6
+const historySchemaVersion = 7
 
 // History shares the caller's database and does not close it.
 type History struct{ db *sql.DB }
@@ -120,6 +120,11 @@ type riskAssessment struct {
 
 func writeAnalysis(ctx context.Context, tx *sql.Tx, p history.Projection) error {
 	m := p.Manifest
+	for _, g := range p.Gaps {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO hist_gap VALUES(?,?,?,?,?,?,?,?,?)", m.Batch, p.Previous, m.At.UnixNano(), g.Mgmt, g.Batch, g.Dimension, g.Kind, g.Reason, g.Key); err != nil {
+			return storageError("insert comparison gap", err)
+		}
+	}
 	for _, c := range p.Changes {
 		row := history.ArchivedChange{Change: c}
 		if d := p.Ledger.Device(c.Mgmt); d != nil {
@@ -388,6 +393,19 @@ func (h *History) Risks(ctx context.Context, from, to time.Time) ([]history.Risk
 		x.Assessment, x.DeviceID = saved.Assessment, saved.DeviceID
 		return x, storageError("decode risk assessment", err)
 	}, "SELECT batch,at,host,policy,policy_source,scope,coverage,assessment FROM hist_risk WHERE at>=? AND at<? ORDER BY at,batch,host", lo, hi)
+}
+
+// Gaps returns non-comparable observations separately from verified changes.
+func (h *History) Gaps(ctx context.Context, from, to time.Time) ([]history.ComparisonGap, error) {
+	lo, hi := bounds(from, to)
+	return scanRows(ctx, h.db, func(r *sql.Rows) (history.ComparisonGap, error) {
+		var x history.ComparisonGap
+		var at int64
+		g := &x.Gap
+		err := r.Scan(&x.Batch, &x.Previous, &at, &g.Mgmt, &g.Batch, &g.Dimension, &g.Kind, &g.Reason, &g.Key)
+		x.At = stamp(at)
+		return x, storageError("decode comparison gap", err)
+	}, "SELECT batch,previous,at,host,side,dimension,kind,reason,object_key FROM hist_gap WHERE at>=? AND at<? ORDER BY at,batch,host,kind,rowid", lo, hi)
 }
 
 // Changes reports the stored, coverage-qualified comparisons.

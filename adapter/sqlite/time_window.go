@@ -8,7 +8,7 @@ import (
 	"math/big"
 	"time"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/locate"
@@ -63,7 +63,9 @@ func metricQuery(query, order string, m metrics.Metric, from, to time.Time, filt
 // Samples returns exact, ordered sample series by observation time. The first
 // point of each requested interval carries no inferred counter growth.
 func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.Time, filter history.MetricFilter) ([]metrics.Series, error) {
-	query, args := metricQuery(`SELECT host,generation,i.device_id,name,port_key,port,batch,sampled,value,i.identity FROM hist_sample s JOIN hist_identity i ON i.id=s.identity
+	query, args := metricQuery(`SELECT host,generation,i.device_id,name,port_key,port,batch,sampled,value,i.identity,
+ (SELECT MAX(g.at) FROM hist_metric_gap g WHERE g.metric=s.metric AND g.host=s.host AND g.generation=s.generation AND g.at<=s.sampled)
+ FROM hist_sample s JOIN hist_identity i ON i.id=s.identity
      WHERE metric=? AND sampled>=? AND sampled<?`, "host,generation,port_key,sampled", m, from, to, filter)
 	rows, err := h.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -77,7 +79,8 @@ func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.T
 		var host, generation, deviceID, name, key, port, batch, v string
 		var at int64
 		var ident []byte
-		if err := rows.Scan(&host, &generation, &deviceID, &name, &key, &port, &batch, &at, &v, &ident); err != nil {
+		var interrupted sql.NullInt64
+		if err := rows.Scan(&host, &generation, &deviceID, &name, &key, &port, &batch, &at, &v, &ident, &interrupted); err != nil {
 			return nil, fmt.Errorf("sqlite: metric sample: %w", err)
 		}
 		match, err := matchesMetric(filter, ident, name)
@@ -97,7 +100,10 @@ func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.T
 		}
 		s := &out[len(out)-1]
 		p := metrics.Point{Batch: batch, At: stamp(at), Value: json.Number(v)}
-		if n := len(s.Points); n > 0 && m.Counter() {
+		if n := len(s.Points); n > 0 && interrupted.Valid && interrupted.Int64 > s.Points[n-1].At.UnixNano() {
+			p.AfterGap = true
+		}
+		if n := len(s.Points); n > 0 && m.Counter() && !p.AfterGap {
 			prior := s.Points[n-1]
 			elapsed := p.At.Sub(prior.At)
 			p.CounterChange = swtele.CounterDelta(swtele.Some(counter(prior.Value)), swtele.Some(counter(p.Value)), elapsed)
@@ -127,7 +133,8 @@ func (h *History) Daily(ctx context.Context, m metrics.Metric, from, to time.Tim
 	if m.Counter() {
 		prior = priorSummary
 	}
-	query, args := metricQuery(`SELECT d.summary, `+prior+`
+	query, args := metricQuery(`SELECT d.summary, `+prior+`,
+ (SELECT MAX(g.at) FROM hist_metric_gap g WHERE g.metric=d.metric AND g.host=d.host AND g.generation=d.generation AND g.at<=CAST(d.summary->>'$.last_at' AS INTEGER))
      FROM hist_day d WHERE metric=? AND day>=? AND day<?`, "day,host,generation,port_key", m, from, to, filter)
 	rows, err := h.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -140,7 +147,8 @@ func (h *History) Daily(ctx context.Context, m metrics.Metric, from, to time.Tim
 	for rows.Next() {
 		var raw, baseline []byte
 		var x dayBucket
-		if err := rows.Scan(&raw, &baseline); err != nil {
+		var interrupted sql.NullInt64
+		if err := rows.Scan(&raw, &baseline, &interrupted); err != nil {
 			return nil, storageError("read daily series", err)
 		}
 		if err := json.Unmarshal(raw, &x); err != nil {
@@ -152,9 +160,18 @@ func (h *History) Daily(ctx context.Context, m metrics.Metric, from, to time.Tim
 				return nil, storageError("decode metric baseline", err)
 			}
 		}
+		if interrupted.Valid && interrupted.Int64 > prev.LastAt {
+			prev = dayRun{}
+		}
 		value, err := x.selected(filter, prev)
 		if err != nil {
 			return nil, err
+		}
+		// A sealed bucket cannot be split after raw samples expire. Keep
+		// count/min/max but withhold any interval crossing missing evidence.
+		if interrupted.Valid && interrupted.Int64 >= x.Day.UnixNano() {
+			value.Interrupted = true
+			value.Growth, value.Intervals, value.ElapsedSeconds, value.PerHour, value.Resets = "", 0, 0, nil, 0
 		}
 		if value.Count > 0 {
 			out = append(out, value)

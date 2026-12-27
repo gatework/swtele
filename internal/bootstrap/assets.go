@@ -6,7 +6,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/ledger"
 )

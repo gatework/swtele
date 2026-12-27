@@ -9,14 +9,14 @@ import (
 	"testing"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store/environment"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store/environment"
 	"github.com/gatework/netparse/observation"
 	"github.com/gatework/swtele/overlay"
 )
@@ -64,7 +64,8 @@ func sourceEvidence(t *testing.T, d device.Device, at time.Time) environment.Mem
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := cache.Receipt{Device: d, Source: cache.SourceCollected, Stored: true}
+	// The pinned member remains replayable even if a newer snapshot won.
+	r := cache.Receipt{Device: d, Source: cache.SourceCollected, Stored: false}
 	for i, o := range outputs {
 		dim := evidence.Dimension("other")
 		if i == 0 {

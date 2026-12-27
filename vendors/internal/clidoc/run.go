@@ -6,9 +6,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 
 	"github.com/gatework/swtele"
 )
@@ -127,6 +127,7 @@ func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, ind
 	}
 	before := len(dev.L3.Forwarding)
 	prefixes := len(dev.L3.Prefixes)
+	cpu, memory := len(dev.System.CPU), len(dev.System.Memory)
 	if s.RouteLookup != nil {
 		obs, _ := s.RouteLookup(out.Command)
 		dev.L3.Lookups = append(dev.L3.Lookups, obs)
@@ -146,6 +147,9 @@ func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, ind
 	if routing && doc.Failed() == "" {
 		checkRouteTables(doc, dev.L3.Forwarding[before:])
 	}
+	if doc.Failed() == "" && !doc.Empty() {
+		doc.checkResources(s.Dims, dev.System.CPU[cpu:], dev.System.Memory[memory:])
+	}
 	status, issues := doc.Finish()
 	for i := prefixes; i < len(dev.L3.Prefixes); i++ {
 		dev.L3.Prefixes[i].ObservedAt = out.RecordedAt.UTC()
@@ -157,13 +161,20 @@ func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, ind
 	if routing {
 		recordRouteTables(dev, before, out.RecordedAt, status)
 	}
+	overall := status
 	for _, dim := range s.Dims {
-		dev.Observe(dim, status)
+		outcome := status
+		if local := doc.partial[dim]; len(local) != 0 {
+			issues = append(issues, local...)
+			outcome = evidence.Worse(status, evidence.StatusPartial)
+			overall = outcome
+		}
+		dev.Observe(dim, outcome)
 		dev.Collect(dim, out.RecordedAt)
 	}
 	dev.Issues = append(dev.Issues, issues...)
 	if on != nil {
-		on(doc.report(index, s.Command, status, issues))
+		on(doc.report(index, s.Command, overall, issues))
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("clidoc: %w", err)

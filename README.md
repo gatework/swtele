@@ -1,5 +1,7 @@
 # swtele
 
+[运行检查与验收](docs/runtime-contract.md) · [升级与数据隔离](docs/migration-v2.md) · [MCP 证据表](docs/mcp-readiness.md)
+
 swtele 是网络设备运行态台账。它解析 H3C Comware、Cisco NX-OS、Cisco IOS-XE、Hillstone StoneOS、Radware Alteon 和 PAN-OS 的运行态回显，为每台设备建立厂商无关的对象模型，并在全网台账上提供以下功能：
 
 - IP/MAC 定位到接入端口
@@ -53,11 +55,11 @@ swtele collect --select site=hq                        # 在线采集（需 inve
 swtele watch --every '@every 4h'              # 定时采集、评估、输出事件
 ```
 
-台账、历史数据库与采集记录保存在所选环境的 `tools/swtele/`。运行 `swtele settings show` 可查看实际路径。以下示例使用 `~/.gatework/swtele.yml` 为 `campus` 环境设置采集选项。
+台账和原始证据保存在所选环境的 `tools/swtele/`，共享采集记录与历史数据保存在 `v2/<环境>.sqlite`。运行 `swtele settings show` 可查看实际路径。以下示例使用 `~/.gatework/swtele.yml` 为 `campus` 环境设置采集选项。
 
 ```yaml
 environment: campus
-timezone: 8              # 设备时间未带时区时按 UTC+8 解释
+timezone: 8              # 设备时间、显示及巡检 cron 使用 UTC+8
 inventory: inventory.yml # netops 清单：按管理地址补设备名、平台、站点
 policy: policy.yml       # netops assess 策略：启停规则、调整阈值
 trunk_limit: 32          # 无邻居通告的 trunk 口学到多少 MAC 视为上联
@@ -68,7 +70,7 @@ ssh: {host_key_policy: strict, connect_retries: 1}
 parallel: 16
 extra_commands: false    # 联机采集时是否发送额外探针
 schedule: "@every 4h"    # watch 的计划
-events_file: ~/.local/share/gatework/environments/campus/tools/swtele/events.jsonl
+events_file: ~/.local/share/gatework/v2/environments/campus/tools/swtele/events.jsonl
 ```
 
 在线采集的凭据放在 `~/.gatework/.env`：`NC_DEVICE_USERNAME`、`NC_DEVICE_PASSWORD`。
@@ -77,9 +79,9 @@ events_file: ~/.local/share/gatework/environments/campus/tools/swtele/events.jso
 
 ## 工具设置
 
-设备选择、缓存与快照、输出格式和退出码遵循[网络运维 CLI 契约](https://github.com/gatework/netops/blob/v0.18.0/docs/cli-contract.md)。
+设备选择、缓存与快照、输出格式和退出码遵循 NetOps v2 公共契约。升级和 JSON 结果版本见[迁移指南](docs/migration-v2.md)。
 
-`swtele settings show --json` 显示配置来源和路径。用 `swtele settings validate FILE` 检查 YAML 字段及类型。
+`swtele settings show --json` 显示实际环境、清单和数据目录来源。用 `swtele settings validate FILE` 校验有效配置及环境引用。仅检查源文件时加 `--syntax-only`。设置 `GATEWORK_LOG_LEVEL=info` 可在 stderr 查阅带请求 ID 的结构化日志。
 
 普通 `bin/swtele collect` 使用各平台的只读运行命令和配置读取流程。配置了 Netdisco 时，先同步清单，再应用设备选择器。已登记的 Fabric 交换机和 Wireless 控制器由各自工具执行完整采集，范围取其成员清单与本次所选设备的交集。支持自动发现同一环境或同目录的工具配置。独立安装时可指定对应的 Go 可执行文件和配置文件。
 
@@ -94,7 +96,7 @@ observation_skew: 30m
 
 同一环境的 Fabric 和 Wireless 回执提供 `collection_id` 时，按该 ID 从私有环境库载入 `gatework.observation.v2`。逐台检查设备身份、命令回执、观测维度和原始采样时间。缺失或损坏的投影只影响对应设备，保留其他设备的有效观测。ID 无效时报告错误，不改读目录或最新批次。也可通过 `{name: dc-east, kind: fabric, collection_id: fabric-EXAMPLE}` 固定已有采集，请将示例 ID 替换为本环境的实际回执。固定采集只提供观测，不能代替本轮原生命令。
 
-已有导出目录可以通过 `{name: dc-east, kind: fabric, path: exports/fabric/latest}` 读取。外部证据随台账冻结，并保留逐源摘要、原始采样时间和覆盖状态。`observation_skew` 给出跨来源关联的最大时间差，默认 30 分钟。使用 `swtele ledger evpn --batch ID` 和 `swtele path access 192.0.2.10 --batch ID` 可复查同一批次。`swtele ledger backfill` 可从保留的批次恢复历史索引。
+同一环境中由 `snapshot.WriteExport` 生成的导出目录可以通过 `{name: dc-east, kind: fabric, path: exports/fabric/latest}` 读取。外部证据随台账冻结，并保留逐源摘要、原始采样时间和覆盖状态。`observation_skew` 给出跨来源关联的最大时间差，默认 30 分钟。使用 `swtele ledger evpn --batch ID` 和 `swtele path access 192.0.2.10 --batch ID` 可复查同一批次。`swtele ledger backfill` 可从保留的批次恢复历史索引。
 
 `collect.backed_up` 统计本轮已核验并保存的设备配置数，`import.configured` 统计已解析为配置意图的设备数。
 
@@ -119,7 +121,7 @@ swtele locate 192.0.2.10 --environment lab --select role=access
 
 查询加 `--collect` 会按清单中的管理地址采集所需维度，可从空台账开始。配合 `--max-age 10m` 时，仅复用覆盖完整且仍在时限内的观测。例如 `swtele health --collect --select site=hq --exclude 'hostname=LAB-*'`。累计计数增长使用实际采样间隔；`risk --new` 和 `risk --resolved` 仅在相邻批次都能判定时报告变化。
 
-JSON 的 `.result` 保存业务结果。`.freshness.devices[]` 按设备列出采集失败码和证据回执。`receipt.dimensions[].commands[]` 给出各条命令的来源及原观测时间。比对查询使用历史台账作为基准时，`.freshness.comparison_batch` 给出基准批次。
+JSON 只输出一个 `gatework.operation.v2` 文档，`.result` 保存业务结果。`.evidence.devices[]` 按设备列出采集失败码和证据回执。`receipt.dimensions[].commands[]` 给出各条命令的来源及原观测时间。比对查询使用历史台账作为基准时，`.evidence.comparison_batch` 给出基准批次。
 
 六个平台的版本命令已编入默认采集清单。执行 `swtele collect` 或 `swtele watch` 即可记录运行版本和设备自报的整机在线时长。查询软件资产可用以下命令。
 
@@ -140,7 +142,7 @@ swtele assets software SW01 --detail --batch BATCH --json
 
 `swtele ledger diff BEFORE AFTER --kind port_state --json` 返回 `result.from`、`result.to`、`result.changes` 和 `result.not_comparable`。“未纳入本次范围”表示该侧没有观察该设备。采集失败、维度缺失和其他设备的实际变化可在同一结果中查看。端口状态、协商速率或光模块序列号缺测时，差异记录指明缺测侧及对象。两侧均有充分证据且一致时输出“无变化”。
 
-`swtele risk --batch AFTER --resolved --rule optics.rx_power --json` 依据该批次与父批次（独立构建取前一批次）判断收光告警是否解除。`--new` 反向核对。缺少同一端口、同一通道的有效测量时，`freshness.not_comparable` 给出批次、对象、通道和原因。比较结果不完整时退出码为 1，JSON 保留可用结果。
+`swtele risk --batch AFTER --resolved --rule optics.rx_power --json` 依据该批次与父批次（独立构建取前一批次）判断收光告警是否解除。`--new` 反向核对。缺少同一端口、同一通道的有效测量时，`evidence.not_comparable` 给出批次、对象、通道和原因。比较结果不完整时退出码为 1，JSON 保留可用结果。
 
 设备台账和指标文件使用 schema 4，SQLite 历史库使用 schema 6。新版本拒绝打开旧格式的观测历史。保留原库、配置和原始快照，在独立环境按时间顺序执行 `cache import DIR`、`ledger build --snapshot ID`，再用 `ledger list` 核对结果。重建步骤和格式变更见[发布与观测身份决策](docs/adr/0003-publication-identity.md)。Go 调用方见[下游迁移与补丁](docs/downstream.md)。
 
@@ -180,4 +182,4 @@ swtele trend --environment lab --batch BATCH --select id=leaf --metric cpu --bat
 
 时间窗口按采样时刻筛选。按日汇总使用 UTC，按站点或名称筛选时采用每次采样记录的身份，排除区间会中断计数器基线。有待回填批次时，按查询范围在临时 SQLite 库中合并指标。运行账户需要可用的临时空间。大规模待补录数据建议先执行 `swtele ledger backfill`。按 IP 或 CIDR 查询时，历史库会复用内容相同的路由前缀记录。
 
-设备等逐行列表的 JSON 默认返回全部命中项。`--sort` 使用表格列名，`--desc-order` 反向排序。显式 `--limit N` 截取排序后的结果，`--limit 0` 返回全部。设备、端口、错包、光模块及拓扑列表的 v2 结果按显示对象给出摘要。用 `device --select id=leaf-01 --json` 取得完整设备模型。健康分缺少观测时返回 `null`。`risk` 的默认 v2 结果按规则和级别统计，`--detail` 或指定 `--rule` 可逐条查看原始发现。软件、硬件和光模块资产按组返回数量及相关字段。按设备或端口查看成员明细可用 `devices`、`port` 或 `optics`。
+设备等逐行列表的 JSON 默认返回全部命中项。`--sort` 使用表格列名，`--desc-order` 反向排序。显式传入 `--limit N --offset M` 从排序后第 M 行开始读取，M 从 0 开始。支持分页的列表在 `evidence.page` 返回总数和下一页位置。`--limit 0` 返回余下全部。设备、端口、错包、光模块及拓扑列表的 v2 结果按显示对象给出摘要。用 `device --select id=leaf-01 --json` 取得完整设备模型。健康分缺少观测时返回 `null`。`risk` 的默认 v2 结果按规则和级别统计，`--detail` 或指定 `--rule` 可逐条查看原始发现。软件、硬件和光模块资产按组返回数量及相关字段。按设备或端口查看成员明细可用 `devices`、`port` 或 `optics`。

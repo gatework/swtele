@@ -2,28 +2,43 @@ package cli
 
 import (
 	"context"
+	"slices"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/environment"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 )
 
 func publishCollection(ctx context.Context, root, name string, c environment.Collection, spool *environment.CaptureSpool, run *workflow.CollectResult) error {
-	return environment.PublishStream(ctx, root, name, c, spool.Members(ctx, run.Receipts, func(member *environment.Member) {
-		if member.Receipt.Stored && run.View != nil {
+	var round ledger.Round
+	if run.View != nil {
+		round = run.View.Manifest.Round()
+	}
+	err := environment.PublishStream(ctx, root, name, c, spool.Members(ctx, run.Receipts, func(member *environment.Member) {
+		if run.View != nil && round.HostGap(member.Device.Mgmt.String()) == "" {
 			d := run.View.Ledger.ByMgmt(member.Device.Mgmt)
 			member.Locations = collectionLocations(c.ID, member, d)
 		}
 	}))
+	if err == nil {
+		// The environment commits all members together, including failures.
+		// Keep the immutable ledger's earlier receipts independent of this copy.
+		run.Receipts = slices.Clone(run.Receipts)
+		for i := range run.Receipts {
+			run.Receipts[i].BatchStored = true
+		}
+	}
+	return err
 }
 
 // Emit local forwarding observations only for dimensions attested by this round.
 // Inherited observations remain associated with their original collection.
 func collectionLocations(id string, m *environment.Member, d *swtele.Device) []environment.Location {
-	if !d.SameObservation(m.Receipt.Device) {
+	if ledger.IdentityConflict(m.Receipt) || !d.SameObservation(m.Receipt.Device) {
 		return nil
 	}
 	var rows []environment.Location

@@ -3,8 +3,8 @@ package vendors
 import (
 	"slices"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // RuntimeProfile is the probe plan for one environment query. Cached optional

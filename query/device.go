@@ -59,14 +59,11 @@ func Version(v string) Device {
 	return func(r DeviceRow) bool { return contains(r.Device.RunningVersion(), v) }
 }
 
-// CPU returns the highest CPU load of d (5-minute, else current).
+// CPU returns the highest measurable CPU load of d.
 func CPU(d *swtele.Device) (float64, bool) {
 	best, ok := 0.0, false
 	for _, c := range d.System.CPU {
-		v, has := c.Min5.Get()
-		if !has {
-			v, has = c.Now.Get()
-		}
+		v, has := c.Utilization()
 		if has && (!ok || v > best) {
 			best, ok = v, true
 		}

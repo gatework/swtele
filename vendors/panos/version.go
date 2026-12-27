@@ -4,7 +4,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/gatework/netops/facts"
+	"github.com/gatework/netops/v2/facts"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
 )
 

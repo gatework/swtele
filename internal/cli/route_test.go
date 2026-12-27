@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/netip"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	nsnap "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/swtele/internal/cli"
 	"github.com/gatework/swtele/query"
 )
@@ -31,9 +29,7 @@ func TestRouteFromNativeSnapshot(t *testing.T) {
 `},
 		{Command: "show interface", RecordedAt: at, Raw: "Ethernet1/1 is up\nadmin state is up, Dedicated Interface\n"},
 	}}
-	if err := nsnap.WriteDir(t.Context(), filepath.Join(src, host), c); err != nil {
-		t.Fatal(err)
-	}
+	writeRuntimeFixture(t, home, src, c)
 	snap := importSnapshot(t, home, src, "")
 	build := runDocument(t, home, 0, "ledger", "build", "--snapshot", snap)
 	var b struct{ Batch struct{ Batch string } }
@@ -66,9 +62,7 @@ func TestRouteFromNativeSnapshot(t *testing.T) {
 	// answer from its broader default route, or from the prior complete batch.
 	c.Outputs[0].RecordedAt = at.Add(time.Second)
 	c.Outputs[0].Raw += "198.51.100.0/24, ubest/mbest: 2/0\n    *via 192.0.2.4, Eth1/1, [1/0], 1d, static\n"
-	if err := nsnap.WriteDir(t.Context(), filepath.Join(src, host), c); err != nil {
-		t.Fatal(err)
-	}
+	writeRuntimeFixture(t, home, src, c)
 	snap = importSnapshot(t, home, src, "")
 	broken := runDocument(t, home, 1, "ledger", "build", "--snapshot", snap)
 	var partial struct {

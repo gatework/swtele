@@ -7,8 +7,8 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/swtele/ledger"
 )
 

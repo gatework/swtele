@@ -13,7 +13,7 @@ import (
 	"slices"
 	"time"
 
-	nstore "github.com/gatework/netops/store"
+	nstore "github.com/gatework/netops/v2/store"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"

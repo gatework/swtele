@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -187,5 +187,48 @@ func TestAggregateKeepsUnobservedPeer(t *testing.T) {
 			}
 		}
 		d.Neighbors[0], d.Neighbors[2] = d.Neighbors[2], d.Neighbors[0]
+	}
+}
+
+func TestSameManagedNeighborOnCompetingPorts(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(1, 0)
+	a := swtele.New(device.Device{Name: "edge", Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+	b := swtele.New(device.Device{Name: "core", Mgmt: netip.MustParseAddr("192.0.2.2")}, at)
+	for _, port := range []string{"Eth1/1", "Eth1/2"} {
+		a.Neighbors = append(a.Neighbors, swtele.Neighbor{Protocol: "lldp", System: "core", LocalPort: "Eth1/7", Port: port})
+		b.Neighbors = append(b.Neighbors, swtele.Neighbor{Protocol: "lldp", System: "edge", LocalPort: port, Port: "Eth1/7"})
+	}
+	for range 2 {
+		g := topology.Build(ledger.New("", at, []*swtele.Device{a, b}))
+		if len(g.Links) != 2 || g.Links[0].State != topology.Shared || g.Links[1].State != topology.Shared || g.Connected(a, b) {
+			t.Fatalf("conflicting physical links: %+v", g.Links)
+		}
+		if p, ok := g.Peer(a, "Eth1/7"); !ok || !p.Ambiguous || p.Device != nil {
+			t.Fatalf("arbitrary peer %+v", p)
+		}
+		a.Neighbors[0], a.Neighbors[1] = a.Neighbors[1], a.Neighbors[0]
+	}
+}
+
+func TestWindowIncludesEverySample(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(1, 0)
+	base, ok := (topology.Window{}).Add(at, time.Minute)
+	if !ok {
+		t.Fatal("initial sample rejected")
+	}
+	earlier, ok := base.Add(at.Add(-time.Minute), time.Minute)
+	if !ok {
+		t.Fatal("boundary rejected")
+	}
+	if _, ok := earlier.Add(at.Add(time.Second), time.Minute); ok {
+		t.Fatal("pairwise overlap incorrectly established one interval")
+	}
+	if _, ok := base.Add(at.Add(time.Minute), time.Minute); !ok {
+		t.Fatal("a competing branch changed the window")
+	}
+	if _, ok := base.Add(time.Time{}, 0); ok {
+		t.Fatal("missing sample was admitted")
 	}
 }

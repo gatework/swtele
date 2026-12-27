@@ -118,7 +118,7 @@ func (x *Locator) reciprocalPeerLink(a, b *swtele.Device, first, second time.Tim
 		var w observationWindow
 		for _, at := range []time.Time{first, second, a.CollectedAt(swtele.DimNeighbors), b.CollectedAt(swtele.DimNeighbors)} {
 			var ok bool
-			if w, ok = w.add(at, skew); !ok {
+			if w, ok = w.Add(at, skew); !ok {
 				return false
 			}
 		}

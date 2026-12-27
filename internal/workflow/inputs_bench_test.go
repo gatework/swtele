@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/v2/capture"
 )
 
 // BenchmarkRoundInput reproduces normalization of a full device command plan.

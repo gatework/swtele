@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/snapshot"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/observations"
@@ -59,7 +59,7 @@ func observationFixture(t *testing.T) (*Resources, workflow.Source, string) {
 		{"wlan", "display wlan client verbose", "Total number of clients: 1\n MAC address : 0200-0000-0010\n IPv4 address : 192.0.2.10\n AP name : AP-1\n SSID : staff\n VLAN ID : 20\n"},
 	} {
 		c := capture.Capture{Host: host, Outputs: []capture.Output{{Command: x.command, Raw: x.body, RecordedAt: at}}}
-		if err := snapshot.WriteDir(t.Context(), filepath.Join(root, x.dir, host.String()), c); err != nil {
+		if err := snapshot.WriteExport(t.Context(), filepath.Join(root, x.dir, host.String()), "default", device.Device{ID: "sw", Mgmt: host, Platform: "h3c"}, c); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -252,4 +252,23 @@ func checkIncompleteProjection(t *testing.T, r *Resources, m ledger.Manifest, bo
 		t.Fatal(err)
 	}
 	lookupObservation(t, r, m, true)
+}
+
+func TestWatchScheduleAndSSHValidation(t *testing.T) {
+	t.Parallel()
+	east := 8
+	cfg := Config{Timezone: &east}
+	spec, err := cfg.WatchSchedule("0 8 * * *")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2025, 1, 2, 23, 0, 0, 0, time.UTC)
+	if !spec.Next(start).Equal(start.Add(time.Hour)) {
+		t.Fatalf("cron ignores configured zone: %v", spec.Next(start))
+	}
+	for _, body := range []string{"ssh: {connect_retries: 6}", "ssh: {host_key_policy: replace}"} {
+		if err := ValidateSettings([]byte(body)); !errors.Is(err, nboot.ErrConfig) {
+			t.Fatalf("accepted invalid transport settings: %v", err)
+		}
+	}
 }

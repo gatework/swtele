@@ -10,11 +10,11 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/observations"
@@ -59,7 +59,7 @@ func (round *CollectionRound) Workflow(events *workflow.CollectionEvents) *workf
 		return round.prepare(ctx, targets, false)
 	}
 	events.RoundInputs = round.deviceInputs
-	app.FreezeExternal = func(_ context.Context, m *ledger.Manifest) error {
+	app.FreezeExternal = func(_ context.Context, m *ledger.Manifest, _ map[netip.Addr]device.Device) error {
 		m.CollectionSources = round.sources
 		r.Config.SetLocationPolicy(m)
 		return stageObservations(m, round.snapshots)
@@ -71,8 +71,8 @@ func (round *CollectionRound) prepare(ctx context.Context, targets []device.Devi
 	allow := operator.DeviceAuthorization(ctx)
 	selected := make(map[netip.Addr]device.Device, len(targets))
 	for _, d := range targets {
-		if allow != nil && !allow("swtele", d.Clone()) {
-			return errors.New("swtele: collection target outside authorized scope")
+		if err := authorizeDevice(ctx, d); err != nil {
+			return err
 		}
 		selected[d.Mgmt.Unmap()] = d
 	}
@@ -143,6 +143,10 @@ func (round *CollectionRound) readStatic(ctx context.Context, src ObservationSou
 		round.consumeCollection(ctx, rec, selected, oldest, now, false, dry)
 		return
 	}
+	round.readStaticExport(ctx, src, selected, dry, rec)
+}
+
+func (round *CollectionRound) readStaticExport(ctx context.Context, src ObservationSource, selected map[netip.Addr]device.Device, dry bool, rec *ledger.CollectionSource) {
 	dir, err := filepath.EvalSymlinks(src.Path)
 	if err != nil {
 		rec.Status, rec.Reason = "failed", "export_unavailable"
@@ -176,11 +180,16 @@ func (round *CollectionRound) readStatic(ctx context.Context, src ObservationSou
 	problems := make(map[string]string)
 	usable := 0
 	for _, host := range rec.Hosts {
-		c, err := observations.ReadDevice(ctx, filepath.Join(dir, host), src.Kind, false, nil)
+		c, err := snapshot.ReadExport(ctx, filepath.Join(dir, host), round.res.boot.EnvironmentName(round.res.Environment), selected[netip.MustParseAddr(host).Unmap()])
 		if err != nil {
 			problems[host] = "export_unreadable"
 			continue
 		}
+		if ledger.CaptureConflict(c) {
+			problems[host] = "identity_mismatch"
+			continue
+		}
+		c.Outputs = slices.DeleteFunc(c.Outputs, func(o capture.Output) bool { return !observations.ProjectionCommand(src.Kind, o.Command) })
 		n := len(c.Outputs)
 		c.Outputs = slices.DeleteFunc(c.Outputs, func(o capture.Output) bool { return o.RecordedAt.Before(oldest) || o.RecordedAt.After(now) })
 		projected, complete := observations.AppendDevice(ctx, &snap, c)
@@ -321,7 +330,12 @@ func (round *CollectionRound) readProducerMember(ctx context.Context, snap *over
 	if r == nil || r.DeviceKey() != key {
 		return false, "invalid_producer_receipt"
 	}
-	if !r.Stored || r.Source == cache.SourceUnavailable {
+	if ledger.IdentityConflict(*r) {
+		return false, "identity_mismatch"
+	}
+	// Exports have their own complete, validated sequence. Neither the
+	// rolling snapshot nor an environment database is their commit point.
+	if r.Source == cache.SourceUnavailable {
 		if r.Failure != "" {
 			return false, "producer_" + string(r.Failure)
 		}
@@ -335,13 +349,17 @@ func (round *CollectionRound) readProducerMember(ctx context.Context, snap *over
 		p := nativeProfile(native.Platform, round.res.Config.ExtraCommands)
 		extra = func(cmd string) bool { return nativeNeeds(p, cmd) }
 	}
-	c, err := observations.ReadDevice(ctx, dir, snap.Kind, true, extra)
-	if err != nil || c.Host != member.Mgmt || !c.Empty() && c.DeviceKey != key {
+	c, err := snapshot.ReadExport(ctx, dir, round.res.boot.EnvironmentName(round.res.Environment), member)
+	if err != nil {
 		return false, "invalid_producer_export"
+	}
+	if ledger.CaptureConflict(c) {
+		return false, "identity_mismatch"
 	}
 	wanted := func(cmd string) bool {
 		return observations.ProjectionCommand(snap.Kind, cmd) || extra != nil && extra(cmd)
 	}
+	c.Outputs = slices.DeleteFunc(c.Outputs, func(o capture.Output) bool { return !wanted(o.Command) })
 	proofs, partial, ok := verifyProducerCommands(c, r, wanted, start, end)
 	if !ok {
 		return false, "invalid_producer_receipt"
@@ -354,7 +372,7 @@ func (round *CollectionRound) readProducerMember(ctx context.Context, snap *over
 			}
 		}
 		if len(nativeProofs) != 0 {
-			round.inputs[key] = append(round.inputs[key], producerInput{path: dir, kind: snap.Kind, commands: nativeProofs})
+			round.inputs[key] = append(round.inputs[key], producerInput{path: dir, commands: nativeProofs})
 		}
 	}
 	projected, complete := observations.AppendDevice(ctx, snap, c)

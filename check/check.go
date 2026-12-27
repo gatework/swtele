@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -36,6 +36,8 @@ type Target struct {
 	Graph  *topology.Graph
 	Device *swtele.Device
 	Prev   *swtele.Device
+	// MaxSkew bounds the elapsed time between all samples used in a link check.
+	MaxSkew time.Duration
 	// Selected limits the reporting endpoints of symmetric link rules. Nil selects all.
 	Selected func(*swtele.Device) bool
 	// Observed checks the model and its batch receipt, including an unavailable peer.
@@ -58,7 +60,31 @@ func (t *Target) complete(d *swtele.Device, dims ...evidence.Dimension) bool {
 }
 
 func (t *Target) confirmed(l topology.Link, dims ...evidence.Dimension) bool {
-	return l.ConfirmedWith(dims...) && t.complete(l.B.Device, swtele.DimNeighbors) && t.complete(l.B.Device, dims...)
+	return l.ConfirmedWith(dims...) && t.observedLink(l, dims...)
+}
+
+func (t *Target) observedLink(l topology.Link, dims ...evidence.Dimension) bool {
+	var w topology.Window
+	for _, d := range []*swtele.Device{l.A.Device, l.B.Device} {
+		if d == nil || !t.complete(d, swtele.DimNeighbors) || !t.complete(d, dims...) {
+			return false
+		}
+		if t.MaxSkew <= 0 {
+			continue
+		}
+		var ok bool
+		w, ok = w.Add(d.CollectedAt(swtele.DimNeighbors), t.MaxSkew)
+		if !ok {
+			return false
+		}
+		for _, dim := range dims {
+			w, ok = w.Add(d.CollectedAt(dim), t.MaxSkew)
+			if !ok {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Rule kinds.

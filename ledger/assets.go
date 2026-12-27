@@ -5,8 +5,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 )
 
@@ -89,8 +89,8 @@ func AssetRows(m Manifest, devs []*swtele.Device, sel device.Selector) []AssetOb
 	}
 	for host, reason := range round.failures {
 		id := m.Unavailable[host]
-		if !id.Mgmt.IsValid() {
-			id = round.receipts[host].Device
+		if rc := round.receipts[host]; !id.Mgmt.IsValid() && rc != nil {
+			id = rc.Device
 		}
 		if !id.Mgmt.IsValid() {
 			id = m.Index[host].Identity

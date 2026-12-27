@@ -1,6 +1,6 @@
 package check
 
-import "github.com/gatework/netops/assess"
+import "github.com/gatework/netops/v2/assess"
 
 // weights are the points a finding of each severity costs.
 var weights = map[assess.Severity]int{

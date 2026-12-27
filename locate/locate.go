@@ -477,17 +477,18 @@ func (x *Locator) place(loc *Location) {
 		loc.Notes = append(loc.Notes, "该 MAC 为 VRRP/HSRP 虚拟网关地址")
 	}
 	type learnedPort struct {
-		dev *swtele.Device
-		key string
+		vlan int
+		dev  *swtele.Device
+		key  string
 	}
 	seen := map[learnedPort]bool{}
 	for _, r := range x.l.MACs(loc.MAC) {
 		if !r.Entry.OnPort() || !x.portInScope(r, loc) {
 			continue
 		}
-		key := learnedPort{r.Device, swtele.InterfaceKey(r.Entry.Port)}
+		key := learnedPort{r.Entry.VLAN, r.Device, swtele.InterfaceKey(r.Entry.Port)}
 		if seen[key] {
-			continue // the same port in another VLAN
+			continue // repeated evidence for the same VLAN and port
 		}
 		seen[key] = true
 		p, peer, hasPeer := x.port(r)
@@ -496,7 +497,7 @@ func (x *Locator) place(loc *Location) {
 			p.RoleObservedAt = r.Device.CollectedAt(swtele.DimNeighbors)
 			p.Reason = "经过口的邻接与 MAC 表采样时间未知或超出关联窗口"
 			loc.Candidates = append(loc.Candidates, p)
-		case peer.Unobserved:
+		case peer.Unobserved || peer.Ambiguous:
 			p.Reason = "受管对端缺少可唯一对应的观测，接入位置待核实"
 			loc.Candidates = append(loc.Candidates, p)
 		case peer.Device != nil, p.Role == string(topology.RoleStack), p.Role == string(topology.RoleUnused):
@@ -576,7 +577,7 @@ func (x *Locator) port(r ledger.MACRef) (Port, topology.End, bool) {
 	p.Neighbor = peer.Name
 	if peer.Device != nil {
 		p.Neighbor = peer.Device.Name()
-	} else if hasPeer && !peer.Unobserved {
+	} else if hasPeer && !peer.Unobserved && !peer.Ambiguous {
 		p.Peers = portPeers(d, r.Entry.Port)
 		switch len(p.Peers) {
 		case 1:

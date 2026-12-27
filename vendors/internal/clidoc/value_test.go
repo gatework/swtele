@@ -46,8 +46,10 @@ func TestSpeed(t *testing.T) {
 			t.Errorf("Speed(%q) = %v, want %d", in, got, want)
 		}
 	}
-	if clidoc.Speed("auto").OK {
-		t.Error("auto is not a speed")
+	for _, in := range []string{"auto", "0", "1Gbps extra", "18446744073709551615", "18446744073709551615T"} {
+		if clidoc.Speed(in).OK {
+			t.Errorf("accepted invalid speed %q", in)
+		}
 	}
 }
 
@@ -60,14 +62,21 @@ func TestTimestamp(t *testing.T) {
 			t.Errorf("Timestamp(%q) = %v", in, got)
 		}
 	}
-	if clidoc.Timestamp("-", time.UTC).OK {
-		t.Error("- is not a time")
+	for _, zone := range []string{"BAD", "+14:00:01", "+99:99", "-08:60:00"} {
+		if clidoc.Timestamp("2023-10-18 10:46:00 "+zone, nil).OK {
+			t.Errorf("accepted invalid timezone %q", zone)
+		}
+	}
+	for _, instant := range []string{"2023-10-18 10:46:00", "2023-10-18 03:48:03 +01:02:03"} {
+		if got := clidoc.Timestamp(instant, nil); !got.OK || !got.V.Equal(want) {
+			t.Errorf("Timestamp(%q) = %v", instant, got)
+		}
 	}
 }
 
 func TestNulls(t *testing.T) {
 	t.Parallel()
-	for _, in := range []string{"-", "--", "N/A", "NA", "Overflow", ""} {
+	for _, in := range []string{"-", "--", "N/A", "NA", "Overflow", "", "4,3", "1,2,334", "44BAD", "2e999"} {
 		if clidoc.Uint(in).OK || clidoc.Float(in).OK {
 			t.Errorf("%q is present", in)
 		}

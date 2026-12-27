@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 )
@@ -28,6 +28,9 @@ type Refreshed struct {
 	Failed  []string             `json:"failed,omitempty"`
 	Dims    []evidence.Dimension `json:"dims,omitempty"`
 }
+
+// ErrNoInput identifies an absent capture, independently of its backing store.
+var ErrNoInput = errors.New("ledger: no capture for device")
 
 // ErrNoDevice reports a query matching no recorded device.
 var ErrNoDevice = errors.New("ledger: no such device")
@@ -56,11 +59,13 @@ type CollectionSource struct {
 // Manifest describes one stored batch.
 type Manifest struct {
 	// External holds the staged observation sidecar until the file store publishes it.
-	External       []byte          `json:"-"`
-	Previous       string          `json:"previous,omitempty"`
-	ReplayedFrom   string          `json:"replayed_from,omitempty"`
-	AssessPolicy   json.RawMessage `json:"assess_policy,omitempty"`
-	ExternalDigest evidence.Digest `json:"external_sha256,omitempty"`
+	External     []byte `json:"-"`
+	Previous     string `json:"previous,omitempty"`
+	ReplayedFrom string `json:"replayed_from,omitempty"`
+	// LifecyclePolicy is nil for legacy batches and empty when explicitly disabled.
+	LifecyclePolicy []byte          `json:"lifecycle_policy"`
+	AssessPolicy    json.RawMessage `json:"assess_policy,omitempty"`
+	ExternalDigest  evidence.Digest `json:"external_sha256,omitempty"`
 	// ExternalSources maps each named source to the digest of its indexed snapshot.
 	ExternalSources   map[string]evidence.Digest `json:"external_sources,omitempty"`
 	CollectionSources []CollectionSource         `json:"collection_sources,omitempty"`

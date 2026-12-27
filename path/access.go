@@ -44,10 +44,11 @@ type AccessTree struct {
 
 // AccessMap indexes observed and declared cabling. Keys use management addresses for ledger nodes.
 type AccessMap struct {
-	edges   map[string][]Segment
-	aliases map[string]string
-	cores   []string
-	links   []Segment
+	edges     map[string][]Segment
+	aliases   map[string]string
+	ambiguous map[string][]string
+	cores     []string
+	links     []Segment
 }
 
 func endKey(t Terminal) Terminal {
@@ -109,7 +110,7 @@ func portCarriage(e topology.End, vlan int) (ok, known bool) {
 
 // BuildAccessMap indexes a single time-consistent view for tracing access paths.
 func BuildAccessMap(l *ledger.Ledger, g *topology.Graph, c catalog.Snapshot, site, scope string, vlan int) *AccessMap {
-	m := &AccessMap{edges: map[string][]Segment{}, aliases: map[string]string{}}
+	m := &AccessMap{edges: map[string][]Segment{}, aliases: map[string]string{}, ambiguous: map[string][]string{}}
 	b := selectScope(c, site, scope)
 	if !b.valid {
 		return m
@@ -139,7 +140,7 @@ func BuildAccessMap(l *ledger.Ledger, g *topology.Graph, c catalog.Snapshot, sit
 		if s.Kind == "cable" {
 			s.Kind = "physical"
 		}
-		if r.ScopeConflict {
+		if r.ScopeConflict || len(m.ambiguous[r.From]) > 0 || len(m.ambiguous[r.To]) > 0 {
 			s.Evidence = "conflict"
 			list = append(list, s)
 			continue
@@ -281,6 +282,11 @@ func (m *AccessMap) HasCore() bool { return len(m.cores) > 0 }
 
 // Trace returns bounded physical paths. Conflicts and unconfirmed adjacencies stop a branch.
 func (m *AccessMap) Trace(start, to string) AccessTree {
+	for _, name := range []string{start, to} {
+		if candidates := m.ambiguous[name]; len(candidates) > 0 {
+			return AccessTree{Start: start, Reason: "节点 " + name + " 对应多个对象，请用管理地址或节点 ID 指定", Targets: slices.Clone(candidates)}
+		}
+	}
 	start = m.node(start)
 	t := AccessTree{Start: start}
 	targets := slices.Clone(m.cores)
@@ -412,16 +418,19 @@ func (m *AccessMap) tracePartial(t *AccessTree) {
 
 func (m *AccessMap) node(s string) string { return cmp.Or(m.aliases[s], s) }
 
+// A management address is authoritative. Stable IDs outrank display names,
+// but neither may select an arbitrary claimant when several nodes share it.
 func (m *AccessMap) indexNodes(l *ledger.Ledger, c catalog.Snapshot, b accessScope) map[string]bool {
+	type claim struct{ key, id string }
+	var ids, names []claim
 	for _, d := range l.Devices() {
 		if !b.observed(d) {
 			continue
 		}
 		id := d.Identity.Mgmt.String()
-		m.aliases[id], m.aliases[d.Name()] = id, id
-		if d.Identity.ID != "" {
-			m.aliases[d.Identity.ID] = id
-		}
+		m.aliases[id] = id
+		ids = append(ids, claim{d.Identity.ID, id})
+		names = append(names, claim{d.Name(), id})
 		if strings.EqualFold(d.Identity.Role, "core") {
 			m.cores = append(m.cores, id)
 		}
@@ -433,12 +442,27 @@ func (m *AccessMap) indexNodes(l *ledger.Ledger, c catalog.Snapshot, b accessSco
 		}
 		manualNodes[n.ID] = true
 		id := cmp.Or(m.aliases[n.Mgmt], n.ID)
-		m.aliases[n.ID] = id
+		ids = append(ids, claim{n.ID, id})
+		names = append(names, claim{n.Name, id})
 		if strings.EqualFold(n.Kind, "core") {
 			m.cores = append(m.cores, id)
 		}
-		if n.Name != "" {
-			m.aliases[n.Name] = id
+	}
+	for _, claims := range [][]claim{ids, names} {
+		byKey := map[string][]string{}
+		for _, c := range claims {
+			if c.key != "" && m.aliases[c.key] == "" && len(m.ambiguous[c.key]) == 0 {
+				byKey[c.key] = append(byKey[c.key], c.id)
+			}
+		}
+		for key, candidates := range byKey {
+			slices.Sort(candidates)
+			candidates = slices.Compact(candidates)
+			if len(candidates) == 1 {
+				m.aliases[key] = candidates[0]
+			} else {
+				m.ambiguous[key] = candidates
+			}
 		}
 	}
 	return manualNodes

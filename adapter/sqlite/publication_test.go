@@ -6,10 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
+	"github.com/gatework/swtele/delta"
 	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/metrics"
@@ -173,5 +174,61 @@ func TestAddressTablesIncludeObservationIdentity(t *testing.T) {
 	var tables, devices int
 	if err := db.QueryRowContext(ctx, "SELECT count(DISTINCT arp), count(DISTINCT t.device_id) FROM hist_member m JOIN hist_table t ON t.id=m.arp").Scan(&tables, &devices); err != nil || tables != 2 || devices != 1 {
 		t.Fatalf("address generations %d, operator IDs %d: %v", tables, devices, err)
+	}
+}
+
+func TestComparisonGapHistory(t *testing.T) {
+	t.Parallel()
+	ctx, h := t.Context(), archiveForTest(t)
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	id := device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1")}
+	p := counterBatch("b", at, id, 2)
+	p.Previous = "a"
+	p.Gaps = []delta.Gap{{Batch: "a", Mgmt: id.Mgmt.String(), Dimension: swtele.DimInterfaces, Reason: "failed", Kind: delta.PortState}}
+	if err := h.Put(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := h.Gaps(ctx, at, at.Add(time.Second))
+	if err != nil || len(rows) != 1 || rows[0].Gap != p.Gaps[0] || rows[0].Batch != "b" {
+		t.Fatalf("rows=%v err=%v", rows, err)
+	}
+	if c, err := h.Counts(ctx); err != nil || c.Gaps != 1 || c.Changes != 0 {
+		t.Fatal(c, err)
+	}
+	for _, preview := range []bool{true, false} {
+		c, err := h.Prune(ctx, at.AddDate(10, 0, 0), history.DefaultRetention(), preview)
+		if err != nil || c.Gaps != 1 {
+			t.Fatal(c, err)
+		}
+	}
+	if c, err := h.Counts(ctx); err != nil || c.Gaps != 0 {
+		t.Fatal(c, err)
+	}
+}
+
+func TestArchivedCounterGap(t *testing.T) {
+	t.Parallel()
+	ctx, h := t.Context(), archiveForTest(t)
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	id := device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1")}
+	for _, i := range []int{0, 2, 1} {
+		p := counterBatch([]string{"a", "b", "c"}[i], at.Add(time.Duration(i)*time.Hour), id, uint64(i+1))
+		if i == 1 {
+			d := p.Snapshot.Devices[id.Mgmt.String()]
+			d.Coverage = d.Coverage.With(swtele.DimCounters, evidence.StatusFailed)
+			p.Snapshot.Devices[id.Mgmt.String()] = d
+			p.Ledger.Devices()[0].Observe(swtele.DimCounters, evidence.StatusFailed)
+		}
+		if err := h.Put(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := h.Samples(ctx, metrics.CRC, at, at.AddDate(0, 0, 1), history.MetricFilter{})
+	if err != nil || len(got) != 1 || len(got[0].Points) != 2 || got[0].Growth() != 0 || !got[0].Points[1].AfterGap {
+		t.Fatal(got, err)
+	}
+	daily, err := h.Daily(ctx, metrics.CRC, at, at.AddDate(0, 0, 1), history.MetricFilter{})
+	if err != nil || len(daily) != 1 || daily[0].Count != 2 || !daily[0].Interrupted || daily[0].Growth != "" || daily[0].PerHour != nil {
+		t.Fatal(daily, err)
 	}
 }

@@ -8,15 +8,22 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/topology"
 )
+
+// MaxQueryRefresh limits analysis commands. Full collections have separate scheduling.
+const MaxQueryRefresh = 50
+
+// ErrRefreshLimit is returned before opening any device session.
+var ErrRefreshLimit = errors.New("workflow: too many devices for query refresh")
 
 // Refresher returns only the requested commands from the current invocation.
 type Refresher interface {
@@ -88,7 +95,7 @@ func reusableDimension(dr cache.DimensionReceipt, maxAge time.Duration, now time
 	validTime := func(at time.Time) bool {
 		return !at.IsZero() && !at.After(now) && now.Sub(at) <= maxAge
 	}
-	if !dr.Status.Complete() || !validTime(dr.ObservedAt) || dr.Source == cache.SourceFallback || dr.Source == cache.SourceUnavailable {
+	if ledger.DimensionConflict(dr) || !dr.Status.Complete() || !validTime(dr.ObservedAt) || dr.Source == cache.SourceFallback || dr.Source == cache.SourceUnavailable {
 		return false
 	}
 	for _, cmd := range dr.Commands {
@@ -114,6 +121,52 @@ func reusableReceipt(rc *cache.Receipt, d *swtele.Device, dims []evidence.Dimens
 	return true
 }
 
+// AcceptRuntime reconciles transport receipts with the vendor decoder. A
+// successful shell command alone does not establish decoded coverage.
+func AcceptRuntime(f *cache.Freshness, dev *swtele.Device, mode cache.Mode, now time.Time) (bool, bool) {
+	if f.Receipt == nil {
+		if f.Failure == "" {
+			f.Failure = failure.CodeProtocol
+		}
+		f.Refreshed = false
+		return false, false
+	}
+	if ledger.IdentityConflict(*f.Receipt) {
+		f.Failure, f.Refreshed = failure.CodeDrifted, false
+		return false, false
+	}
+	usable, complete, observed := false, true, false
+	for i := range f.Receipt.Dimensions {
+		dr := &f.Receipt.Dimensions[i]
+		if dev != nil {
+			dr.Status = dev.ObserveAcquisition(*dr)
+		}
+		usable = usable || dr.Status.Usable()
+		if dr.Status.Usable() && !dr.ObservedAt.IsZero() && !dr.ObservedAt.After(now) && (mode != cache.ModeLive || dr.Source == cache.SourceCollected) {
+			// One decoded dimension can be usable when another fails.
+			observed = observed || dr.Status.Complete() || ((len(dr.Commands) > 1 || dr.Dimension == swtele.DimVersion) && slices.ContainsFunc(dr.Commands, func(c cache.CommandReceipt) bool {
+				return (mode != cache.ModeLive || c.Source == cache.SourceCollected) && c.Failure == "" && !c.ObservedAt.IsZero() && !c.ObservedAt.After(now)
+			}))
+		}
+		if !dr.Status.Complete() || dr.ObservedAt.IsZero() || dr.ObservedAt.After(now) {
+			complete = false
+			if !slices.Contains(f.Stale, dr.Dimension) {
+				f.Stale = append(f.Stale, dr.Dimension)
+			}
+		}
+	}
+	// NetOps owns age, retry and evidence selection. In auto, a failed
+	// attempt can coexist with a complete chosen capture. Keep both facts.
+	accepted := dev != nil && usable && (mode == cache.ModeOffline || observed)
+	if (!accepted || !complete) && f.Failure == "" {
+		f.Failure = failure.CodeIncomplete
+	}
+	if f.Failure != "" {
+		f.Refreshed = false
+	}
+	return accepted, accepted && complete && (mode != cache.ModeLive || f.Failure == "")
+}
+
 // Live builds a query view exclusively from this invocation. Historical batches
 // and configuration overlays cannot supply missing runtime observations.
 func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidence.Dimension) (*View, error) {
@@ -122,6 +175,9 @@ func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidenc
 	}
 	if slices.Contains(devices, nil) {
 		return nil, fmt.Errorf("%w: missing target", ErrNoCaptures)
+	}
+	if len(devices) > MaxQueryRefresh {
+		return nil, ErrRefreshLimit
 	}
 	if a.Refresher == nil {
 		return nil, ErrNoRefresher
@@ -157,15 +213,21 @@ func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidenc
 			continue
 		}
 		rc := receipts[c.Host]
-		complete := rc == nil || admitsCapture(rc, r.dev) && parsedReceipt(rc, r.dev)
+		if rc == nil || !admitsCapture(rc, r.dev) {
+			failures = append(failures, failure.New(failure.CodeProtocol, "live receipt"))
+			continue
+		}
+		f := cache.Freshness{Device: rc.Device, Receipt: rc, Failure: rc.Failure}
+		accepted, complete := AcceptRuntime(&f, r.dev, cache.ModeLive, a.now())
 		applicable := slices.DeleteFunc(slices.Clone(a.QueryDimensions(target, dims)), func(dim evidence.Dimension) bool {
 			return dim == swtele.DimConfig
 		})
 		if !complete || len(applicable) == 0 || !r.dev.Coverage.Complete(applicable...) {
-			failures = append(failures, fmt.Errorf("workflow: incomplete live coverage for %s", c.Host))
-			continue
+			failures = append(failures, failure.New(failure.CodeIncomplete, "live coverage"))
 		}
-		current = append(current, r.dev)
+		if accepted && len(applicable) > 0 && observed(r.dev, applicable) {
+			current = append(current, r.dev)
+		}
 	}
 	if len(cr.Failed) > 0 {
 		failures = append(failures, fmt.Errorf("workflow: missing live captures for %v", cr.Failed))
@@ -182,16 +244,26 @@ func (a *App) Live(ctx context.Context, devices []*swtele.Device, dims []evidenc
 // Refresh collects req.Dims of the stale req.Devices again and saves the
 // view's batch with those devices replaced as a new batch derived from
 // it. It returns the new view (v itself when nothing was stale).
-func (a *App) Refresh(ctx context.Context, v *View, req RefreshRequest) (RefreshResult, *View, error) {
-	var res RefreshResult
+func (a *App) Refresh(ctx context.Context, v *View, req RefreshRequest) (res RefreshResult, next *View, err error) {
 	if err := ctx.Err(); err != nil {
 		return res, v, err
 	}
 	if v == nil || v.Ledger == nil {
 		return res, v, fmt.Errorf("%w: missing parent view", ErrNoCaptures)
 	}
-	if slices.Contains(req.Devices, nil) {
-		return res, v, fmt.Errorf("%w: missing target", ErrNoCaptures)
+	seen := make(map[netip.Addr]bool, len(req.Devices))
+	for _, d := range req.Devices {
+		if err := ctx.Err(); err != nil {
+			return res, v, err
+		}
+		if d == nil {
+			return res, v, fmt.Errorf("%w: missing target", ErrNoCaptures)
+		}
+		h := d.Identity.Mgmt.Unmap()
+		if seen[h] {
+			return res, v, failure.New(failure.CodeProtocol, "refresh").Because("duplicate_target")
+		}
+		seen[h] = true
 	}
 	stale := a.staleDevices(v, req, &res)
 	if len(stale) == 0 {
@@ -200,36 +272,27 @@ func (a *App) Refresh(ctx context.Context, v *View, req RefreshRequest) (Refresh
 	if a.Refresher == nil {
 		return res, v, ErrNoRefresher
 	}
-	hosts, bases, missing := a.refreshInputs(ctx, v, stale, req.Inventory)
-	res.Failed = missing
-	if err := ctx.Err(); err != nil {
-		return res, v, fmt.Errorf("workflow: %w", err)
+	if len(stale) > MaxQueryRefresh {
+		return res, v, ErrRefreshLimit
 	}
-	if len(hosts) == 0 {
-		return res, v, fmt.Errorf("%w: %w", ErrNoCaptures, ErrNoSource)
+	// A query can touch a large parent per target. Release each group of
+	// parents and current captures after staging, then publish just once.
+	pub := collectionBatch{app: a}
+	if a.StageInputs != nil {
+		pub.stage, err = a.StageInputs(ctx)
+		if err != nil {
+			return res, v, err
+		}
+		defer func() { err = pub.closeStage(res.Batch, err) }()
 	}
-	cr, err := a.Refresher.Refresh(ctx, hosts, req.Dims, req.Events)
-	if err == nil {
-		err = ctx.Err()
-	}
-	if err == nil {
-		err = cr.checkRefresh(hosts)
-	}
-	res.Failed = append(res.Failed, cr.Failed...)
-	res.Partial = append(res.Partial, cr.Partial...)
-	res.Receipts = append(res.Receipts, cr.Receipts...)
-	if err != nil {
-		return res, v, fmt.Errorf("workflow: %w", err)
-	}
-	results, inputs := a.decodeRound(ctx, v, req, bases, cr.Captures, &res)
-	if err := ctx.Err(); err != nil {
+	if err := pub.refreshGroups(ctx, v, req, stale, &res); err != nil {
 		return res, v, err
 	}
 	slices.Sort(res.Failed)
 	res.Failed = slices.Compact(res.Failed)
 	slices.Sort(res.Partial)
 	res.Partial = slices.Compact(res.Partial)
-	if len(results) == 0 && len(res.Current) > 0 {
+	if len(pub.results) == 0 && len(res.Current) > 0 {
 		return res, v, nil
 	}
 	source := v.Manifest.Source
@@ -237,8 +300,8 @@ func (a *App) Refresh(ctx context.Context, v *View, req RefreshRequest) (Refresh
 		source = a.Refresher.Source().Name()
 	}
 	m := ledger.Manifest{Receipts: res.Receipts, Source: source, Parent: v.Manifest.Batch, Failed: res.Failed, Partial: slices.Clone(res.Partial), Refreshed: &ledger.Refreshed{Dims: req.Dims}}
-	out, err := a.publish(ctx, v.latestAtOpen, m, results, inputs, v)
-	res.recordPublication(out.Manifest)
+	out, err := pub.publish(ctx, v.latestAtOpen, m, v)
+	res.Batch = out.Manifest.Batch
 	if err != nil {
 		if out.view != nil {
 			return res, out.view, err
@@ -251,15 +314,64 @@ func (a *App) Refresh(ctx context.Context, v *View, req RefreshRequest) (Refresh
 	return res, out.view, nil
 }
 
-func (res *RefreshResult) recordPublication(m ledger.Manifest) {
-	res.Batch = m.Batch
-	for i, rc := range res.Receipts {
-		if rc.Source == cache.SourceCollected {
-			_, ok := slices.BinarySearch(m.Devices, rc.Device.Mgmt.String())
-			_, failed := slices.BinarySearch(res.Failed, rc.Device.Mgmt.String())
-			res.Receipts[i].Stored = ok && m.Batch != "" && !failed
+func (pub *collectionBatch) refreshGroups(ctx context.Context, v *View, req RefreshRequest, stale []*swtele.Device, res *RefreshResult) error {
+	a := pub.app
+	width := batch.DefaultWorkers
+	if sized, ok := a.Refresher.(interface{ RefreshWidth() int }); ok && sized.RefreshWidth() > 0 {
+		width = sized.RefreshWidth()
+	}
+	var unavailable error
+	sources, err := a.parentSources(v.Manifest.Source, a.Refresher.Source())
+	if err != nil {
+		return err
+	}
+	for group := range slices.Chunk(stale, width) {
+		hosts, bases, missing, err := a.refreshInputs(ctx, v, group, req.Inventory, sources)
+		res.Failed = append(res.Failed, missing...)
+		if err != nil {
+			return err
+		}
+		if len(hosts) == 0 {
+			unavailable = errors.Join(unavailable, ErrNoSource)
+			continue
+		}
+		cr, collectErr := a.Refresher.Refresh(ctx, hosts, req.Dims, req.Events)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		reported := len(cr.Failed)
+		if err := cr.checkRefresh(hosts); err != nil {
+			return err
+		}
+		res.Failed = append(res.Failed, cr.Failed...)
+		res.Partial = append(res.Partial, cr.Partial...)
+		res.Receipts = append(res.Receipts, cr.Receipts...)
+		if collectErr != nil {
+			if reported != len(hosts) || len(cr.Captures) > 0 {
+				return fmt.Errorf("workflow: %w", collectErr)
+			}
+			// An entire group can consist of unsupported or unavailable
+			// members. Its failures must not suppress later groups.
+			unavailable = errors.Join(unavailable, collectErr)
+			continue
+		}
+		results, inputs := a.decodeRound(ctx, v, req, bases, cr.Captures, res)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pub.results = append(pub.results, results...)
+		for _, raw := range inputs {
+			if pub.stage == nil {
+				pub.inputs = append(pub.inputs, raw)
+			} else if err := pub.stage.Put(ctx, raw); err != nil {
+				return err
+			}
 		}
 	}
+	if len(pub.results) == 0 && unavailable != nil {
+		return errors.Join(ErrNoCaptures, unavailable)
+	}
+	return ctx.Err()
 }
 
 func (a *App) staleDevices(v *View, req RefreshRequest, res *RefreshResult) []*swtele.Device {
@@ -288,6 +400,9 @@ func (a *App) decodeRound(ctx context.Context, v *View, req RefreshRequest, base
 	inputs := make([]capture.Capture, 0, len(captures))
 	rcByHost := receiptIndex(res.Receipts)
 	for _, fresh := range captures {
+		if ctx.Err() != nil {
+			break
+		}
 		h := fresh.Host
 		base := bases[h]
 		parent := v.Ledger.ByMgmt(h)
@@ -298,7 +413,9 @@ func (a *App) decodeRound(ctx context.Context, v *View, req RefreshRequest, base
 		rc := rcByHost[h]
 		full, current, c := a.decodeRefresh(ctx, parent, base, fresh, req, rc)
 		if full.err != nil {
-			if rc != nil && rc.Failure == "" {
+			if rc != nil && (ledger.IdentityConflict(*rc) || ledger.CaptureConflict(fresh)) {
+				rc.Failure = failure.CodeDrifted
+			} else if rc != nil && rc.Failure == "" {
 				rc.Failure = failure.CodeIncomplete
 			}
 			res.Failed = append(res.Failed, h.String())
@@ -320,17 +437,21 @@ func (a *App) decodeRound(ctx context.Context, v *View, req RefreshRequest, base
 	return results, inputs
 }
 
-func (a *App) refreshInputs(ctx context.Context, v *View, stale []*swtele.Device, allowNew bool) ([]netip.Addr, map[netip.Addr]capture.Capture, []string) {
+func (a *App) refreshInputs(ctx context.Context, v *View, stale []*swtele.Device, allowNew bool, sources []Source) ([]netip.Addr, map[netip.Addr]capture.Capture, []string, error) {
 	var failed []string
-	sources := a.parentSources(v.Manifest.Source, a.Refresher.Source())
 	var hosts []netip.Addr
 	bases := map[netip.Addr]capture.Capture{}
 	for _, d := range stale {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 		h := d.Identity.Mgmt
 		if parent := v.Ledger.ByMgmt(h); parent == nil || a.superseded(parent) || !parent.SameObservation(d.Identity) {
 			bases[h] = capture.Capture{}
 			hosts = append(hosts, h)
-		} else if c, ok := a.parentInput(ctx, d, v.Manifest.Inputs[h.String()], sources); ok {
+		} else if c, ok, err := a.parentInput(ctx, d, v.Manifest.Inputs[h.String()], sources); err != nil {
+			return nil, nil, nil, err
+		} else if ok {
 			bases[h] = c
 			hosts = append(hosts, h)
 		} else if allowNew {
@@ -340,7 +461,7 @@ func (a *App) refreshInputs(ctx context.Context, v *View, stale []*swtele.Device
 			failed = append(failed, h.String())
 		}
 	}
-	return hosts, bases, failed
+	return hosts, bases, failed, ctx.Err()
 }
 
 // decodeRefresh proves that this invocation supplied one of the requested
