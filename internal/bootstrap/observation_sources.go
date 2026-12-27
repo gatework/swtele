@@ -25,7 +25,6 @@ import (
 
 	"github.com/gatework/swtele/adapter/observations"
 	"github.com/gatework/swtele/adapter/sqlite"
-	"github.com/gatework/swtele/adapter/store"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/overlay"
 )
@@ -318,7 +317,7 @@ type frozenObservationBatch struct {
 
 func (r *Resources) frozenSources(ctx context.Context, m ledger.Manifest) (frozenObservationBatch, error) {
 	var batch frozenObservationBatch
-	body, err := store.ReadExternal(ctx, r.Data, m)
+	body, err := r.collections().ReadExternal(ctx, m)
 	if err != nil || m.ExternalDigest == "" {
 		return batch, err
 	}

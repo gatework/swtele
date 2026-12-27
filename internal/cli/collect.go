@@ -64,8 +64,8 @@ func (a *app) collectOnce(
 	}
 	layout := nboot.Env{App: "swtele", Home: a.env.Home, Environ: a.env.Environ}
 	collection := environment.NewCollection("swtele", a.env.Now())
-	var spool environment.CaptureSpool
-	if layout.DataRoot() != "" {
+	spool := environment.NewCaptureSpool(layout.TempDir(layout.EnvironmentName(r.Environment)))
+	if layout.DatabaseTarget(layout.EnvironmentName(r.Environment)) != "" {
 		events.Observe = func(c capture.Capture) error { return spool.Put(ctx, c) }
 	}
 	defer func() {
@@ -84,16 +84,16 @@ func (a *app) collectOnce(
 	}
 	cr, ir, err = app.Collect(ctx, selectors, cfg, events)
 	if errors.Is(err, bootstrap.ErrNoCredentials) {
-		err = term.WithIssue(invalid("缺少设备凭据：请在 ~/.gatework/.env 中设置 NC_DEVICE_USERNAME 与 NC_DEVICE_PASSWORD（或按平台的 NC_<平台>_USERNAME/PASSWORD）：%w", err), term.Issue{Code: string(failure.CodeNoCreds)})
+		err = term.WithIssue(invalid("缺少设备凭据：请在当前环境的 secrets/devices.env 中设置 NC_DEVICE_USERNAME 与 NC_DEVICE_PASSWORD（或按平台的 NC_<平台>_USERNAME/PASSWORD）：%w", err), term.Issue{Code: string(failure.CodeNoCreds)})
 	}
 	if errors.Is(err, workflow.ErrNoCollector) {
-		err = fmt.Errorf("未配置在线采集：请在 ~/.gatework/swtele.yml 中设置 inventory（设备清单），并在 ~/.gatework/.env 中提供 NC_DEVICE_USERNAME/NC_DEVICE_PASSWORD：%w", err)
+		err = fmt.Errorf("未配置在线采集：请在当前环境的 config/swtele.yml 中设置 inventory（设备清单），并在当前环境的 secrets/devices.env 中提供 NC_DEVICE_USERNAME/NC_DEVICE_PASSWORD：%w", err)
 	}
 	if len(cr.Receipts) > 0 && events.Observe != nil {
 		collection.Finished = a.env.Now()
 		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if storeErr := publishCollection(persist, layout.DataRoot(), layout.EnvironmentName(r.Environment), collection, &spool, &cr); storeErr != nil {
+		if storeErr := publishCollection(persist, layout.DatabaseTarget(layout.EnvironmentName(r.Environment)), layout.EnvironmentName(r.Environment), collection, &spool, &cr); storeErr != nil {
 			err = errors.Join(err, collectionError(ir.Manifest.Batch, "保存采集记录", storeErr))
 		} else {
 			cr.CollectionID = collection.ID

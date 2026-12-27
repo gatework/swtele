@@ -44,7 +44,7 @@ func (r *Resources) producerSources() []ObservationSource {
 		return nil
 	}
 	sources := slices.Clone(r.Config.ObservationSources)
-	if r.settings.Disabled || r.boot.Home == "" {
+	if r.settings.Disabled || (r.boot.Home == "" && !r.boot.Managed()) {
 		return sources
 	}
 	for _, kind := range []overlay.Kind{overlay.Fabric, overlay.Wireless} {

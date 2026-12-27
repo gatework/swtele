@@ -26,7 +26,7 @@ func (r *Resources) Attempts(ctx context.Context, sel device.Selector) (map[neti
 			rows[id.Mgmt] = st
 		}
 	}
-	if r.Environment != nil {
+	if r.Environment != nil || r.boot.Managed() {
 		return rows, nil
 	}
 	// Older standalone stores kept receipts in flat runtime or raw directories.

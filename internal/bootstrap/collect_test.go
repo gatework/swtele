@@ -123,7 +123,7 @@ func TestCollect(t *testing.T) {
 	fd := &fakeDialer{}
 	sw := device.Device{ID: "sw1", Name: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}
 	fw := device.Device{ID: "fw1", Name: "fw1", Mgmt: netip.MustParseAddr("192.0.2.2"), Platform: "fortinet"}
-	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: fixtureInventory(t, sw, fw), raw: raw, snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
+	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: fixtureInventory(t, sw, fw), raw: raw, configurations: t.TempDir(), snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
 
 	st, err := store.Open(data)
 	if err != nil {
@@ -223,7 +223,7 @@ func TestRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	fd := &fakeDialer{own: map[string]string{"display cpu-usage": "Slot 1 CPU 0 CPU usage:\n     55% in last 5 seconds\n     50% in last 1 minute\n     45% in last 5 minutes\n"}}
-	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: fixtureInventory(t, sw1, sw2), raw: raw, snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
+	c := &collector{creds: credential.Static{Username: "u", Password: secret.New("p")}, inv: fixtureInventory(t, sw1, sw2), raw: raw, configurations: t.TempDir(), snapshots: testSnapshots(t), liveDialer: func() (ops.Dialer, error) { return fd, nil }, workers: 2, timeout: time.Minute}
 	st, err := store.Open(data)
 	if err != nil {
 		t.Fatal(err)
@@ -298,7 +298,7 @@ func TestRefresh(t *testing.T) {
 
 func TestCollectorParsesRecordingSettingsOnlyForLiveWork(t *testing.T) {
 	env := map[string]string{"EXPECT_RECORD": "invalid"}
-	c, err := newCollector(Config{}, func() (map[string]string, error) { return env, nil }, nil, t.TempDir(), testSnapshots(t), false)
+	c, err := newCollector(Config{}, func() (map[string]string, error) { return env, nil }, nil, t.TempDir(), t.TempDir(), testSnapshots(t), false)
 	if err != nil {
 		t.Fatal(err)
 	}

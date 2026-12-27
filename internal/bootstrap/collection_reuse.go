@@ -51,7 +51,7 @@ func (r *Resources) ReusableCollection(ctx context.Context, sel device.Selector,
 		}
 		rcs[rc.Device.Mgmt] = rc
 	}
-	dir := filepath.Join(r.Data, "configurations")
+	dir := r.configurationArchive()
 	stored, err := archive.OpenExisting(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", ctx.Err()

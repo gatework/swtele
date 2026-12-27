@@ -193,11 +193,11 @@ func (s *Store) recoverInputsLocked(ctx context.Context) error {
 		if err := restoreHosts(ctx, cache, tx, hadInput); err != nil {
 			return err
 		}
-		if err := s.root.Remove("ledger/" + batch); err != nil {
+		if err := s.root.Remove(s.batchDir + "/" + batch); err != nil {
 			return err
 		}
 	}
-	if err := disk.SyncDir(filepath.Join(s.Root(), "ledger")); err != nil {
+	if err := errors.Join(disk.SyncDir(filepath.Join(s.Root(), s.batchDir)), disk.SyncDir(s.Root())); err != nil {
 		return err
 	}
 	return s.clearInputs()
@@ -278,7 +278,7 @@ func (s *Store) removeEmptyAllocations(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	root := filepath.Join(s.Root(), "ledger")
+	root := filepath.Join(s.Root(), s.batchDir)
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil

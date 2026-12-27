@@ -3,11 +3,11 @@ module github.com/gatework/swtele
 go 1.27.0
 
 require (
-	github.com/gatework/fabric v0.28.0
+	github.com/gatework/fabric v0.29.0
 	github.com/gatework/net-connector v0.30.0
-	github.com/gatework/netops/v2 v2.3.0
+	github.com/gatework/netops/v2 v2.4.0
 	github.com/gatework/netparse v0.4.0
-	github.com/gatework/wireless v0.22.0
+	github.com/gatework/wireless v0.23.0
 	github.com/gofrs/flock v0.13.2
 	github.com/spf13/cobra v1.10.2
 	modernc.org/sqlite v1.62.0
@@ -47,6 +47,7 @@ require (
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
+	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect

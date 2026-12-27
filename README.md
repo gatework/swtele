@@ -55,25 +55,39 @@ swtele collect --select site=hq                        # 在线采集（需 inve
 swtele watch --every '@every 4h'              # 定时采集、评估、输出事件
 ```
 
-台账和原始证据保存在所选环境的 `tools/swtele/`，共享采集记录与历史数据保存在 `v2/<环境>.sqlite`。运行 `swtele settings show` 可查看实际路径。以下示例使用 `~/.gatework/swtele.yml` 为 `campus` 环境设置采集选项。
+CLI 使用 `~/.gatework`，也可将 `GATEWORK_HOME` 设为独立的绝对路径。根配置为 `gatework.yml`，目录版本为 3。若原目录已有旧配置，请先选用全新的根目录，按[迁移指南](docs/migration-v2.md)核对配置。由 `--environment campus` 或 `GATEWORK_ENVIRONMENT=campus` 选择环境。运行 `swtele settings show` 核对路径。
+
+以下路径相对于该根下的 `environments/campus/`。先在 `config/environment.yml` 统一配置清单和连接策略。
 
 ```yaml
-environment: campus
+inventory: inventory.yml
+ssh: {host_key_policy: strict, connect_retries: 1}
+```
+
+模块参数写入 `config/swtele.yml`。自动读取的配置引用应位于该环境的 `config/` 内。
+
+```yaml
 timezone: 8              # 设备时间、显示及巡检 cron 使用 UTC+8
-inventory: inventory.yml # netops 清单：按管理地址补设备名、平台、站点
 policy: policy.yml       # netops assess 策略：启停规则、调整阈值
 trunk_limit: 32          # 无邻居通告的 trunk 口学到多少 MAC 视为上联
-configs: ~/Documents/backups  # 可选的历史配置目录（主机名-管理地址.txt）
+configs: ../artifacts/backups  # 可选的环境内配置备份（主机名-管理地址.txt）
 history_days: 90         # 终端轨迹保留天数
 retention_batches: 30    # 保留的台账批次数
-ssh: {host_key_policy: strict, connect_retries: 1}
 parallel: 16
 extra_commands: false    # 联机采集时是否发送额外探针
 schedule: "@every 4h"    # watch 的计划
-events_file: ~/.local/share/gatework/v2/environments/campus/tools/swtele/events.jsonl
 ```
 
-在线采集的凭据放在 `~/.gatework/.env`：`NC_DEVICE_USERNAME`、`NC_DEVICE_PASSWORD`。
+在线采集的凭据放在 `secrets/devices.env`，权限设为 `0600`，字段为 `NC_DEVICE_USERNAME` 和 `NC_DEVICE_PASSWORD`。搬迁时单独交付凭据。
+
+| 用途 | 相对于环境的路径 |
+| --- | --- |
+| 共享采集记录和历史 | `data/environment.sqlite` |
+| 台账和原始证据 | `data/collections/swtele/`，其中 `batches/<批次>/` 保存台账，`latest` 记录已提交的批次 |
+| 配置与终端观测 | `data/configurations/swtele/`、`data/observations/swtele/` |
+| 调度回执和业务事件 | `data/jobs/swtele/`、`data/events/swtele/events.jsonl` |
+| 可重建缓存 | `cache/shared/`、`cache/swtele/` |
+| 诊断 | 默认写 stderr，显式开启文件日志后另写 `logs/swtele/` 的轮转 JSONL |
 
 设计见 [docs/design.md](docs/design.md)。
 
@@ -102,7 +116,7 @@ observation_skew: 30m
 
 采集时如有设备或来源失败，命令会发布已取得的设备观测并返回非零退出码。`collect --json --quiet` 和 `cache status --collection --json` 的 `.result.readiness` 按业务命令列出可用、部分、缺失和待第二次采样的设备数。`.result.sources` 列出上游采集范围与结果。
 
-`swtele settings import FILE --dry-run` 预览默认位置；去掉 `--dry-run` 后，命令在 `~/.gatework/swtele.yml` 建立指向源文件的符号链接。源文件须保留在原处，重复导入同一文件可直接成功，替换已有配置需要 `--replace`。
+`swtele settings import FILE --dry-run` 校验并预览目标。去掉 `--dry-run` 后将文件内容安装为当前环境的 `config/swtele.yml`。相对引用按安装后的目录解释，请将相关清单和策略单独放入该目录。替换已有配置需要 `--replace`。
 
 ### 环境查询与历史批次
 
@@ -163,7 +177,7 @@ swtele network subnet add office-lan --environment lab --scope office --cidr 192
 swtele network subnet show 192.0.2.9 --environment lab --scope office --at 2026-12-01T09:00:00+08:00
 ```
 
-同一地址可以属于不同范围。遇到重叠子网时，`--scope` 限定查找范围。`--at` 按该时刻有效的登记版本查找。默认数据根为 `~/.local/share/gatework`，可通过 `GATEWORK_DATA_HOME` 指定。SWTele 使用 `environments/<环境>/tools/swtele/`，未选环境时名称为 `default`。显式配置的旧 `data_dir` 继续按原有布局解析。
+同一地址可以属于不同范围。遇到重叠子网时，`--scope` 限定查找范围。`--at` 按该时刻有效的登记版本查找。登记数据按所选环境隔离。
 
 ```sh
 swtele cache status --environment lab --collection --select id=leaf --json

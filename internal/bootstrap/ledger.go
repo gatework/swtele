@@ -50,7 +50,7 @@ func (r *Resources) BuildLedger(ctx context.Context, id, configID, forwardingFil
 }
 
 func (r *Resources) openSet(ctx context.Context, id, kind string) (*nsnap.Set, error) {
-	set, err := nsnap.OpenSet(ctx, r.Environment.CacheDir, id)
+	set, err := nsnap.OpenSetAt(ctx, r.Environment.Storage().Snapshots, id)
 	if err != nil {
 		return nil, err
 	}

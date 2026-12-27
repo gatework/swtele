@@ -57,15 +57,16 @@ type SSH struct {
 // collector collects the profile commands of each device into the raw
 // snapshot store with netops ops.Collect over net-connector sessions.
 type collector struct {
-	creds      credential.Provider
-	inv        collectionInventory
-	snapshots  ops.Snapshots
-	raw        *nsnap.Store
-	liveDialer func() (ops.Dialer, error)
-	workers    int
-	timeout    time.Duration
-	extra      bool
-	routePeers bool
+	creds          credential.Provider
+	inv            collectionInventory
+	snapshots      ops.Snapshots
+	raw            *nsnap.Store
+	configurations string
+	liveDialer     func() (ops.Dialer, error)
+	workers        int
+	timeout        time.Duration
+	extra          bool
+	routePeers     bool
 }
 
 var (
@@ -90,7 +91,7 @@ func (load credentialSource) Lookup(ctx context.Context, d device.Device) (crede
 	return (credential.Env{Environ: env}).Lookup(ctx, d)
 }
 
-func newCollector(cfg Config, credentials credentialSource, devices *device.Inventory, data string, snapshots ops.Snapshots, readOnly bool) (*collector, error) {
+func newCollector(cfg Config, credentials credentialSource, devices *device.Inventory, data, configurations string, snapshots ops.Snapshots, readOnly bool) (*collector, error) {
 	var raw *nsnap.Store
 	var err error
 	if !readOnly {
@@ -121,7 +122,7 @@ func newCollector(cfg Config, credentials credentialSource, devices *device.Inve
 		}
 		return d.Port(), nil
 	})
-	return &collector{creds: credentials, inv: collectible(devices), raw: raw, snapshots: snapshots, liveDialer: liveDialer, workers: or(cfg.Parallel, 16),
+	return &collector{creds: credentials, inv: collectible(devices), raw: raw, configurations: configurations, snapshots: snapshots, liveDialer: liveDialer, workers: or(cfg.Parallel, 16),
 		timeout: duration(cfg.DeviceTimeout, 15*time.Minute), extra: cfg.ExtraCommands}, nil
 }
 

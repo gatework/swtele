@@ -72,7 +72,12 @@ func (a *app) runWatch(cmd *cobra.Command, args []string, every string, once boo
 	if err != nil {
 		return err
 	}
-	hist, err := runs.Open(filepath.Join(r.Data, "runs"), watchReceiptLimit)
+	var hist *runs.History
+	if dir := r.JobsDir(); dir != "" {
+		hist, err = runs.OpenDir(dir, watchReceiptLimit)
+	} else {
+		hist, err = runs.Open(filepath.Join(r.Data, "runs"), watchReceiptLimit)
+	}
 	if err != nil {
 		return err
 	}

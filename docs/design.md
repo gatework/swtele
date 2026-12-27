@@ -113,7 +113,7 @@ Comware 解析接口回显时，优先使用 `VLAN permitted`，包括明确的 
 
 ## 存储
 
-- `~/.local/share/gatework/environments/<环境>/tools/swtele/ledger/<批次>/{manifest.json,devices/<ip>.json}` 与 `ledger/LATEST`，均为原子写。
+- 相对于 `$GATEWORK_HOME/environments/<环境>/`，台账位于 `data/collections/swtele/batches/<批次>/{manifest.json,devices/<ip>.json}`，原子提交指针为 `data/collections/swtele/latest`。
 - 批次体积主要来自设备 MAC 表。资产与设备详情使用设备索引，端点定位与路径会加载全网设备。
 - 增长类规则会自动比较上一批次。设备 ID、管理地址、平台或视图改变时重建基线。
 - 路由规则通过 `check.Coverage` 派生 `routing_peers`。OSPF、BGP 至少一个完整时进入评估，发现按协议核对覆盖。同一邻居的 VRF、地址族、进程和路由器标识参与区分。
@@ -135,13 +135,13 @@ Comware 解析接口回显时，优先使用 `VLAN permitted`，包括明确的 
 
 - `swtele collect [选择器]` 先冻结本轮清单，按各自的登记范围拉取 Fabric 与 Wireless 上游数据，再通过 net-connector 执行所选设备的运行命令与配置读取流程。首次以成功设备建批，以后从最新台账派生。成功设备的本轮回显写入 `raw/`，未选设备和失败设备保留父批事实和采集时间。清单的 `refreshed.hosts` 和 `refreshed.failed` 记录本轮结果。
 - 局部刷新从原快照目录或原始缓存读取父批回显，核对设备输入摘要后替换本次执行的命令。无法核验的设备保留父批记录，其采集结果标为不完整。使用 `--max-age` 时，所需维度都完整且有时限内的观测时间才会跳过采集。
-- 所有写入先核对采集开始时的最新批次，写完设备、指标与清单后切换 `LATEST`。固定快照构建和在线采集共用发布日志。重启时按 LATEST 判断批次及原始输入的提交状态。两个任务同时从同一父批出发时，后发布的任务会收到冲突，可基于最新批次重试。
-- 凭据来自 `~/.gatework/.env` 中的 `NC_DEVICE_USERNAME` / `NC_DEVICE_PASSWORD`。
+- 所有写入先核对采集开始时的最新批次，写完设备、指标与清单后切换 `latest`。固定快照构建和在线采集共用发布日志。重启时按 latest 判断批次及原始输入的提交状态。两个任务同时从同一父批出发时，后发布的任务会收到冲突，可基于最新批次重试。
+- 凭据来自环境的 `secrets/devices.env` 中的 `NC_DEVICE_USERNAME` 和 `NC_DEVICE_PASSWORD`。
 - `net-connector/vendors/<厂商>` 用 `TelemetryReader` 声明常规遥测，用 `RoutingReader` 声明路由表、OSPF/BGP 和 LLDP/CDP。修改同级驱动后，在 swtele 运行 `go generate ./vendors` 更新内置清单，独立构建直接使用生成文件。
 - 版本回显同时提供系统身份与独立的 `version` 维度。逐台软件查询采用该维度的状态和原始采集时间。配置版本保存在 `Device.Config.Version`，清单版本保存在 `Identity.Version`。
 - swtele 按解码器声明的维度选择命令，并按所查地址族选择路由表。默认命令以历史实机回显为依据；型号相关的额外探针通过 `extra_commands: true` 启用。详见[各平台的路由范围](forwarding.md)。
 - 普通查询读取最近发布批次。独立命令回显、本轮命令收据和配置读取的摘要用于判断是否可复用。同一管理地址的不同身份或逻辑视图分别核对。
-- `swtele watch`：用 netops `job` 按计划（`schedule` 或 `--every`）采集，用全网拓扑评估本轮成功设备。高危发现与终端迁移作为 netops 事件写入 `events_file`，运行记录保存在 `runs/`。
+- `swtele watch` 用 netops `job` 按计划（`schedule` 或 `--every`）采集，用全网拓扑评估本轮成功设备。高危发现与终端迁移作为 netops 事件写入 `data/events/swtele/events.jsonl`，运行记录保存在 `data/jobs/swtele/`。
 - 批次保留 `retention_batches` 个（默认 30）。
 
 ## 二期厂商
@@ -172,7 +172,7 @@ Comware 解析接口回显时，优先使用 `VLAN permitted`，包括明确的 
 
 ### 批次提交与历史回读
 
-文件台账以 `LATEST` 的切换为提交点。提交前中断会回滚准备目录和原始回显。提交后的归档或清理出错时，调用方仍可取得已发布的批次号，使用 `swtele ledger backfill` 补录。归档可复用本轮已解码的视图及其确切父批。
+文件台账以 `latest` 的切换为提交点。提交前中断会回滚准备目录和原始回显。提交后的归档或清理出错时，调用方仍可取得已发布的批次号，使用 `swtele ledger backfill` 补录。归档可复用本轮已解码的视图及其确切父批。
 
 定向地址查询以所选批次的 ARP 和 FDB 版本为准。少见地址先从地址索引找候选行，长期反复出现的地址按当批表版本限定查找范围。定位报告中的端口学习数取自整张设备表。多目标查询共享外部观测读取，每个目标分别按作用域及观测时间窗生成结果。
 

@@ -43,6 +43,10 @@ func runOperator(ctx context.Context, network *string, args []string, out, errOu
 	environ := nboot.Environ(os.Environ())
 	if network != nil {
 		environ["GATEWORK_ENVIRONMENT"] = *network
+	} else if environ["GATEWORK_HOME"] != "" {
+		if name := ncli.InvocationEnvironment(OperatorCommands, args, ""); name != "" {
+			environ["GATEWORK_ENVIRONMENT"] = name
+		}
 	}
 	return Run(ctx, args, Env{Stdout: out, Stderr: errOut, Environ: environ, Home: home, existingInventory: true, boundEnvironment: network, exportFormat: format, exportOut: artifact})
 }

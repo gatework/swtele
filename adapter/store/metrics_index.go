@@ -109,7 +109,7 @@ func (s *Store) metricsForLocked(ctx context.Context, batch string, hosts map[st
 	if err != nil {
 		return metrics.Snapshot{}, err
 	}
-	path := "ledger/" + batch + "/"
+	path := s.batchDir + "/" + batch + "/"
 	b, err := s.root.Read(ctx, path+"metrics-index.json", manifestLimit)
 	if err == nil {
 		var idx metricIndex

@@ -1,13 +1,6 @@
-// Package store keeps ledger batches as JSON files under the tool's data
-// directory, through netops store:
-//
-//	ledger/<batch>/manifest.json
-//	ledger/<batch>/devices/<mgmt-ip>.json
-//	ledger/<batch>/metrics.json    (small snapshot for trends)
-//	ledger/LATEST
-//
-// Writes are atomic; a batch becomes LATEST only after every device and
-// the manifest are written.
+// Package store publishes immutable ledger batches under a collection root.
+// The latest pointer is published atomically after the devices and manifest.
+// SDK callers using Open retain ledger/<id> and ledger/LATEST.
 package store
 
 import (
@@ -26,6 +19,7 @@ import (
 
 	"github.com/gofrs/flock"
 
+	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/evidence"
 	nstore "github.com/gatework/netops/v2/store"
 
@@ -45,8 +39,9 @@ const manifestLimit = 16 << 20
 
 // Store is the ledger area of the data directory.
 type Store struct {
-	root     *nstore.Store
-	readOnly bool
+	root             *nstore.Store
+	batchDir, latest string
+	readOnly         bool
 }
 
 // Open opens (creating) the store at root.
@@ -56,24 +51,62 @@ func Open(root string) (*Store, error) {
 
 // OpenContext opens root and recovers interrupted cache promotion under the writer lock.
 func OpenContext(ctx context.Context, root string) (*Store, error) {
-	s, err := nstore.Open(root)
+	return CollectionLayout{Root: root}.Open(ctx, false)
+}
+
+// OpenReadOnly opens the committed file ledger without creating storage or recovering a writer.
+func OpenReadOnly(root string) (*Store, error) {
+	return CollectionLayout{Root: root}.Open(context.Background(), true)
+}
+
+// CollectionLayout keeps the raw inputs, their recovery markers and the batch
+// pointer under one root. Batches, if set, must be an immediate child of Root.
+type CollectionLayout struct {
+	Root, Batches string
+}
+
+// Open recovers an interrupted publication under the writer lock. Read-only
+// callers never create directories or promote a pending batch.
+func (l CollectionLayout) Open(ctx context.Context, readOnly bool) (*Store, error) {
+	batches, latest, err := l.paths()
+	if err != nil {
+		return nil, err
+	}
+	st := &Store{readOnly: readOnly, batchDir: batches, latest: latest}
+	if readOnly {
+		st.root, err = nstore.OpenExisting(l.Root)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		return st, nil
+	}
+	st.root, err = nstore.Open(l.Root)
 	if err != nil {
 		return nil, fmt.Errorf("store: %w", err)
 	}
-	st := &Store{root: s}
 	if err := st.recoverInputs(ctx, true); err != nil {
 		return nil, fmt.Errorf("store: recover cached inputs: %w", err)
 	}
 	return st, nil
 }
 
-// OpenReadOnly opens the committed file ledger without creating storage or recovering a writer.
-func OpenReadOnly(root string) (*Store, error) {
-	st, err := nstore.OpenExisting(root)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+func (l CollectionLayout) paths() (batches, latest string, err error) {
+	if l.Batches == "" {
+		return "ledger", "ledger/LATEST", nil
 	}
-	return &Store{root: st, readOnly: true}, nil
+	rel, err := filepath.Rel(l.Root, l.Batches)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) || filepath.Base(rel) != rel {
+		return "", "", errors.New("store: invalid collection batch directory")
+	}
+	// Recovery can rename and remove files. Check the existing transaction
+	// before opening any store, even if the last process never wrote a marker.
+	for _, item := range []string{"batch", "new", "old", "absent"} {
+		path := filepath.Join(l.Root, "raw", pendingInputs, item)
+		if err := bootstrap.CheckManagedPath(l.Root, path); err != nil {
+			return "", "", err
+		}
+	}
+	return rel, nstore.LatestDir("."), nil
 }
 
 // Root returns the store directory.
@@ -185,7 +218,7 @@ func (s *Store) Prune(ctx context.Context, keep int) (int, error) {
 		if b == latest {
 			continue
 		}
-		if err := s.root.Remove("ledger/" + b); err != nil {
+		if err := s.root.Remove(s.batchDir + "/" + b); err != nil {
 			return n, fmt.Errorf("store: %w", err)
 		}
 		n++
@@ -290,7 +323,7 @@ func (s *Store) loadBatch(ctx context.Context, batch string, sel *ledger.Selecti
 	devs := make([]*swtele.Device, 0, len(hosts))
 	for _, f := range hosts {
 		d := &swtele.Device{}
-		body, err := s.root.Read(ctx, "ledger/"+batch+"/devices/"+f+".json", deviceLimit)
+		body, err := s.root.Read(ctx, s.batchDir+"/"+batch+"/devices/"+f+".json", deviceLimit)
 		if err != nil {
 			return nil, ledger.Manifest{}, fmt.Errorf("store: %w", err)
 		}
@@ -319,7 +352,7 @@ func (s *Store) readManifest(ctx context.Context, batch string) (ledger.Manifest
 	if batch == "" || batch != filepath.Base(batch) || strings.HasPrefix(batch, ".") {
 		return m, fmt.Errorf("store: invalid batch %q", batch)
 	}
-	if err := s.root.ReadJSON(ctx, "ledger/"+batch+"/manifest.json", manifestLimit, &m); err != nil {
+	if err := s.root.ReadJSON(ctx, s.batchDir+"/"+batch+"/manifest.json", manifestLimit, &m); err != nil {
 		if errors.Is(err, nstore.ErrNotFound) {
 			return m, fmt.Errorf("%w: %s", ErrNoBatch, batch)
 		}
@@ -341,7 +374,7 @@ func (s *Store) readManifest(ctx context.Context, batch string) (ledger.Manifest
 }
 
 func (s *Store) readLatest(ctx context.Context) (string, error) {
-	body, err := s.root.Read(ctx, "ledger/LATEST", 1<<10)
+	body, err := s.root.Read(ctx, s.latest, 1<<10)
 	if errors.Is(err, nstore.ErrNotFound) {
 		return "", ErrNoBatch
 	}
@@ -381,7 +414,7 @@ func (s *Store) committedBatches(ctx context.Context, pending string) ([]string,
 }
 
 func (s *Store) batches() ([]string, error) {
-	names, err := s.root.List("ledger")
+	names, err := s.root.List(s.batchDir)
 	if err != nil {
 		return nil, fmt.Errorf("store: %w", err)
 	}
@@ -390,7 +423,7 @@ func (s *Store) batches() ([]string, error) {
 		if !batchName.MatchString(n) {
 			continue
 		}
-		path, err := s.root.Path("ledger/" + n + "/manifest.json")
+		path, err := s.root.Path(s.batchDir + "/" + n + "/manifest.json")
 		if err != nil {
 			return nil, fmt.Errorf("store: %w", err)
 		}

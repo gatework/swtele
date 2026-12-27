@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
-	"path/filepath"
 	"slices"
 	"time"
 
@@ -403,7 +402,10 @@ func (c *collector) full(ctx context.Context, targets []device.Device, events wo
 		return out, fmt.Errorf("%w: native raw store unavailable", ErrCollect)
 	}
 	var err error
-	r.archive, err = openNativeConfigArchive(filepath.Join(filepath.Dir(c.raw.Root()), "configurations"))
+	if c.configurations == "" {
+		return out, fmt.Errorf("%w: native configuration store unavailable", ErrCollect)
+	}
+	r.archive, err = openNativeConfigArchive(c.configurations)
 	if err != nil {
 		return out, err
 	}
