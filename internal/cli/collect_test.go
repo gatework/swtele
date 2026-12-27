@@ -174,7 +174,7 @@ func (w *shortProgressOutput) Write(p []byte) (int, error) {
 
 func TestProgressFinalWritePreservesPublishedBatch(t *testing.T) {
 	t.Parallel()
-	for _, args := range [][]string{{"collect"}, {"device", "192.0.2.1", "--collect"}} {
+	for _, args := range [][]string{{"collect", "--all"}, {"device", "192.0.2.1", "--collect"}} {
 		t.Run(args[0], func(t *testing.T) {
 			t.Parallel()
 			diag := &shortProgressOutput{}
@@ -213,7 +213,7 @@ func TestWatchReportsPublishedPartialBatch(t *testing.T) {
 	r.App.Collector, r.App.Refresher = online, online
 	cmd := a.root()
 	a.invocation = ncli.Configure(cmd)
-	cmd.SetArgs([]string{"watch", "--once", "--json"})
+	cmd.SetArgs([]string{"watch", "--all", "--once", "--json"})
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
 	err = cmd.ExecuteContext(t.Context())
@@ -240,7 +240,7 @@ func TestWatchReportsPublishedPartialBatch(t *testing.T) {
 
 func TestCollectionRedactsPostPublicationFailure(t *testing.T) {
 	t.Parallel()
-	for _, args := range [][]string{{"collect"}, {"watch", "--once"}, {"watch", "--rounds=1"}} {
+	for _, args := range [][]string{{"collect", "--all"}, {"watch", "--all", "--once"}, {"watch", "--all", "--rounds=1"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			t.Parallel()
 			archiveErr := errors.New("private-archive-detail")
@@ -278,7 +278,7 @@ func TestCollectTextDistinguishesPartialEvidence(t *testing.T) {
 	r.App.Collector = round
 	cmd := a.root()
 	a.invocation = ncli.Configure(cmd)
-	cmd.SetArgs([]string{"collect"})
+	cmd.SetArgs([]string{"collect", "--all"})
 	cmd.SetOut(&out)
 	cmd.SetErr(io.Discard)
 	err = cmd.ExecuteContext(t.Context())
@@ -349,7 +349,7 @@ func TestCollectionScopeMatchesPreview(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			cmd, _, err := OperatorCommands().Find([]string{"collect"})
+			cmd, _, err := OperatorCommands().Find([]string{"collect", "--all"})
 			if err != nil {
 				t.Fatal(err)
 			}

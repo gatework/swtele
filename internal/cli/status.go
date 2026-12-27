@@ -172,6 +172,8 @@ func selectedSources(sources []ledger.CollectionSource, devices map[netip.Addr]d
 		}
 		src.Hosts = slices.DeleteFunc(slices.Clone(src.Hosts), excluded)
 		src.Failed = slices.DeleteFunc(slices.Clone(src.Failed), excluded)
+		src.DeviceKeys = maps.Clone(src.DeviceKeys)
+		maps.DeleteFunc(src.DeviceKeys, func(host, _ string) bool { return excluded(host) })
 		src.HostFailures = maps.Clone(src.HostFailures)
 		maps.DeleteFunc(src.HostFailures, func(host, _ string) bool { return excluded(host) })
 		switch {

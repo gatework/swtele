@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
-	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/vendors"
 )
 
@@ -72,7 +70,7 @@ func (r *Resources) cachedRoutePeers(ctx context.Context, id device.Device, comm
 	if !found {
 		return nil, nil
 	}
-	if c.Host.Unmap() != id.Mgmt.Unmap() || c.DeviceKey != "" && c.DeviceKey != cache.DeviceKey(id, id.Labels["view"]) || ledger.CaptureConflict(c) {
+	if runtimeConflict(id, c) {
 		return nil, failure.New(failure.CodeDrifted, "route peer identity")
 	}
 	return slices.DeleteFunc(c.Outputs, func(o capture.Output) bool { return o.RecordedAt.IsZero() }), nil

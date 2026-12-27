@@ -74,18 +74,20 @@ func (h *History) DeviceTable(ctx context.Context, batch, device string, dim evi
 		if err := checkDetailed(ctx, tx, batch); err != nil {
 			return err
 		}
-		const resolve = `WITH matches AS (
-    SELECT m.host,m.name,t.id,t.device_id,t.sampled,t.coverage,t.host AS reporter,t.dimension,
-    CASE WHEN m.host=?2 THEN 1 WHEN t.device_id=?2 THEN 2 ELSE 3 END AS priority
-    FROM hist_member m JOIN hist_table t ON t.id=m.%s
-    WHERE m.batch=?1 AND (m.host=?2 OR t.device_id=?2 OR m.name=?2 COLLATE NOCASE)
-   ) SELECT id,host,name,device_id,sampled,coverage,reporter,dimension,count(*) OVER ()
+		const resolve = `WITH candidates AS (
+    SELECT m.host,m.name,t.id,coalesce(t.device_id,nullif(json_extract(CAST(d.model AS TEXT),'$.identity.id'),''),m.host) device_id,
+    t.sampled,t.coverage,t.host AS reporter,t.dimension
+    FROM hist_member m JOIN hist_device d ON d.id=m.device LEFT JOIN hist_table t ON t.id=m.%s
+    WHERE m.batch=?1 AND (m.%s IS NULL OR t.id IS NOT NULL)
+   ), matches AS (SELECT *,CASE WHEN host=?2 THEN 1 WHEN device_id=?2 THEN 2 ELSE 3 END AS priority
+    FROM candidates WHERE host=?2 OR device_id=?2 OR name=?2 COLLATE NOCASE)
+    SELECT coalesce(id,''),host,name,device_id,sampled,coalesce(coverage,''),coalesce(reporter,''),coalesce(dimension,''),count(*) OVER ()
      FROM matches WHERE priority=(SELECT min(priority) FROM matches) LIMIT 1`
 		var n int
 		var source, reporter string
 		var dimension evidence.Dimension
 		var at sql.NullInt64
-		err := tx.QueryRowContext(ctx, fmt.Sprintf(resolve, table), batch, device).Scan(&source, &meta.Mgmt, &meta.Name, &meta.DeviceID, &at, &meta.Coverage, &reporter, &dimension, &n)
+		err := tx.QueryRowContext(ctx, fmt.Sprintf(resolve, table, table), batch, device).Scan(&source, &meta.Mgmt, &meta.Name, &meta.DeviceID, &at, &meta.Coverage, &reporter, &dimension, &n)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: %s", ledger.ErrNoDevice, device)
 		}
@@ -95,31 +97,17 @@ func (h *History) DeviceTable(ctx context.Context, batch, device string, dim evi
 		if n > 1 {
 			return fmt.Errorf("设备名称 %q 在批次 %s 中不唯一，请用管理地址", device, batch)
 		}
+		if source == "" {
+			meta.Coverage = evidence.StatusNotRequested
+			return nil
+		}
 		if reporter != meta.Mgmt || dimension != dim {
 			return fmt.Errorf("%w: address table for %s in %s", ErrBatchConflict, meta.Mgmt, batch)
 		}
 		if at.Valid {
 			meta.ObservedAt = stamp(at.Int64)
 		}
-		query := fmt.Sprintf(allAddresses, table) + " AND a.source=?"
-		args := []any{batch, source}
-		if ip.IsValid() {
-			if dim == swtele.DimARP {
-				query += " AND a.ip IN (?,?)"
-			} else {
-				// The IP may be resolved by a different device's ARP table.
-				query += ` AND a.mac IN (SELECT binding.mac FROM hist_member reporter
-      JOIN hist_address binding ON binding.source=reporter.arp
-      WHERE reporter.batch=? AND binding.ip IN (?,?) AND binding.incomplete=0 AND binding.mac<>'')`
-				args = append(args, batch)
-			}
-			key := ip.Unmap().String()
-			args = append(args, key, mappedIP(key))
-		}
-		if !mac.IsZero() {
-			query += " AND a.mac=?"
-			args = append(args, mac.String())
-		}
+		query, args := deviceAddressQuery(table, batch, source, dim, ip, mac)
 		if err := readAddresses(ctx, tx, query+" ORDER BY a.ordinal", args, batch, func(x history.AddressEvidence) { out = append(out, x) }, nil); err != nil {
 			return err
 		}
@@ -132,6 +120,29 @@ func (h *History) DeviceTable(ctx context.Context, batch, device string, dim evi
 		return history.TableEvidence{}, nil, err
 	}
 	return meta, out, nil
+}
+
+func deviceAddressQuery(table, batch, source string, dim evidence.Dimension, ip netip.Addr, mac swtele.MAC) (string, []any) {
+	query := fmt.Sprintf(allAddresses, table) + " AND a.source=?"
+	args := []any{batch, source}
+	if ip.IsValid() {
+		if dim == swtele.DimARP {
+			query += " AND a.ip IN (?,?)"
+		} else {
+			// The IP may be resolved by a different device's ARP table.
+			query += ` AND a.mac IN (SELECT binding.mac FROM hist_member reporter
+      JOIN hist_address binding ON binding.source=reporter.arp
+      WHERE reporter.batch=? AND binding.ip IN (?,?) AND binding.incomplete=0 AND binding.mac<>'')`
+			args = append(args, batch)
+		}
+		key := ip.Unmap().String()
+		args = append(args, key, mappedIP(key))
+	}
+	if !mac.IsZero() {
+		query += " AND a.mac=?"
+		args = append(args, mac.String())
+	}
+	return query, args
 }
 
 // A complete table must match the recorded source, even when no rows remain.

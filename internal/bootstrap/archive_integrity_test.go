@@ -8,6 +8,7 @@ import (
 
 	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/adapter/store"
@@ -85,6 +86,11 @@ func checkDamagedPublication(t *testing.T, damage string) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	id := device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1")}
 	d := swtele.New(id, at)
+	// Both tables must exist for the swapped-reference corruption case.
+	d.Observe(swtele.DimARP, evidence.StatusComplete)
+	d.Observe(swtele.DimMAC, evidence.StatusComplete)
+	d.Collect(swtele.DimARP, at)
+	d.Collect(swtele.DimMAC, at)
 	first, err := st.Save(ctx, at, "first", []*swtele.Device{d}, nil)
 	if err != nil {
 		t.Fatal(err)

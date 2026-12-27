@@ -251,7 +251,7 @@ func TestDuplicateInventoryIsAUsageErrorBeforeCollection(t *testing.T) {
 		if err := os.WriteFile(settings, []byte("inventory: inventory.yml\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		for _, args := range [][]string{{"collect"}} {
+		for _, args := range [][]string{{"collect", "--all"}} {
 			var out, diag bytes.Buffer
 			code := Run(t.Context(), append([]string{"--settings", settings}, args...), Env{Home: dir, Stdout: &out, Stderr: &diag})
 			if code != ExitUsage || !strings.Contains(diag.String(), tc.reason) {

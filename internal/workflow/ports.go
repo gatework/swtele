@@ -131,7 +131,8 @@ type NativeBackup struct {
 
 // CollectResult summarizes a collection.
 type CollectResult struct {
-	CollectionID string `json:"collection_id,omitempty"`
+	ProjectionStatus string `json:"projection_status,omitempty"`
+	CollectionID     string `json:"collection_id,omitempty"`
 	// BackedUp counts verified running configurations bound to published native devices.
 	BackedUp int `json:"backed_up"`
 	// View holds the published fleet and its pinned counter baseline.

@@ -9,6 +9,7 @@ import (
 	"github.com/gatework/netops/v2/ops"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/ledger"
 )
 
 func unavailableSource(source cache.Source) bool {
@@ -96,4 +97,25 @@ func sharedObservation(full *swtele.Device, plan ops.CommandSet, dim evidence.Di
 		}
 	}
 	return stored
+}
+
+func verifiableDimension(dr cache.DimensionReceipt) bool {
+	if ledger.DimensionConflict(dr) || !dr.Status.Complete() || !dr.Source.Available() || dr.Source == cache.SourceFallback {
+		return false
+	}
+	proof := cache.SummarizeCommands(dr.Dimension, dr.Commands)
+	return proof.Status.Complete() && proof.ObservedAt.Equal(dr.ObservedAt) && !slices.ContainsFunc(dr.Commands, func(cmd cache.CommandReceipt) bool {
+		return cmd.Source == cache.SourceFallback
+	})
+}
+
+// SameObservation requires the same ordered command witnesses. A stored
+// observation can become reused without changing any physical evidence.
+func SameObservation(a, b cache.DimensionReceipt) bool {
+	if a.Dimension != b.Dimension || a.Identity != b.Identity || !a.ObservedAt.Equal(b.ObservedAt) || !verifiableDimension(a) || !verifiableDimension(b) {
+		return false
+	}
+	return slices.EqualFunc(a.Commands, b.Commands, func(x, y cache.CommandReceipt) bool {
+		return x.Command == y.Command && x.Digest == y.Digest && x.ObservedAt.Equal(y.ObservedAt) && x.Identity == y.Identity && x.CollectionID == y.CollectionID
+	})
 }

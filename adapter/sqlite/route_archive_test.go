@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"errors"
 	"net/netip"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,7 +63,7 @@ func TestRouteIndexReusesEntriesAcrossSamples(t *testing.T) {
 			(SELECT count(*) FROM hist_route_entry WHERE network='c6336400' AND bits=24 AND ordinal=1),
 			(SELECT count(*) FROM hist_route_entry WHERE network='c0000200'),
 			(SELECT count(*) FROM hist_route_entry WHERE network='20010db8000000000000000000000000' AND bits=32)`).Scan(&models, &tables, &sets, &entries, &target, &wrong, &ipv6)
-		if err != nil || models != 3 || tables != 4 || sets != 2 || entries != 2 || target != 1 || wrong != 0 || ipv6 != 1 {
+		if err != nil || models != 2 || tables != 4 || sets != 2 || entries != 2 || target != 1 || wrong != 0 || ipv6 != 1 {
 			t.Fatalf("models=%d tables=%d sets=%d entries=%d target=%d wrong=%d ipv6=%d: %v", models, tables, sets, entries, target, wrong, ipv6, err)
 		}
 		var payload []byte
@@ -83,7 +85,7 @@ func TestRouteIndexReusesEntriesAcrossSamples(t *testing.T) {
 		t.Fatal(err)
 	}
 	var models, sets int
-	if err := db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM hist_route_model),(SELECT count(*) FROM hist_route_set)").Scan(&models, &sets); err != nil || models != 2 || sets != 2 {
+	if err := db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM hist_route_model),(SELECT count(*) FROM hist_route_set)").Scan(&models, &sets); err != nil || models != 1 || sets != 2 {
 		t.Fatalf("retained models=%d sets=%d: %v", models, sets, err)
 	}
 	if _, err := h.Prune(ctx, at.Add(26*time.Hour), policy, false); err != nil {
@@ -120,5 +122,77 @@ func TestHistoryRejectsOlderSchemaWithoutMutation(t *testing.T) {
 	var version, tables int
 	if err := db.QueryRowContext(ctx, "SELECT version,(SELECT count(*) FROM sqlite_schema WHERE name='hist_route_model') FROM history_schema").Scan(&version, &tables); err != nil || version != 4 || tables != 0 {
 		t.Fatalf("partial migration: version=%d tables=%d: %v", version, tables, err)
+	}
+}
+
+func TestUnrequestedTablesRemainAbsent(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	at := time.Unix(1700000000, 0).UTC()
+	d := swtele.New(device.Device{ID: "sw", Mgmt: netip.MustParseAddr("192.0.2.2")}, at)
+	d.Observe(swtele.DimCPU, evidence.StatusComplete)
+	d.Collect(swtele.DimCPU, at)
+	r := publishRoutes(t, d)
+	var versions, routes int
+	if err := r.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM hist_table),(SELECT count(*) FROM hist_route_model)").Scan(&versions, &routes); err != nil || versions != 0 || routes != 0 {
+		t.Fatalf("unrequested projections: %d %d %v", versions, routes, err)
+	}
+	h, err := sqlite.NewHistory(ctx, r.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var assets int
+	if err := r.db.QueryRowContext(ctx, "SELECT count(*) FROM asset_observation").Scan(&assets); err != nil || assets != 0 {
+		t.Fatalf("unrequested asset rows: %d %v", assets, err)
+	}
+	meta, rows, err := h.DeviceTable(ctx, r.point.ID, "sw", swtele.DimARP, netip.Addr{}, swtele.MAC{})
+	if err != nil || meta.Coverage != evidence.StatusNotRequested || len(rows) != 0 {
+		t.Fatalf("omitted: %+v %v", meta, err)
+	}
+	if err := h.VerifyDetail(ctx, r.point); err != nil {
+		t.Fatal(err)
+	}
+	d.Observe(swtele.DimARP, evidence.StatusComplete)
+	d.Collect(swtele.DimARP, at)
+	if err := h.Put(ctx, replayProjection("new", at.Add(time.Minute), d)); err != nil {
+		t.Fatal(err)
+	}
+	meta, rows, err = h.DeviceTable(ctx, "new", "sw", swtele.DimARP, netip.Addr{}, swtele.MAC{})
+	if err != nil || meta.Coverage != evidence.StatusComplete || len(rows) != 0 || !meta.ObservedAt.Equal(at) {
+		t.Fatalf("empty: %+v %v", meta, err)
+	}
+}
+
+// Build an actual strict-key schema to catch inserts which only work on v8.
+func TestUnrequestedTablesLegacyV7(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db, err := sqlite.OpenWriter(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	schema, err := os.ReadFile("history_archive.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := strings.NewReplacer("VALUES (8)", "VALUES (7)", "arp TEXT REFERENCES", "arp TEXT NOT NULL REFERENCES", "fdb TEXT REFERENCES", "fdb TEXT NOT NULL REFERENCES").Replace(string(schema))
+	if _, err := db.ExecContext(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	h, err := sqlite.NewHistory(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(1700000000, 0).UTC()
+	d := swtele.New(device.Device{ID: "sw", Mgmt: netip.MustParseAddr("192.0.2.2")}, at)
+	d.Observe(swtele.DimCPU, evidence.StatusComplete)
+	d.Collect(swtele.DimCPU, at)
+	if err := h.Put(ctx, replayProjection("legacy", at, d)); err != nil {
+		t.Fatal(err)
+	}
+	var version, refs int
+	if err := db.QueryRowContext(ctx, "SELECT version, (SELECT count(*) FROM hist_member WHERE arp IS NOT NULL AND fdb IS NOT NULL) FROM history_schema").Scan(&version, &refs); err != nil || version != 7 || refs != 1 {
+		t.Fatalf("legacy writer changed schema or omitted mandatory references: %d %d %v", version, refs, err)
 	}
 }

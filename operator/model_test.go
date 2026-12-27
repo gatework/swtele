@@ -162,7 +162,7 @@ func TestModelPinnedRegistryCall(t *testing.T) {
 
 func TestReviewedCatalog(t *testing.T) {
 	t.Parallel()
-	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 126)
+	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 127)
 }
 
 func TestModelRejectsUnexpectedDimensionCommand(t *testing.T) {

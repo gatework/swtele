@@ -12,6 +12,7 @@ import (
 
 	op "github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/operator/replay"
+	"github.com/gatework/swtele/internal/bootstrap"
 	domain "github.com/gatework/swtele/internal/cli"
 )
 
@@ -116,6 +117,12 @@ func declareInputs(s scope, id string, item *op.Operation, properties fields) {
 		properties["forwarding"] = fileField()
 	case "collect", "collect.preview":
 		properties["configs"] = fileField()
+		var names []string
+		for _, c := range bootstrap.Capabilities() {
+			names = append(names, string(c.ID))
+		}
+		properties["dimension"] = fields{"type": "array", "minItems": 1, "maxItems": 64,
+			"items": fields{"type": "string", "enum": names}}
 	case "report.export", "topology.export", "discover.export":
 		options := exportFormats[id]
 		properties["format"] = fields{"type": "string", "enum": options, "default": options[0]}

@@ -29,7 +29,7 @@ GOWORK=off make build
 
 ```
 bin/swtele collect --dry-run                  # 预览本轮设备、命令和上游范围
-bin/swtele collect                            # 采集并发布台账，供下列查询使用
+bin/swtele collect --all                      # 采集并发布台账，供下列查询使用
 bin/swtele assets software --detail           # 查看各设备版本、在线时间和证据状态
 bin/swtele cache status --collection           # 查看各查询的证据缺口
 swtele cache import DIR --environment lab     # 使用已有回显时，导入并记下快照 ID
@@ -52,7 +52,7 @@ swtele ledger list --environment lab          # 查看设备和端口数量
 swtele ledger diff BEFORE AFTER --environment lab
 swtele history 192.0.2.10                     # 终端接入轨迹
 swtele collect --select site=hq                        # 在线采集（需 inventory 与凭据）
-swtele watch --every '@every 4h'              # 定时采集、评估、输出事件
+swtele watch --all --every '@every 4h'              # 定时采集、评估、输出事件
 ```
 
 CLI 使用 `~/.gatework`，也可将 `GATEWORK_HOME` 设为独立的绝对路径。根配置为 `gatework.yml`，目录版本为 3。若原目录已有旧配置，请先选用全新的根目录，按[迁移指南](docs/migration-v2.md)核对配置。由 `--environment campus` 或 `GATEWORK_ENVIRONMENT=campus` 选择环境。运行 `swtele settings show` 核对路径。
@@ -97,7 +97,9 @@ schedule: "@every 4h"    # watch 的计划
 
 `swtele settings show --json` 显示实际环境、清单和数据目录来源。用 `swtele settings validate FILE` 校验有效配置及环境引用。仅检查源文件时加 `--syntax-only`。设置 `GATEWORK_LOG_LEVEL=info` 可在 stderr 查阅带请求 ID 的结构化日志。
 
-普通 `bin/swtele collect` 使用各平台的只读运行命令和配置读取流程。配置了 Netdisco 时，先同步清单，再应用设备选择器。已登记的 Fabric 交换机和 Wireless 控制器由各自工具执行完整采集，范围取其成员清单与本次所选设备的交集。支持自动发现同一环境或同目录的工具配置。独立安装时可指定对应的 Go 可执行文件和配置文件。
+采集和巡检需要明确设备范围或 `--all`，预览可省略。使用 `swtele collect --select site=hq --dimension cpu --dimension memory --max-age 5m --json` 仅刷新过期的运行维度。查看[观测生命周期、回执和恢复流程](docs/observation-lifecycle.md)。
+
+普通 `bin/swtele collect --all` 使用各平台的只读运行命令和配置读取流程。配置了 Netdisco 时，先同步清单，再应用设备选择器。已登记的 Fabric 交换机和 Wireless 控制器由各自工具执行完整采集，范围取其成员清单与本次所选设备的交集。支持自动发现同一环境或同目录的工具配置。独立安装时可指定对应的 Go 可执行文件和配置文件。
 
 ```yaml
 observation_sources:
@@ -106,7 +108,7 @@ observation_sources:
 observation_skew: 30m
 ```
 
-需要独立采集时使用 `swtele collect --native-only`，可与 `--dry-run`、`--select` 和 `--exclude` 组合。该模式跳过外部生产方和静态导入。受管调用提供逐设备授权时也只执行原生采集，授权不传递给其他进程。
+需要独立采集时使用 `swtele collect --all --native-only`，可与 `--dry-run`、`--select` 和 `--exclude` 组合。该模式跳过外部生产方和静态导入。受管调用提供逐设备授权时也只执行原生采集，授权不传递给其他进程。
 
 同一环境的 Fabric 和 Wireless 回执提供 `collection_id` 时，按该 ID 从私有环境库载入 `gatework.observation.v2`。逐台检查设备身份、命令回执、观测维度和原始采样时间。缺失或损坏的投影只影响对应设备，保留其他设备的有效观测。ID 无效时报告错误，不改读目录或最新批次。也可通过 `{name: dc-east, kind: fabric, collection_id: fabric-EXAMPLE}` 固定已有采集，请将示例 ID 替换为本环境的实际回执。固定采集只提供观测，不能代替本轮原生命令。
 
@@ -120,7 +122,7 @@ observation_skew: 30m
 
 ### 环境查询与历史批次
 
-设备、端口、路由、拓扑、健康和软件资产等普通查询读取当前环境最近发布的台账。首次使用时运行 `bin/swtele collect`。使用选择器可限定查询范围，使用 `--batch ID` 可固定批次。
+设备、端口、路由、拓扑、健康和软件资产等普通查询读取当前环境最近发布的台账。首次使用时运行 `bin/swtele collect --all`。使用选择器可限定查询范围，使用 `--batch ID` 可固定批次。
 
 `--environment lab` 选择环境所属的清单、缓存和台账。以下命令可分别用于导入已有回显、离线分析和实时核验。
 
@@ -137,7 +139,7 @@ swtele locate 192.0.2.10 --environment lab --select role=access
 
 JSON 只输出一个 `gatework.operation.v2` 文档，`.result` 保存业务结果。`.evidence.devices[]` 按设备列出采集失败码和证据回执。`receipt.dimensions[].commands[]` 给出各条命令的来源及原观测时间。比对查询使用历史台账作为基准时，`.evidence.comparison_batch` 给出基准批次。
 
-六个平台的版本命令已编入默认采集清单。执行 `swtele collect` 或 `swtele watch` 即可记录运行版本和设备自报的整机在线时长。查询软件资产可用以下命令。
+六个平台的版本命令已编入默认采集清单。执行 `swtele collect --all` 或 `swtele watch --all` 即可记录运行版本和设备自报的整机在线时长。查询软件资产可用以下命令。
 
 ```sh
 swtele assets software --environment lab
@@ -158,11 +160,11 @@ swtele assets software SW01 --detail --batch BATCH --json
 
 `swtele risk --batch AFTER --resolved --rule optics.rx_power --json` 依据该批次与父批次（独立构建取前一批次）判断收光告警是否解除。`--new` 反向核对。缺少同一端口、同一通道的有效测量时，`evidence.not_comparable` 给出批次、对象、通道和原因。比较结果不完整时退出码为 1，JSON 保留可用结果。
 
-设备台账和指标文件使用 schema 4，SQLite 历史库使用 schema 6。新版本拒绝打开旧格式的观测历史。保留原库、配置和原始快照，在独立环境按时间顺序执行 `cache import DIR`、`ledger build --snapshot ID`，再用 `ledger list` 核对结果。重建步骤和格式变更见[发布与观测身份决策](docs/adr/0003-publication-identity.md)。Go 调用方见[下游迁移与补丁](docs/downstream.md)。
+设备台账和指标文件使用 schema 5，新环境的 SQLite 历史库使用 schema 8，已有 schema 7 保留原有约束并可继续读写。更早版本需要隔离重建。保留原库、配置和原始快照，在独立环境按时间顺序执行 `cache import DIR`、`ledger build --snapshot ID`，再用 `ledger list` 核对结果。重建步骤和格式变更见[发布与观测身份决策](docs/adr/0003-publication-identity.md)。Go 调用方见[下游迁移与补丁](docs/downstream.md)。
 
 ### 清单、网络登记与资产历史
 
-环境配置中的 YAML 清单提供默认设备身份。`inventory add` 可登记额外设备，`inventory update` 可覆盖名称、站点等指定字段。停用和恢复保存在当前环境的 `swtele.db`，共享清单继续由原文件维护。配置 Netdisco 后，`inventory sync` 显式联网并同步完整来源。普通清单查询直接读取现有数据。`watch` 每轮重新读取清单；配置 Netdisco 时，默认每 24 小时同步一次，可用 `inventory_sync_interval` 调整。同步失败时报告原因并使用已有清单。
+环境配置中的 YAML 清单提供默认设备身份。`inventory add` 可登记额外设备，`inventory update` 可覆盖名称、站点等指定字段。停用和恢复保存在当前环境的 `data/environment.sqlite`，共享清单继续由原文件维护。配置 Netdisco 后，`inventory sync` 显式联网并同步完整来源。普通清单查询直接读取现有数据。`watch` 每轮重新读取清单；配置 Netdisco 时，默认每 24 小时同步一次，可用 `inventory_sync_interval` 调整。同步失败时报告原因并使用已有清单。
 
 ```sh
 swtele inventory list --environment lab --select site=campus --json

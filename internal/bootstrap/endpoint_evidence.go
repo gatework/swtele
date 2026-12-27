@@ -141,7 +141,12 @@ func (a ArchiveReader) recordsThrough(ctx context.Context, batch, ip, mac string
 			}
 		}
 	}
-	return endpointHistory(rows), nil
+	// Match the journal: age the endpoint by its last observation, not
+	// the publication timestamp of a reused reading or today's wall clock.
+	cutoff := chosen.At.UTC().AddDate(0, 0, -a.r.ArchiveRetention().EndpointDays)
+	return slices.DeleteFunc(endpointHistory(rows), func(rec locate.Record) bool {
+		return rec.Last.Before(cutoff)
+	}), nil
 }
 
 func (a ArchiveReader) replayEndpoints(ctx context.Context, p archivePoint, ip, mac string, restoreClocks bool) ([]locate.Sighting, error) {

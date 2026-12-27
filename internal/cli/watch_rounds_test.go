@@ -84,7 +84,7 @@ func TestWatchFinalCancellationAfterFailedRound(t *testing.T) {
 // no-target failure is a real completed watch receipt and must remain visible.
 func TestWatchReportsRoundFailures(t *testing.T) {
 	var out, diag bytes.Buffer
-	code := Run(t.Context(), []string{"watch", "--no-settings", "--json", "--rounds", "1"}, Env{
+	code := Run(t.Context(), []string{"watch", "--all", "--no-settings", "--json", "--rounds", "1"}, Env{
 		Home: t.TempDir(), Stdout: &out, Stderr: &diag, existingInventory: true,
 	})
 	var doc struct{ Result watchReport }

@@ -173,6 +173,27 @@ func (a ArchiveReader) points(ctx context.Context) ([]archivePoint, error) {
 	if err != nil {
 		return nil, err
 	}
+	return a.mergePoints(ctx, points, files)
+}
+
+// maintenancePoints normally verifies only retained files. Fall back to
+// publication order when a predecessor is needed for an interrupted backfill.
+func (a ArchiveReader) maintenancePoints(ctx context.Context) ([]archivePoint, error) {
+	files, err := a.r.App.Ledgers.BatchesContext(ctx)
+	if err != nil || len(files) == 0 {
+		return nil, err
+	}
+	points, err := sqlite.SelectedBatchPoints(ctx, a.r.database(), files)
+	if err != nil {
+		return nil, err
+	}
+	if len(points) != len(files) {
+		return a.points(ctx)
+	}
+	return a.mergePoints(ctx, points, files)
+}
+
+func (a ArchiveReader) mergePoints(ctx context.Context, points map[string]sqlite.BatchPoint, files []string) ([]archivePoint, error) {
 	out := make([]archivePoint, 0, len(points)+len(files))
 	for _, id := range files {
 		p, indexed := points[id]

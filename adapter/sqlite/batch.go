@@ -148,9 +148,10 @@ func replayDevices(ctx context.Context, tx *sql.Tx, m ledger.Manifest, targets [
 }
 
 const memberSources = ` FROM hist_member m JOIN hist_device d ON d.id=m.device
-	JOIN hist_table a ON a.id=m.arp AND a.host=m.host AND a.dimension=?
-	JOIN hist_table f ON f.id=m.fdb AND f.host=m.host AND f.dimension=? AND f.device_id=a.device_id
-	WHERE m.batch=?`
+	LEFT JOIN hist_table a ON a.id=m.arp AND a.host=m.host AND a.dimension=?
+	LEFT JOIN hist_table f ON f.id=m.fdb AND f.host=m.host AND f.dimension=?
+	WHERE m.batch=? AND (m.arp IS NULL OR a.id IS NOT NULL) AND (m.fdb IS NULL OR f.id IS NOT NULL)
+	AND (a.id IS NULL OR f.id IS NULL OR f.device_id=a.device_id)`
 
 type tableMetadata struct {
 	sampled  sql.NullInt64
@@ -158,13 +159,16 @@ type tableMetadata struct {
 }
 
 func (t tableMetadata) matches(d *swtele.Device, dim evidence.Dimension) bool {
+	if t.coverage == "" {
+		return omittedTable(d, dim)
+	}
 	at := d.CollectedAt(dim)
 	return t.coverage == d.Coverage.Status(dim) && t.sampled.Valid == !at.IsZero() &&
 		(!t.sampled.Valid || t.sampled.Int64 == at.UnixNano())
 }
 
 func replayModels(ctx context.Context, tx *sql.Tx, m ledger.Manifest) (map[string]*swtele.Device, error) {
-	const q = `SELECT m.host,m.name,d.id,d.model,a.device_id,a.sampled,a.coverage,f.sampled,f.coverage` + memberSources
+	const q = `SELECT m.host,m.name,d.id,d.model,coalesce(a.device_id,f.device_id),a.sampled,coalesce(a.coverage,''),f.sampled,coalesce(f.coverage,'')` + memberSources
 	rows, err := tx.QueryContext(ctx, q, swtele.DimARP, swtele.DimMAC, m.Batch)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: archived models: %w", err)
@@ -172,7 +176,8 @@ func replayModels(ctx context.Context, tx *sql.Tx, m ledger.Manifest) (map[strin
 	defer rows.Close()
 	devs := make(map[string]*swtele.Device, len(m.Devices))
 	for rows.Next() {
-		var host, name, digest, id string
+		var host, name, digest string
+		var id sql.NullString
 		var arp, fdb tableMetadata
 		var b []byte
 		if err := rows.Scan(&host, &name, &digest, &b, &id, &arp.sampled, &arp.coverage, &fdb.sampled, &fdb.coverage); err != nil {
@@ -185,7 +190,7 @@ func replayModels(ctx context.Context, tx *sql.Tx, m ledger.Manifest) (map[strin
 		if err := json.Unmarshal(b, &d); err != nil {
 			return nil, fmt.Errorf("sqlite: decode model: %w", err)
 		}
-		if host != d.Identity.Mgmt.String() || name != d.Name() || id != d.Identity.Normalize().ID ||
+		if host != d.Identity.Mgmt.String() || name != d.Name() || id.Valid && id.String != d.Identity.Normalize().ID ||
 			!arp.matches(&d, swtele.DimARP) || !fdb.matches(&d, swtele.DimMAC) {
 			return nil, fmt.Errorf("%w: archived member metadata for %s", ErrBatchConflict, host)
 		}

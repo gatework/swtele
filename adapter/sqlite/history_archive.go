@@ -21,7 +21,7 @@ import (
 //go:embed history_archive.sql
 var schema string
 
-const historySchemaVersion = 7
+const historySchemaVersion = 8
 
 // History shares the caller's database and does not close it.
 type History struct{ db *sql.DB }
@@ -62,7 +62,7 @@ func checkHistorySchema(ctx context.Context, q rowQuerier) (bool, error) {
 	if err := q.QueryRowContext(ctx, "SELECT count(*),coalesce(min(version),0) FROM history_schema").Scan(&n, &version); err != nil {
 		return false, storageError("read history schema version", err)
 	}
-	if n != 1 || version != historySchemaVersion {
+	if n != 1 || version != historySchemaVersion && version != 7 {
 		return true, fmt.Errorf("sqlite: history schema %d, require %d: %w", version, historySchemaVersion, ledger.ErrRebuildRequired)
 	}
 	return true, nil
@@ -91,6 +91,12 @@ func (h *History) Put(ctx context.Context, p history.Projection) error {
 		if err != nil || !created {
 			return err
 		}
+		// Version 7 has mandatory address foreign keys. Preserve that writer
+		// contract in place without rebuilding or dropping any historical table.
+		var version int
+		if err := tx.QueryRowContext(ctx, "SELECT version FROM history_schema").Scan(&version); err != nil {
+			return storageError("read history version", err)
+		}
 		if err := recordAssetRows(ctx, tx, m, p.Ledger.Devices()); err != nil {
 			return err
 		}
@@ -102,7 +108,7 @@ func (h *History) Put(ctx context.Context, p history.Projection) error {
 			if inherited[d.Identity.Mgmt.String()] {
 				continue
 			}
-			if err := writeDevice(ctx, tx, m.Batch, d, p.Ledger); err != nil {
+			if err := writeDevice(ctx, tx, m.Batch, d, p.Ledger, version >= 8); err != nil {
 				return err
 			}
 		}
@@ -219,7 +225,7 @@ func archiveModel(d *swtele.Device) (swtele.Device, []byte, error) {
 	return base, b, err
 }
 
-func writeDevice(ctx context.Context, tx *sql.Tx, batch string, d *swtele.Device, l *ledger.Ledger) error {
+func writeDevice(ctx context.Context, tx *sql.Tx, batch string, d *swtele.Device, l *ledger.Ledger, sparse bool) error {
 	host := d.Identity.Mgmt.String()
 	base, b, err := archiveModel(d)
 	if err != nil {
@@ -234,16 +240,23 @@ func writeDevice(ctx context.Context, tx *sql.Tx, batch string, d *swtele.Device
 	if err != nil {
 		return storageError("register device model", err)
 	}
-	if inserted > 0 {
+	if inserted > 0 && (!sparse || hasRoutingContext(d)) {
 		if err := writeRouteIndex(ctx, tx, id, &base); err != nil {
 			return err
 		}
 	}
-	arp, err := writeTable(ctx, tx, d, swtele.DimARP, l)
+	table := func(dim evidence.Dimension) (sql.NullString, error) {
+		if sparse && omittedTable(d, dim) {
+			return sql.NullString{}, nil
+		}
+		ref, err := writeTable(ctx, tx, d, dim, l)
+		return sql.NullString{String: ref, Valid: err == nil}, err
+	}
+	arp, err := table(swtele.DimARP)
 	if err != nil {
 		return err
 	}
-	fdb, err := writeTable(ctx, tx, d, swtele.DimMAC, l)
+	fdb, err := table(swtele.DimMAC)
 	if err != nil {
 		return err
 	}
@@ -453,4 +466,28 @@ func InstallArchiveSchema(ctx context.Context, tx *sql.Tx) error {
 	}
 	_, err := tx.ExecContext(ctx, schema)
 	return storageError("initialize history schema", err)
+}
+
+// A missing projection means a probe was never requested. An observed empty
+// table is still a version with an identity, a coverage status and a clock.
+func omittedTable(d *swtele.Device, dim evidence.Dimension) bool {
+	if d.Coverage.Status(dim) != evidence.StatusNotRequested || !d.CollectedAt(dim).IsZero() {
+		return false
+	}
+	if dim == swtele.DimARP {
+		return len(d.L3.ARP) == 0
+	}
+	return len(d.L2.MACs) == 0
+}
+
+func hasRoutingContext(d *swtele.Device) bool {
+	if len(d.L3.Forwarding) > 0 || len(d.L3.Lookups) > 0 || len(d.L3.ARP) > 0 || len(d.L2.MACs) > 0 {
+		return true
+	}
+	for _, dim := range []evidence.Dimension{swtele.DimForwarding, swtele.DimRouteLookups, swtele.DimNeighbors, swtele.DimInterfaces, swtele.DimAddresses, swtele.DimARP, swtele.DimMAC} {
+		if d.Coverage.Status(dim) != evidence.StatusNotRequested {
+			return true
+		}
+	}
+	return false
 }

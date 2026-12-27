@@ -39,7 +39,10 @@ func TestRefreshAccountsForEveryTarget(t *testing.T) {
 	at := time.Unix(1700000000, 0).UTC()
 	fresh := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
 	fresh.Observe(swtele.DimCPU, evidence.StatusComplete)
-	fresh.Collect(swtele.DimCPU, at)
+	fresh.ObserveAcquisition(cache.DimensionReceipt{
+		Dimension: swtele.DimCPU, Status: evidence.StatusComplete, Source: cache.SourceCollected, ObservedAt: at,
+		Commands: []cache.CommandReceipt{{Command: "display cpu-usage", Source: cache.SourceCollected, ObservedAt: at, Digest: evidence.DigestString("synthetic")}},
+	})
 	stale := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.2")}, at)
 	v := &View{Ledger: ledger.New("parent", at, []*swtele.Device{fresh, stale})}
 	req := RefreshRequest{Devices: []*swtele.Device{fresh, stale}, Dims: []evidence.Dimension{swtele.DimCPU}, MaxAge: time.Minute, Inventory: true}

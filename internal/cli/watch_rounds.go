@@ -46,17 +46,28 @@ func (h *watchHistory) receipt(run job.Run) job.Run {
 
 const watchReceiptLimit = 200
 
+type watchPublication struct {
+	LedgerBatch      string `json:"ledger_batch,omitempty"`
+	CollectionID     string `json:"collection_id,omitempty"`
+	ProjectionStatus string `json:"projection_status,omitempty"`
+}
+
+type watchReceipt struct {
+	job.Run
+	watchPublication
+}
+
 type watchReport struct {
-	Omitted  int       `json:"omitted_receipts,omitempty"`
-	Rounds   int       `json:"rounds"`
-	Failed   int       `json:"failed"`
-	Receipts []job.Run `json:"receipts"`
+	Omitted  int            `json:"omitted_receipts,omitempty"`
+	Rounds   int            `json:"rounds"`
+	Failed   int            `json:"failed"`
+	Receipts []watchReceipt `json:"receipts"`
 }
 
 // Run the same scheduled job immediately, then serially at its native schedule.
 // RunNow persists each receipt before proceeding to the next interval.
 func (a *app) watchRounds(ctx context.Context, count int, spec job.Spec, runNow func(context.Context) (job.Run, error)) (err error) {
-	report := watchReport{Receipts: []job.Run{}}
+	report := watchReport{Receipts: []watchReceipt{}}
 	var firstFailure error
 	defer func() {
 		if report.Failed != 0 {
@@ -89,7 +100,7 @@ func (a *app) watchRounds(ctx context.Context, count int, spec job.Spec, runNow 
 				report.Receipts = slices.Delete(report.Receipts, 0, 1)
 				report.Omitted++
 			}
-			report.Receipts = append(report.Receipts, run)
+			report.Receipts = append(report.Receipts, watchReceipt{Run: run, watchPublication: a.lastWatch})
 		} else if _, err := fmt.Fprintln(ncli.CheckedWriter(a.out()), run.Status, run.Summary); err != nil {
 			return errors.Join(ctx.Err(), cause, fmt.Errorf("输出巡检结果：%w", err))
 		}

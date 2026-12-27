@@ -70,15 +70,15 @@ func routes(root *cobra.Command, bound bool) []op.Route {
 }
 
 func serviceRoutes(bound bool) []op.Route {
-	watch := op.Route{Path: "watch", Effect: "watch", Flags: "every once"}
+	watch := op.Route{Path: "watch", Effect: "watch", Flags: "every once all dimension"}
 	if bound {
-		watch.Flags = "every rounds"
+		watch.Flags = "every rounds all dimension"
 		watch.Fixed = []string{"--rounds=1"}
 	}
 	return []op.Route{
 		watch,
-		{Path: "collect", Effect: "collect", Flags: "max-age dry-run native-only"},
-		{Path: "collect", Action: "preview", Effect: "read", Flags: "native-only", Fixed: []string{"--dry-run"}},
+		{Path: "collect", Effect: "collect", Flags: "max-age dry-run native-only all dimension"},
+		{Path: "collect", Action: "preview", Effect: "read", Flags: "native-only all dimension max-age", Fixed: []string{"--dry-run"}},
 		{Path: "cache.import", Effect: "collect"}, {Path: "cache.import", Action: "preview", Effect: "read", Fixed: []string{"--dry-run"}},
 		{Path: "cache.status", Effect: "read", Flags: "collection batch"},
 		{Path: "ledger.build", Effect: "collect", Flags: "snapshot config-snapshot", Required: "snapshot", Fixed: []string{"--offline"}},
