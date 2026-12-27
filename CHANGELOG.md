@@ -2,6 +2,10 @@
 
 ## 未发布
 
+## v0.22.0（2026-12-26）
+
+- 最低构建版本统一为 Go 1.27.0，CI 使用 Go 1.27.x。预编译包仅提供 macOS arm64 和 Linux amd64。
+
 ## v0.21.0（2026-12-26）
 
 - `observations.AppendProjection` 的首个参数改为 `context.Context`，调用方需传入请求上下文。导入 Fabric 和 Wireless 投影时，先核对来源、主机、命令步骤及整份投影，再合并观测。拒绝重复字段、超限输入和无效设备标识。

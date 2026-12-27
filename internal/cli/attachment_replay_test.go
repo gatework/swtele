@@ -74,7 +74,7 @@ func TestLocateAccessEquipment(t *testing.T) {
 				ev := overlay.Evidence{Device: netip.MustParseAddr("198.51.100.1"), At: tc.when, Status: evidence.StatusComplete}
 				s := overlay.Snapshot{Kind: overlay.Wireless, Origin: "campus", At: tc.when}
 				for _, ap := range tc.sessions {
-					s.Bindings = append(s.Bindings, overlay.Binding{Scope: overlay.Scope{Origin: s.Origin}, Evidence: ev, IP: ip, MAC: mac.String(), AP: ap, SSID: "office"})
+					s.Bindings = append(s.Bindings, overlay.Binding{Origin: s.Origin, Evidence: ev, IP: ip, MAC: mac.String(), AP: ap, SSID: "office"})
 				}
 				s.APs = []overlay.AccessPoint{
 					{Evidence: ev, Name: "ap-west", MAC: apMAC.String(), IP: apIP, State: "Run"},

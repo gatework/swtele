@@ -174,7 +174,7 @@ func writeSample(ctx context.Context, tx *sql.Tx, s sample) error {
 }
 
 func newBucket(s sample, day time.Time) dayBucket {
-	return dayBucket{dayRun: dayRun{DailyMetric: history.DailyMetric{DeviceID: s.deviceID, DeviceKey: s.generation, Day: day, Mgmt: s.host, Metric: s.metric}}}
+	return dayBucket{DeviceID: s.deviceID, DeviceKey: s.generation, Day: day, Mgmt: s.host, Metric: s.metric}
 }
 
 func counter(v json.Number) uint64 { n, _ := strconv.ParseUint(v.String(), 10, 64); return n }
@@ -193,7 +193,7 @@ func increment(b *history.DailyMetric, prior, next json.Number, elapsed time.Dur
 func (b *dayBucket) observe(at int64, v json.Number, identity json.RawMessage, name, port string) {
 	if b.Count > 0 && (b.Device != name || !bytes.Equal(identity, b.Identity)) {
 		b.Earlier = append(b.Earlier, b.dayRun)
-		b.dayRun = dayRun{DailyMetric: history.DailyMetric{DeviceID: b.DeviceID, DeviceKey: b.DeviceKey, Day: b.Day, Mgmt: b.Mgmt, Metric: b.Metric}}
+		b.dayRun = dayRun{DeviceID: b.DeviceID, DeviceKey: b.DeviceKey, Day: b.Day, Mgmt: b.Mgmt, Metric: b.Metric}
 	}
 	b.Identity, b.Device, b.Port = identity, name, port
 	b.add(at, v)

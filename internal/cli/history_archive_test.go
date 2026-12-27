@@ -41,7 +41,7 @@ func TestHistoryArchiveCommands(t *testing.T) {
 			ids = append(ids, l.save(t, d))
 			continue
 		}
-		binding := overlay.Binding{Evidence: overlay.Evidence{Device: host, At: at, Status: evidence.StatusComplete}, Scope: overlay.Scope{Origin: "lab", VRF: "blue", VNI: 5027}, IP: ip, MAC: hw.String(), Port: "Eth1/1"}
+		binding := overlay.Binding{Device: host, At: at, Status: evidence.StatusComplete, Origin: "lab", VRF: "blue", VNI: 5027, IP: ip, MAC: hw.String(), Port: "Eth1/1"}
 		snap := overlay.Snapshot{Kind: overlay.Fabric, Origin: "lab", At: at, Bindings: []overlay.Binding{binding}}
 
 		body, err := json.Marshal([]overlay.Snapshot{snap})

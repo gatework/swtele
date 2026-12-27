@@ -15,7 +15,7 @@ swtele 是网络设备运行态台账。它解析 H3C Comware、Cisco NX-OS、Ci
 
 ## 安装
 
-使用 Go 1.26 或更高版本，在仓库根目录独立构建。
+使用 Go 1.27 或更高版本，在仓库根目录独立构建。
 
 ```sh
 GOWORK=off make build
