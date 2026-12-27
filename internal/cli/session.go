@@ -74,17 +74,20 @@ type session struct {
 }
 
 type queryFreshness struct {
-	PeerTables      []query.PeerTableEvidence `json:"peer_tables,omitempty"`
-	Tables          []history.TableEvidence   `json:"tables,omitempty"`
-	Expired         []string                  `json:"expired_batches,omitempty"`
-	Assessment      *ruleCoverage             `json:"assessment,omitempty"`
-	Mode            string                    `json:"mode"`
-	Environment     string                    `json:"environment,omitempty"`
-	Batch           string                    `json:"batch,omitempty"`
-	Comparison      string                    `json:"comparison_batch,omitempty"`
-	ComparisonState string                    `json:"comparison_status,omitempty"`
-	Gaps            []findingGap              `json:"not_comparable,omitempty"`
-	Devices         []cache.Freshness         `json:"devices"`
+	CollectionID           string                    `json:"collection_id,omitempty"`
+	ProjectionStatus       string                    `json:"projection_status,omitempty"`
+	PeerTables             []query.PeerTableEvidence `json:"peer_tables,omitempty"`
+	Tables                 []history.TableEvidence   `json:"tables,omitempty"`
+	Expired                []string                  `json:"expired_batches,omitempty"`
+	Assessment             *ruleCoverage             `json:"assessment,omitempty"`
+	Mode                   string                    `json:"mode"`
+	Environment            string                    `json:"environment,omitempty"`
+	Batch                  string                    `json:"batch,omitempty"`
+	Comparison             string                    `json:"comparison_batch,omitempty"`
+	ComparisonCollectionID string                    `json:"comparison_collection_id,omitempty"`
+	ComparisonState        string                    `json:"comparison_status,omitempty"`
+	Gaps                   []findingGap              `json:"not_comparable,omitempty"`
+	Devices                []cache.Freshness         `json:"devices"`
 }
 
 func (a *app) writeQuery(result any) error {
@@ -147,6 +150,14 @@ func (a *app) queryResources(ctx context.Context, sp *refreshSpec) (*bootstrap.R
 	return a.openResources(ctx, bootstrap.Settings{Query: true, Pinned: published, ReadOnly: readOnly})
 }
 
+func (sp *refreshSpec) needsTargets() bool {
+	return sp != nil && (sp.collect || sp.live)
+}
+
+func (s selection) positive(cmd *cobra.Command) bool {
+	return !s.positional.Empty() || cmd.Flags().Changed("select")
+}
+
 func (a *app) querySession(cmd *cobra.Command, args []string, withPrev bool, targets []string) (*session, error) {
 	sel, err := selectDevices(cmd, args)
 	if err != nil {
@@ -154,6 +165,9 @@ func (a *app) querySession(cmd *cobra.Command, args []string, withPrev bool, tar
 	}
 	ctx := cmd.Context()
 	sp := a.refresh[cmd]
+	if sp.needsTargets() && !sel.positive(cmd) {
+		return nil, invalid("在线查询需要指定设备，整网采集请用 swtele collect --all")
+	}
 	r, err := a.queryResources(ctx, sp)
 	if err != nil {
 		return nil, err
@@ -413,7 +427,7 @@ func (a *app) runtimeMode(s *session, sp *refreshSpec, targets int) (cache.Mode,
 		return cache.ModeOffline, nil
 	}
 	if s.r.Environment == nil && !s.selected && slices.Contains(sp.dims, swtele.DimVersion) {
-		return "", invalid("实时版本查询需要指定设备；全网采集请用 swtele collect")
+		return "", invalid("实时版本查询需要指定设备；全网采集请用 swtele collect --all")
 	}
 	if targets > maxRefresh {
 		return "", invalid("将实时采集 %d 台设备，超过 %d 台上限，请缩小选择范围", targets, maxRefresh)
@@ -477,6 +491,7 @@ func (a *app) readRuntimeTargets(cmd *cobra.Command, s *session, sp *refreshSpec
 		if prev != nil {
 			v = v.WithPrevious(prev)
 			a.freshness.Comparison = prev.Manifest.Batch
+			a.freshness.ComparisonCollectionID = prev.Manifest.CollectionID
 		}
 	}
 	s.setView(v)
@@ -508,16 +523,19 @@ func (a *app) runtimeBaseline(cmd *cobra.Command, s *session, targets []device.D
 // Ledger queries retain the original observation times across derived batches.
 func ledgerFreshness(s *session, selected []*swtele.Device, sp *refreshSpec) *queryFreshness {
 	v := s.v
-	out := &queryFreshness{Mode: "ledger", Batch: v.Ledger.Batch}
+	out := &queryFreshness{Mode: "ledger", Batch: v.Ledger.Batch, CollectionID: v.Manifest.CollectionID}
 	if s.r.Environment != nil {
 		out.Environment = s.r.Environment.Name
 	}
 	if v.Prev != nil {
 		out.Comparison = v.Prev.Batch
+		if prev := v.ComparisonBase(); prev != nil && prev.Manifest.Batch == out.Comparison {
+			out.ComparisonCollectionID = prev.Manifest.CollectionID
+		}
 	}
 	source := cache.SourceStored
 	if sp != nil && sp.live {
-		out.Mode, out.Batch, source = string(cache.ModeLive), "", cache.SourceCollected
+		out.Mode, out.Batch, out.CollectionID, source = string(cache.ModeLive), "", "", cache.SourceCollected
 	}
 	for _, target := range selected {
 		id := target.Identity

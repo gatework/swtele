@@ -30,7 +30,7 @@ import (
 func TestWatchRejectsUnreachableSchedule(t *testing.T) {
 	t.Parallel()
 	var diag bytes.Buffer
-	code := Run(t.Context(), []string{"watch", "--no-settings", "--every", "0 0 31 2 *"}, Env{
+	code := Run(t.Context(), []string{"watch", "--all", "--no-settings", "--every", "0 0 31 2 *"}, Env{
 		Home: t.TempDir(), Stdout: io.Discard, Stderr: &diag,
 	})
 	if code != ExitUsage || !strings.Contains(diag.String(), "没有下一次") {
@@ -49,6 +49,9 @@ func TestWatchStopsOnStartupWriteError(t *testing.T) {
 	a := &app{env: Env{Home: t.TempDir(), Now: time.Now, Stdout: closedOutput{}, Stderr: io.Discard}}
 	cmd := selectable(a.watchCmd())
 	cmd.SetContext(ctx)
+	if err := cmd.Flags().Set("all", "true"); err != nil {
+		t.Fatal(err)
+	}
 	if err := a.runWatch(cmd, nil, "@every 4h", false, 0); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("watch must stop on the first output failure: %v", err)
 	}
@@ -108,7 +111,7 @@ func TestWatchReportsHistoryFailureAfterPublication(t *testing.T) {
 			}
 			cmd := a.root()
 			a.invocation = ncli.Configure(cmd)
-			cmd.SetArgs([]string{"watch", mode, "--json"})
+			cmd.SetArgs([]string{"watch", "--all", mode, "--json"})
 			cmd.SetOut(&out)
 			cmd.SetErr(&diag)
 			err = cmd.ExecuteContext(t.Context())
@@ -215,7 +218,7 @@ func TestWatchThreePublishedRounds(t *testing.T) {
 		})
 		cmd := a.root()
 		a.invocation = ncli.Configure(cmd)
-		cmd.SetArgs([]string{"watch", "--rounds=3", "--every=@every 1m", "--json"})
+		cmd.SetArgs([]string{"watch", "--all", "--rounds=3", "--every=@every 1m", "--json"})
 		cmd.SetOut(&out)
 		cmd.SetErr(&diag)
 		err = cmd.ExecuteContext(ctx)
@@ -265,7 +268,7 @@ func TestWatchCancellationAfterPublication(t *testing.T) {
 			}
 			cmd := a.root()
 			a.invocation = ncli.Configure(cmd)
-			cmd.SetArgs([]string{"watch", mode, "--json"})
+			cmd.SetArgs([]string{"watch", "--all", mode, "--json"})
 			cmd.SetOut(&out)
 			cmd.SetErr(io.Discard)
 			err = cmd.ExecuteContext(ctx)

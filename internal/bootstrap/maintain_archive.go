@@ -74,6 +74,17 @@ func (r *Resources) PruneHistory(ctx context.Context, now time.Time, preview boo
 		if db == nil {
 			return nil
 		}
+		ids, err := st.BatchesContext(ctx)
+		if err != nil {
+			return err
+		}
+		release, err := sqlite.ExpiredLedgerHolds(ctx, db, ids)
+		if err != nil {
+			return err
+		}
+		if err := updateHolds(ctx, r.database(), nil, release); err != nil {
+			return err
+		}
 		return withPublications(ctx, db, &out.ExternalPublications, func() error {
 			out.ExternalPublications, err = observations.PrunePublications(ctx, db, now.UTC().AddDate(0, 0, -p.DetailDays), preview)
 			return err
@@ -131,6 +142,11 @@ func (r *Resources) repairArchive(ctx context.Context, h *sqlite.History, byID m
 	if err != nil {
 		return err
 	}
+	if !preview && len(pending) > 0 {
+		if err := r.addPendingDetails(ctx, byID, pending); err != nil {
+			return err
+		}
+	}
 	for _, id := range pending {
 		if !preview {
 			p, ok := byID[id]
@@ -161,6 +177,25 @@ func (r *Resources) repairArchive(ctx context.Context, h *sqlite.History, byID m
 		if byID[id].file {
 			result.Skipped--
 		}
+	}
+	return nil
+}
+
+func (r *Resources) addPendingDetails(ctx context.Context, byID map[string]archivePoint, pending []string) error {
+	// Older files may have rotated while an obsolete endpoint projection
+	// still has retained SQLite detail.
+	missing := make([]string, 0, len(pending))
+	for _, id := range pending {
+		if _, ok := byID[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	points, err := sqlite.SelectedBatchPoints(ctx, r.database(), missing)
+	if err != nil {
+		return err
+	}
+	for id, p := range points {
+		byID[id] = archivePoint{BatchPoint: p, indexed: true}
 	}
 	return nil
 }
@@ -211,7 +246,7 @@ func (r *Resources) archiveParent(ctx context.Context, id string) (*workflow.Vie
 	if !errors.Is(err, ledger.ErrNoBatch) {
 		return v, err
 	}
-	points, err := sqlite.BatchPoints(ctx, r.database())
+	points, err := sqlite.SelectedBatchPoints(ctx, r.database(), []string{id})
 	if err != nil {
 		return nil, err
 	}
@@ -222,6 +257,9 @@ func (r *Resources) archiveParent(ctx context.Context, id string) (*workflow.Vie
 }
 
 func (r *Resources) projectArchive(ctx context.Context, h *sqlite.History, v, parent *workflow.View, source string, rows []locate.Sighting) error {
+	if err := r.protectPublication(ctx, v.Manifest); err != nil {
+		return err
+	}
 	if v.Manifest.ExternalDigest != "" || len(v.Manifest.ExternalSources) != 0 {
 		if err := r.restoreArchiveSources(ctx, v.Manifest); err != nil {
 			return err
@@ -279,7 +317,7 @@ func pruneVerified(ctx context.Context, st *store.Store, h *sqlite.History, file
 // syncArchive returns the retained files in publication order.
 func (r *Resources) syncArchive(ctx context.Context, h *sqlite.History, preview bool) (history.BackfillResult, []archivePoint, error) {
 	var result history.BackfillResult
-	points, err := r.Archive().points(ctx)
+	points, err := r.Archive().maintenancePoints(ctx)
 	if err != nil {
 		return result, nil, err
 	}

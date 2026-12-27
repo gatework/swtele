@@ -47,9 +47,11 @@ func TestCollectionPreviewDoesNotRequireCredentialsOrStorage(t *testing.T) {
 	if len(rows) != 2 || !slices.Contains(rows[0].Commands, "show version") || len(rows[0].ConfigCommands) == 0 || rows[1].Status != "unsupported" {
 		t.Fatalf("bad device plan: %+v", rows)
 	}
-	if _, err := os.Stat((nboot.Env{Home: home, App: "swtele"}).ToolDir("")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("preview initialized data: %v", err)
-	}
+	t.Cleanup(func() {
+		if _, err := os.Stat((nboot.Env{Home: home, App: "swtele"}).ToolDir("")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("preview initialized data: %v", err)
+		}
+	})
 }
 
 func TestPreparationRequiresTwoDistinctSamples(t *testing.T) {
@@ -97,4 +99,58 @@ func TestGrowthWithoutCounterSupport(t *testing.T) {
 	if q.NotApplicable != 1 || q.NeedsBaseline != 0 || len(q.Gaps) > 0 {
 		t.Fatalf("unsupported counter comparison: %+v", q)
 	}
+}
+
+func TestDimensionPreviewIsOfflineAndScoped(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	config := filepath.Join(home, ".gatework")
+	if err := os.Mkdir(config, 0700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{"swtele.yml": "inventory: devices.yml\n", "devices.yml": "devices:\n - {id: a, platform: h3c, mgmt: 192.0.2.1}\n - {id: b, platform: h3c, mgmt: 192.0.2.2}\n"}
+	for name, text := range files {
+		if err := os.WriteFile(filepath.Join(config, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want int
+	}{
+		{"no implicit fleet", []string{"collect"}, ExitUsage},
+		{"watch needs selection", []string{"watch", "--once"}, ExitUsage},
+		{"query collect needs selection", []string{"devices", "--collect", "--exclude=id=b"}, ExitUsage},
+		{"blank positional", []string{"collect", "--dry-run", " "}, ExitUsage},
+		{"negative only", []string{"collect", "--exclude=id=b"}, ExitUsage},
+		{"conflicting all", []string{"collect", "--all", "id=a"}, ExitUsage},
+		{"unknown dimension", []string{"collect", "--dry-run", "--dimension=bogus"}, ExitUsage},
+		{"selected", []string{"collect", "--offline", "--dry-run", "--dimension=cpu", "--dimension=cpu", "--select=id=a"}, ExitOK},
+		{"exclude", []string{"collect", "--offline", "--dry-run", "--all", "--dimension=cpu", "--exclude=id=b"}, ExitOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var out, diag bytes.Buffer
+			code := Run(t.Context(), append(tc.args, "--json"), Env{Home: home, Stdout: &out, Stderr: &diag})
+			if code != tc.want || !json.Valid(out.Bytes()) {
+				t.Fatalf("code=%d result=%s diagnostics=%s", code, &out, &diag)
+			}
+			if code == ExitOK {
+				var doc struct{ Result bootstrap.CollectionPlan }
+				if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+					t.Fatal(err)
+				}
+				rows := doc.Result.Devices
+				if len(rows) != 1 || rows[0].Device.ID != "a" || len(rows[0].ConfigCommands) != 0 || !slices.Equal(rows[0].Commands, []string{"display cpu-usage"}) || len(doc.Result.Sources) != 0 {
+					t.Fatalf("unexpected preview: %s", &out)
+				}
+			}
+		})
+	}
+	t.Cleanup(func() {
+		if _, err := os.Stat((nboot.Env{Home: home, App: "swtele"}).ToolDir("")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("preview initialized data: %v", err)
+		}
+	})
 }

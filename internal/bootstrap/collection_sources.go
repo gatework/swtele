@@ -13,6 +13,7 @@ import (
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/store/snapshot"
 
@@ -387,15 +388,19 @@ func (round *CollectionRound) readProducerMember(ctx context.Context, snap *over
 
 // CollectionPlan is the read-only projection of the selectors and producer inventories.
 type CollectionPlan struct {
-	Devices []PlannedDevice           `json:"devices"`
-	Sources []ledger.CollectionSource `json:"sources"`
+	Dimensions []evidence.Dimension      `json:"dimensions,omitempty"`
+	Devices    []PlannedDevice           `json:"devices"`
+	Sources    []ledger.CollectionSource `json:"sources"`
 }
 
 // PlannedDevice includes the exact base commands and conditional probes for one device.
 type PlannedDevice struct {
 	workflow.NativePlan
-	Device device.Device `json:"device"`
-	Status string        `json:"status"`
+	Pending     []evidence.Dimension `json:"pending,omitempty"`
+	Reused      []evidence.Dimension `json:"reused,omitempty"`
+	Unsupported []evidence.Dimension `json:"unsupported,omitempty"`
+	Device      device.Device        `json:"device"`
+	Status      string               `json:"status"`
 }
 
 // CollectionSelector intersects positional arguments and flags against the current inventory.

@@ -21,6 +21,7 @@ import (
 	"github.com/gatework/netops/v2/batch"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/collection"
 	"github.com/gatework/netops/v2/credential"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
@@ -189,6 +190,9 @@ func (c *collector) Collect(ctx context.Context, selection device.Selector, pare
 	if len(targets) == 0 {
 		return workflow.CollectResult{}, workflow.ErrNoCaptures
 	}
+	if err := collection.ValidateTargets(ctx, targets); err != nil {
+		return workflow.CollectResult{}, err
+	}
 	if events.StartedAt.IsZero() {
 		events.StartedAt = time.Now().UTC()
 	}
@@ -245,20 +249,29 @@ func (c *collector) Refresh(ctx context.Context, hosts []netip.Addr, dims []evid
 	slices.SortFunc(requested, netip.Addr.Compare)
 	var targets []device.Device
 	var missing []string
+	var unavailable []cache.Receipt
 	for _, h := range slices.Compact(requested) {
 		d, ok := c.inv.ByAddr(h)
 		if !ok || len(vendors.CommandsFor(d.Platform, dims, c.extra)) == 0 {
 			missing = append(missing, h.String())
+			if ok {
+				rc := cache.Receipt{Device: d, Source: cache.SourceUnavailable, Failure: failure.CodeUnsupported}
+				for _, dim := range dims {
+					rc.Dimensions = append(rc.Dimensions, cache.DimensionReceipt{Dimension: dim, Status: evidence.StatusUnsupported, Source: cache.SourceUnavailable})
+				}
+				unavailable = append(unavailable, rc)
+			}
 			continue
 		}
 		targets = append(targets, d)
 	}
 	if len(targets) == 0 {
-		return workflow.CollectResult{Devices: len(missing), Failed: missing},
+		return workflow.CollectResult{Devices: len(missing), Failed: missing, Receipts: unavailable},
 			fmt.Errorf("%w: none of the devices is in the inventory with a supported platform", ErrCollect)
 	}
 	res, err := c.collect(ctx, targets, dims, events)
 	res.Devices += len(missing)
+	res.Receipts = append(res.Receipts, unavailable...)
 	res.Failed = append(res.Failed, missing...)
 	return res, err
 }
@@ -325,6 +338,11 @@ func (c *collector) collect(ctx context.Context, targets []device.Device, dims [
 	})
 	for _, r := range rep.Results {
 		fresh := current[r.Device.Mgmt]
+		if events.Observe != nil && !fresh.Empty() {
+			if observeErr := events.Observe(fresh); observeErr != nil {
+				return res, observeErr
+			}
+		}
 		if slices.ContainsFunc(fresh.Outputs, capture.Output.OK) {
 			res.Collected++
 			res.Captures = append(res.Captures, fresh)

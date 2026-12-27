@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 )
 
@@ -24,7 +25,26 @@ func ReadHistory(ctx context.Context, root string, visit func(*History) error) e
 
 // BatchPoints includes the immutable publication digest even after detail expiry.
 func BatchPoints(ctx context.Context, root string) (map[string]BatchPoint, error) {
+	return SelectedBatchPoints(ctx, root, nil)
+}
+
+// SelectedBatchPoints seeks exact publication IDs. A nil selection reads all
+// checkpoints. A non-nil empty selection never turns into a full archive scan.
+func SelectedBatchPoints(ctx context.Context, root string, ids []string) (map[string]BatchPoint, error) {
 	result := map[string]BatchPoint{}
+	query := "SELECT batch,at,detail,digest FROM hist_batch"
+	var args []any
+	if ids != nil {
+		if len(ids) == 0 {
+			return result, storageError("select batch points", ctx.Err())
+		}
+		keys, err := json.Marshal(ids)
+		if err != nil {
+			return nil, storageError("encode selected ledger IDs", err)
+		}
+		query += " WHERE batch IN (SELECT value FROM json_each(?))"
+		args = append(args, string(keys))
+	}
 	err := ReadHistory(ctx, root, func(h *History) error {
 		clear(result)
 		rows, err := scanRows(ctx, h.db, func(row *sql.Rows) (BatchPoint, error) {
@@ -33,7 +53,7 @@ func BatchPoints(ctx context.Context, root string) (map[string]BatchPoint, error
 			err := row.Scan(&p.ID, &at, &p.Detail, &p.Digest)
 			p.At = stamp(at)
 			return p, storageError("decode batch point", err)
-		}, "SELECT batch,at,detail,digest FROM hist_batch")
+		}, query, args...)
 		if err != nil {
 			return err
 		}

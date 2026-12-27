@@ -44,6 +44,7 @@ var ErrRebuildRequired = errors.New("ledger: incompatible batch; rebuild with le
 // CollectionSource is the outcome of an inventory sync or external evidence source
 // within this publication. Hosts contains the intersection requested from a producer.
 type CollectionSource struct {
+	DeviceKeys   map[string]string `json:"device_keys,omitempty"`
 	CollectionID string            `json:"collection_id,omitempty"`
 	Baseline     string            `json:"from_batch,omitempty"`
 	HostFailures map[string]string `json:"host_failures,omitempty"`
@@ -58,6 +59,8 @@ type CollectionSource struct {
 
 // Manifest describes one stored batch.
 type Manifest struct {
+	// CollectionID links an online projection to its committed environment evidence.
+	CollectionID string `json:"collection_id,omitempty"`
 	// External holds the staged observation sidecar until the file store publishes it.
 	External     []byte `json:"-"`
 	Previous     string `json:"previous,omitempty"`

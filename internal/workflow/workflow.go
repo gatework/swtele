@@ -46,6 +46,9 @@ var ErrNoCollector = errors.New("workflow: online collection is not configured")
 
 // App wires the ports.
 type App struct {
+	// CommitCollection durably publishes validated evidence before the file projection.
+	// Only the per-invocation copy may bind this callback.
+	CommitCollection func(context.Context, *ledger.Manifest, []*swtele.Device) error
 	// StageInputs optionally streams raw inputs to private storage until publication.
 	StageInputs func(context.Context) (InputStage, error)
 	// ManagedAddresses distinguishes retired inventory members from standalone observations.

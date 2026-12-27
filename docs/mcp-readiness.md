@@ -13,12 +13,15 @@
 
 | 操作 | 输入 | 结果与边界 |
 | --- | --- | --- |
+| `swtele.current` | 可选 `device_key`、`dimension` 数组 | 分开读取最近尝试和最近有效观测，不访问设备 |
 | `swtele.collections` | 可选 `limit`、`before` | 读取本环境、本模块的批次和失败计数。续页使用 `next_before` |
 | `swtele.members` | 必填 `collection_id` | 列出设备键、平台、来源、失败码和观测数，保留采集失败的设备 |
 | `swtele.model` | 必填 `collection_id`、`device_key`，可选 `table` | 固定单台设备和一张表。只返回选定的公开字段，绝不主动补采 |
-| `swtele.refresh` | 必填非空 `select` 数组，可选 `exclude` | 需要 `collect` 权限，调用已有采集器并强制 `native-only`，跳过 Fabric 和 Wireless 外部来源。新发布的批次可继续查询成员 |
+| `swtele.refresh` | 必填非空 `select` 数组，可选 `exclude` 和 `dimension` 数组 | 需要 `collect` 权限，调用已有采集器并强制 `native-only`，跳过 Fabric 和 Wireless 外部来源。按 `collection_id` 查询成员。台账提交后可用 `ledger_batch` 固定业务查询 |
 
-三项读取每页默认 50，范围 1 到 100。成员和模型可用 `offset` 从零开始分页。保持批次、设备、表名不变，把 `next_offset` 传入下一页。模型的 `total` 为筛选后有效行总数。补采会访问设备并写入新批次，只允许按明确选择器调用。执行前按实际清单成员检查范围，最多 50 台。多台设备的清单不能一次全选。整网采集、后台巡检、建账和回填使用运维 CLI。MCP 的展开目录、紧凑目录和托管 HTTP 都不提供这些操作或查询的实时采集变体。`swtele.collect.preview` 只读预览。
+例如，调用 `swtele.refresh` 并传入 `{"select":["id=edge-a"],"dimension":["cpu","memory"]}`。返回 `collection_id` 后先核实覆盖情况，若没有 `ledger_batch` 则先检查发布结果。采集与台账的保留和修复步骤见[观测生命周期](observation-lifecycle.md)。
+
+各项读取每页默认 50，范围 1 到 100。成员和模型可用 `offset` 从零开始分页。保持批次、设备、表名不变，把 `next_offset` 传入下一页。模型的 `total` 为筛选后有效行总数。补采会访问设备并写入新批次，只允许按明确选择器调用。执行前按实际清单成员检查范围，最多 50 台。多台设备的清单不能一次全选。整网采集、后台巡检、建账和回填使用运维 CLI。MCP 的展开目录、紧凑目录和托管 HTTP 都不提供这些操作或查询的实时采集变体。`swtele.collect.preview` 只读预览。
 
 | `table` | 公开信息 | 解释 |
 | --- | --- | --- |

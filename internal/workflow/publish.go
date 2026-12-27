@@ -250,11 +250,17 @@ func (a *App) publishWith(ctx context.Context, expected string, m ledger.Manifes
 	if err != nil {
 		return out, err
 	}
+	if a.CommitCollection != nil {
+		if err := a.CommitCollection(ctx, &m, devs); err != nil {
+			return out, fmt.Errorf("workflow: commit collection: %w", err)
+		}
+	}
 	published, err := write(ctx, expected, m, devs)
 	if err != nil && published.Batch == "" {
 		return out, fmt.Errorf("workflow: %w", err)
 	}
 	out.Manifest = published
+	evidence.Published(ctx, "swtele", "ledger_batch", published.Batch)
 	if published.Refreshed != nil || a.History != nil || a.ArchivePublished != nil {
 		out.view = publishedView(published, parent, devs)
 	}

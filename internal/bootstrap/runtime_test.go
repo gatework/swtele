@@ -14,6 +14,7 @@ import (
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 	nsnap "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
@@ -307,5 +308,24 @@ func TestRuntimeOptionalCacheFailureReportsErrorAndKeepsRoutes(t *testing.T) {
 	ds, fs, err := r.ReadRuntime(t.Context(), []device.Device{id}, []evidence.Dimension{swtele.DimForwarding}, cache.ModeOffline, time.Now, "ipv4")
 	if !errors.Is(err, cause) || len(ds) != 1 || !ds[0].Coverage.Complete(swtele.DimForwarding) || len(fs) != 1 || fs[0].Failure != failure.CodeStorage || len(f.dial.opened) != 0 {
 		t.Fatalf("route coverage: %d, freshness: %+v, err: %v", len(ds), fs, err)
+	}
+}
+
+func TestRuntimeRejectsForeignCapture(t *testing.T) {
+	t.Parallel()
+	fixture := newOnlineFixture(t)
+	r := Resources{App: fixture.app}
+	id := fixture.c.inv.all[0]
+	at := time.Now().UTC()
+	commands := []string{"display cpu-usage"}
+	c := capture.Capture{Host: id.Mgmt, DeviceKey: cache.DeviceKey(id, "foreign"), Outputs: []capture.Output{{Command: commands[0], Raw: "CPU usage: 25%", RecordedAt: at}}}
+	eligible := r.runtimeEligible([]evidence.Dimension{swtele.DimCPU}, commands)
+	if _, err := eligible(t.Context(), id, c); failure.Primary(err) != failure.CodeDrifted {
+		t.Errorf("foreign capture eligibility: %v", err)
+	}
+	group := ops.Refreshed{Captures: []capture.Capture{c}, Freshness: []cache.Freshness{{Device: id, Refreshed: true}}}
+	devs, fs, gaps, err := r.decodeRuntime(t.Context(), group, commands, nil, cache.ModeOffline, at)
+	if err != nil || len(devs) != 0 || gaps != 1 || fs[0].Failure != failure.CodeDrifted || fs[0].Refreshed {
+		t.Fatalf("foreign capture: %d devices, %d gaps, %v, %v", len(devs), gaps, fs[0].Failure, err)
 	}
 }

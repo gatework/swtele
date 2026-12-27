@@ -3,11 +3,11 @@ module github.com/gatework/swtele
 go 1.27.0
 
 require (
-	github.com/gatework/fabric v0.29.0
+	github.com/gatework/fabric v0.30.0
 	github.com/gatework/net-connector v0.30.0
-	github.com/gatework/netops/v2 v2.4.0
+	github.com/gatework/netops/v2 v2.5.0
 	github.com/gatework/netparse v0.4.0
-	github.com/gatework/wireless v0.23.0
+	github.com/gatework/wireless v0.24.0
 	github.com/gofrs/flock v0.13.2
 	github.com/spf13/cobra v1.10.2
 	modernc.org/sqlite v1.62.0

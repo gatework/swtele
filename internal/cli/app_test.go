@@ -29,7 +29,7 @@ func TestOperatorContract(t *testing.T) {
 		{[]string{"settings", "misspelled"}, 2, ""},
 		{[]string{"--format", "json", "settings", "validate"}, 0, "swtele.settings.validate"},
 		{[]string{"settings", "validate", "--format", "text", "--json"}, 2, "swtele.settings.validate"},
-		{[]string{"--json", "watch", "--once"}, 1, "swtele.watch"},
+		{[]string{"--json", "watch", "--all", "--once"}, 1, "swtele.watch"},
 	} {
 		var out, diag bytes.Buffer
 		code := cli.Run(t.Context(), append([]string{"--no-settings"}, tc.args...), cli.Env{Stdout: &out, Stderr: &diag, Home: t.TempDir()})

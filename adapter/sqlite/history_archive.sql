@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS history_schema (version INTEGER PRIMARY KEY);
-INSERT OR IGNORE INTO history_schema VALUES (7);
+INSERT OR IGNORE INTO history_schema VALUES (8);
 CREATE TABLE IF NOT EXISTS hist_batch (
   batch TEXT PRIMARY KEY, at INTEGER NOT NULL, detail INTEGER NOT NULL,
   manifest BLOB, receipts BLOB, digest TEXT NOT NULL
@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS hist_table (
 CREATE TABLE IF NOT EXISTS hist_member (
   batch TEXT NOT NULL REFERENCES hist_batch, host TEXT NOT NULL,name TEXT NOT NULL,
   device TEXT NOT NULL REFERENCES hist_device,
-  arp TEXT NOT NULL REFERENCES hist_table, fdb TEXT NOT NULL REFERENCES hist_table,
+  arp TEXT REFERENCES hist_table, fdb TEXT REFERENCES hist_table,
   PRIMARY KEY(batch,host)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS hist_member_device ON hist_member(device);

@@ -70,9 +70,22 @@ func (r *Resources) prunePublishedFiles(ctx context.Context, keep int) (int, err
 	}
 	var removed int
 	err = r.writeArchive(ctx, func(h *sqlite.History, _ *sql.DB) error {
-		_, files, err := r.syncArchive(ctx, h, false)
+		// In steady state only the outgoing files need archive verification.
+		// Any interrupted publication takes the full ordered recovery path.
+		points, err := sqlite.SelectedBatchPoints(ctx, r.database(), ids)
 		if err != nil {
 			return err
+		}
+		files := make([]archivePoint, 0, len(ids))
+		if len(points) == len(ids) {
+			for _, id := range ids {
+				files = append(files, archivePoint{BatchPoint: points[id], indexed: true, file: true})
+			}
+		} else {
+			_, files, err = r.syncArchive(ctx, h, false)
+			if err != nil {
+				return err
+			}
 		}
 		removed, err = pruneVerified(ctx, st, h, files, keep, false)
 		return err

@@ -366,10 +366,7 @@ func (r *Resources) newApp(ctx context.Context, readOnly bool) (*workflow.App, e
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: %w", err)
 	}
-	keep := 90
-	if cfg.HistoryDays > 0 {
-		keep = cfg.HistoryDays
-	}
+	keep := cfg.retention().EndpointDays
 	app := &workflow.App{
 		Ledgers: st, StageInputs: func(ctx context.Context) (workflow.InputStage, error) { return st.StageInputs(ctx) }, History: hist, Keep: time.Duration(keep) * 24 * time.Hour, Retain: 30,
 		Dimensions: func(platform string) []evidence.Dimension {

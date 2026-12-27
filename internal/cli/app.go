@@ -50,6 +50,7 @@ type Env struct {
 }
 
 type app struct {
+	lastWatch    watchPublication
 	command      *cobra.Command
 	parallel     int
 	failOn       string
@@ -324,7 +325,7 @@ func parseSeverity(s string) (assess.Severity, error) {
 func (a *app) bootSettings(opts bootstrap.Settings) bootstrap.Settings {
 	opts.Parallel, opts.Path, opts.EnvFile = a.parallel, a.config, a.envFile
 	opts.Environment, opts.Disabled, opts.Offline = a.environment, a.noSettings, a.offline
-	opts.ExistingInventory = a.env.existingInventory
+	opts.ExistingInventory = opts.ExistingInventory || a.env.existingInventory
 	if bound := a.env.boundEnvironment; bound != nil {
 		opts.BoundEnvironment, opts.Environment = true, *bound
 	}

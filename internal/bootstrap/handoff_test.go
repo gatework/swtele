@@ -115,7 +115,7 @@ func TestHandoffRetainsOnlyAttestedMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := round.sources[0]
-	if calls != 2 || rec.CollectionID != "fabric-run" || rec.Status != "partial" || !slices.Equal(rec.Failed, []string{"192.0.2.2", "192.0.2.3"}) || rec.HostFailures["192.0.2.2"] != "invalid_producer_receipt" || rec.HostFailures["192.0.2.3"] != "producer_unreachable" {
+	if len(rec.DeviceKeys) != 3 || rec.DeviceKeys[native.Mgmt.String()] != cache.DeviceKey(native, native.Labels["view"]) || calls != 2 || rec.CollectionID != "fabric-run" || rec.Status != "partial" || !slices.Equal(rec.Failed, []string{"192.0.2.2", "192.0.2.3"}) || rec.HostFailures["192.0.2.2"] != "invalid_producer_receipt" || rec.HostFailures["192.0.2.3"] != "producer_unreachable" {
 		t.Fatalf("per-member receipt: %+v", rec)
 	}
 	if len(round.snapshots) != 1 || len(round.snapshots[0].Bindings) != 1 || round.snapshots[0].Bindings[0].Device != native.Mgmt {

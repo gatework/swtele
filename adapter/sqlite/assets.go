@@ -23,7 +23,7 @@ CREATE INDEX IF NOT EXISTS asset_time ON asset_batch(at,batch);`
 
 // recordAssetRows also serves backfills in the transaction that stores their detailed models.
 func recordAssetRows(ctx context.Context, tx *sql.Tx, m ledger.Manifest, devs []*swtele.Device) error {
-	return saveAssetRows(ctx, tx, m.Batch, m.At.UnixNano(), ledger.AssetRows(m, devs, device.Selector{}))
+	return saveAssetRows(ctx, tx, m.Batch, m.At.UnixNano(), ledger.AssetHistoryRows(m, devs, device.Selector{}))
 }
 
 func saveAssetRows(ctx context.Context, tx *sql.Tx, batch string, at int64, rows []ledger.AssetObservation) error {
@@ -256,7 +256,7 @@ func legacyAssets(ctx context.Context, tx *sql.Tx, batch string, sel device.Sele
 	if !sel.Empty() && len(m.Index) == len(m.Devices) {
 		hosts := m.ReadHosts(ledger.Selection{Selectors: []device.Selector{sel}})
 		if len(hosts) == 0 {
-			return ledger.AssetRows(m, nil, sel), nil
+			return ledger.AssetHistoryRows(m, nil, sel), nil
 		}
 		selected, err := json.Marshal(hosts)
 		if err != nil {
@@ -296,5 +296,5 @@ func legacyAssets(ctx context.Context, tx *sql.Tx, batch string, sel device.Sele
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("sqlite: read historical members: %w", err)
 	}
-	return ledger.AssetRows(m, devs, sel), nil
+	return ledger.AssetHistoryRows(m, devs, sel), nil
 }

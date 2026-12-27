@@ -11,6 +11,7 @@ import (
 
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/collection"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/failure"
@@ -43,7 +44,7 @@ func (e *RuntimeCoverageError) Unwrap() error { return e.cause }
 // ReadRuntime reads the requested dimensions of selected inventory members.
 // A device failure is reported alongside the other devices' results.
 func (r *Resources) ReadRuntime(ctx context.Context, targets []device.Device, wanted []evidence.Dimension, mode cache.Mode, now func() time.Time, routeFamily string) ([]*swtele.Device, []cache.Freshness, error) {
-	if err := ctx.Err(); err != nil {
+	if err := collection.ValidateTargets(ctx, targets); err != nil {
 		return nil, nil, err
 	}
 	if mode == cache.ModeLive && len(targets) > workflow.MaxQueryRefresh {
@@ -133,10 +134,16 @@ func (r *Resources) runtimeRequest(mode cache.Mode, now func() time.Time, routeF
 	return req, profile
 }
 
+// A legacy capture may omit its inventory key. An explicit key belongs to
+// one logical view, even when another view uses the same management address.
+func runtimeConflict(id device.Device, c capture.Capture) bool {
+	return c.Host.Unmap() != id.Mgmt.Unmap() || c.DeviceKey != "" && c.DeviceKey != swtele.ObservationKey(id) || ledger.CaptureConflict(c)
+}
+
 func (r *Resources) runtimeEligible(dims []evidence.Dimension, commands []string) func(context.Context, device.Device, capture.Capture) (map[evidence.Dimension]bool, error) {
 	return func(ctx context.Context, id device.Device, c capture.Capture) (map[evidence.Dimension]bool, error) {
 		selected := queryCapture(c, commands)
-		if ledger.CaptureConflict(selected) {
+		if runtimeConflict(id, selected) {
 			return nil, failure.New(failure.CodeDrifted, "runtime identity")
 		}
 		dev, err := r.App.Decoder.Decode(ctx, id, selected)
@@ -176,7 +183,7 @@ func (r *Resources) decodeRuntime(ctx context.Context, group ops.Refreshed, comm
 				}
 				c.Outputs = append(c.Outputs, optional...)
 			}
-			if ledger.CaptureConflict(c) {
+			if runtimeConflict(f.Device, c) {
 				f.Failure, f.Refreshed = failure.CodeDrifted, false
 				incomplete++
 				continue

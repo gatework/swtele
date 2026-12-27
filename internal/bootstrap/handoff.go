@@ -56,7 +56,12 @@ func (round *CollectionRound) consumeCollection(ctx context.Context, rec *ledger
 		if !producerPlatform(kind, d) {
 			continue
 		}
-		if _, ok := slices.BinarySearch(keys, cache.DeviceKey(d, d.Labels["view"])); ok {
+		key := cache.DeviceKey(d, d.Labels["view"])
+		if _, ok := slices.BinarySearch(keys, key); ok {
+			if rec.DeviceKeys == nil {
+				rec.DeviceKeys = make(map[string]string)
+			}
+			rec.DeviceKeys[h.String()] = key
 			seen++
 			if !live {
 				rec.Hosts = append(rec.Hosts, h.String())

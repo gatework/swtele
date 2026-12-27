@@ -62,7 +62,7 @@ func inheritMembers(ctx context.Context, tx *sql.Tx, m ledger.Manifest, l *ledge
 	}
 	const copyMembers = `INSERT INTO hist_member(batch,host,name,device,arp,fdb)
  SELECT ?,m.host,m.name,m.device,m.arp,m.fdb` + memberSources + `
- AND m.host IN (SELECT value FROM json_each(?)) RETURNING host,name,device,arp,fdb`
+ AND m.host IN (SELECT value FROM json_each(?)) RETURNING host,name,device,coalesce(arp,''),coalesce(fdb,'')`
 	rows, err := tx.QueryContext(ctx, copyMembers, m.Batch, swtele.DimARP, swtele.DimMAC, m.Parent, string(hosts))
 	if err != nil {
 		return nil, storageError("inherit version references", err)
@@ -114,6 +114,12 @@ func (ref memberReference) verify(d *swtele.Device) error {
 	f, err := tableDigest(d, swtele.DimMAC)
 	if err != nil {
 		return err
+	}
+	if ref.arp == "" && omittedTable(d, swtele.DimARP) {
+		a = ""
+	}
+	if ref.fdb == "" && omittedTable(d, swtele.DimMAC) {
+		f = ""
 	}
 	if ref.arp != a || ref.fdb != f {
 		return ErrBatchConflict

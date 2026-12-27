@@ -17,6 +17,7 @@ import (
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/job"
 	"github.com/gatework/netops/v2/store/runs"
@@ -33,11 +34,13 @@ func (a *app) watchCmd() *cobra.Command {
 	var rounds int
 	cmd := &cobra.Command{
 		Use: "watch [选择器...]", Aliases: []string{"巡检"}, Short: shortWatch,
-		Example: "  swtele watch --every '@every 4h'\n  swtele watch --every '0 */2 * * *' role=core",
+		Example: "  swtele watch --all --every '@every 4h'\n  swtele watch --every '0 */2 * * *' role=core",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.runWatch(cmd, args, every, once, rounds)
 		},
 	}
+	cmd.Flags().StringArray("dimension", nil, "每轮只采集指定运行维度及依赖，可重复")
+	cmd.Flags().Bool("all", false, "明确巡检所有设备，可用 --exclude 排除设备")
 	cmd.Flags().StringVar(&every, "every", "", flagEvery)
 	cmd.Flags().BoolVar(&once, "once", false, flagOnce)
 	cmd.Flags().IntVar(&rounds, "rounds", 0, "立即采集一轮，按计划继续到指定轮数后退出")
@@ -49,16 +52,20 @@ func (a *app) runWatch(cmd *cobra.Command, args []string, every string, once boo
 	if cmd.Flags().Changed("rounds") && rounds < 1 {
 		return invalid("--rounds 必须为正整数")
 	}
-	r, err := a.load(cmd.Context())
+	dims, err := requestedDimensions(cmd)
+	if err != nil {
+		return err
+	}
+	sel, err := collectionSelection(cmd, args, false)
+	if err != nil {
+		return err
+	}
+	r, err := a.openResources(cmd.Context(), bootstrap.Settings{NativeOnly: len(dims) > 0, ExistingInventory: len(dims) > 0})
 	if err != nil {
 		return err
 	}
 	if a.offline {
 		return invalid("watch 需要在线采集，与 --offline 冲突")
-	}
-	sel, err := selectDevices(cmd, args)
-	if err != nil {
-		return err
 	}
 	expr := cmp.Or(every, r.Config.Schedule, "@every 4h")
 	spec, err := r.Config.WatchSchedule(expr)
@@ -84,7 +91,7 @@ func (a *app) runWatch(cmd *cobra.Command, args []string, every string, once boo
 	diag := ncli.CheckedWriter(cmd.ErrOrStderr())
 	j := job.Job{Name: "swtele.watch", Spec: spec, Timeout: 6 * time.Hour,
 		Run: func(ctx context.Context) (string, error) {
-			return a.scheduledCollection(ctx, r, diag, sel, bus)
+			return a.scheduledCollection(ctx, r, diag, sel, bus, dims)
 		}}
 	opts := job.Options{History: hist, Events: bus, Source: "swtele"}
 	return a.scheduleWatch(cmd.Context(), j, opts, diag, once, rounds)
@@ -122,6 +129,7 @@ func (a *app) scheduleWatch(parent context.Context, j job.Job, opts job.Options,
 	var cause error
 	run := j.Run
 	j.Run = func(ctx context.Context) (string, error) {
+		a.lastWatch = watchPublication{}
 		lastSummary, cause = run(ctx)
 		cause = collectionDiagnostic(cause)
 		if !once && rounds == 0 {
@@ -182,8 +190,9 @@ func (a *app) writeWatchResult(run job.Run, cause error) error {
 	if a.json {
 		err = a.invocation.WriteResult(struct {
 			job.Run
+			watchPublication
 			Reason string `json:"reason,omitempty"`
-		}{run, watchReason(cause)}, nil)
+		}{run, a.lastWatch, watchReason(cause)}, nil)
 	} else {
 		_, err = fmt.Fprintf(a.out(), "%s：%s %v\n", run.Status, run.Summary, run.Codes)
 	}
@@ -227,6 +236,11 @@ func (a *app) bus(r *bootstrap.Resources) (*event.Bus, error) {
 // high findings and endpoint moves.
 func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.Bus, selectors device.Selector, syncErr error) (string, error) {
 	cr, ir, collectErr := a.collectOnce(ctx, r, selectors, "", workflow.CollectionEvents{}, syncErr)
+	return a.evaluateRound(ctx, r, bus, cr, ir, collectErr)
+}
+
+func (a *app) evaluateRound(ctx context.Context, r *bootstrap.Resources, bus *event.Bus, cr workflow.CollectResult, ir workflow.ImportResult, collectErr error) (string, error) {
+	a.lastWatch = watchPublication{LedgerBatch: ir.Manifest.Batch, CollectionID: cr.CollectionID, ProjectionStatus: cr.ProjectionStatus}
 	if ir.Manifest.Batch == "" {
 		return "", collectErr
 	}
@@ -261,7 +275,15 @@ func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.B
 		return summary, errors.Join(collectErr, gaps, collectionError(ir.Manifest.Batch, "巡检评估", err))
 	}
 	high := filter(res, assess.SeverityHigh, "")
-	events, buildErr := watchEvents(a.env.Now(), high, ir.Moves)
+	events, buildErr := watchEvents(ir.Manifest.At, high, ir.Moves)
+	for i := range events {
+		e := &events[i]
+		e.Fields = append(slices.Clone(e.Fields), evidence.Field{Key: "ledger_batch", Value: ir.Manifest.Batch})
+		if cr.CollectionID != "" {
+			e.Fields = append(e.Fields, evidence.Field{Key: "collection_id", Value: cr.CollectionID})
+		}
+		e.ID = evidence.NewHasher("swtele/watch/v1").String("ledger_batch", ir.Manifest.Batch).String("event", e.ID).Sum().Short()
+	}
 	summary += fmt.Sprintf("，高危发现 %d", len(high))
 	if collectErr == nil || len(ir.Moves) > 0 {
 		summary += fmt.Sprintf("，终端迁移 %d", len(ir.Moves))
@@ -287,7 +309,7 @@ func watchEvents(now time.Time, high []assess.Finding, moves []locate.Move) ([]e
 		add(event.Event{
 			Kind: event.KindComplianceViolation, Severity: f.Severity,
 			Device: findingField(f, "mgmt"), Subject: f.Subject.String(),
-			Summary: string(f.Rule) + "：" + f.Title, Fields: f.Fields,
+			Summary: string(f.Rule) + "：" + f.Title, Fields: append(slices.Clone(f.Fields), evidence.Field{Key: "rule", Value: string(f.Rule)}),
 		})
 	}
 	for _, m := range moves {
@@ -299,7 +321,7 @@ func watchEvents(now time.Time, high []assess.Finding, moves []locate.Move) ([]e
 	return events, errors.Join(failures...)
 }
 
-func (a *app) scheduledCollection(ctx context.Context, r *bootstrap.Resources, diag io.Writer, sel selection, bus *event.Bus) (string, error) {
+func (a *app) scheduledCollection(ctx context.Context, r *bootstrap.Resources, diag io.Writer, sel selection, bus *event.Bus, dims []evidence.Dimension) (string, error) {
 	warning, err := r.PrepareWatch(ctx, a.env.Now())
 	if err != nil {
 		return "", err
@@ -310,6 +332,23 @@ func (a *app) scheduledCollection(ctx context.Context, r *bootstrap.Resources, d
 		} else {
 			fmt.Fprintln(diag, "清单同步失败，使用已有清单："+failure.Primary(warning).String())
 		}
+	}
+	if len(dims) > 0 {
+		base, err := r.App.CollectionBase(ctx, false)
+		if err != nil {
+			return "", err
+		}
+		_, targets, err := r.DimensionPlan(ctx, base, dims, 0, sel.positional, sel.flags)
+		if err != nil {
+			return "", err
+		}
+		res, v, err := a.refreshAndPublish(ctx, r, r.App, base, workflow.RefreshRequest{Fleet: true, ExplicitDimensions: true, Devices: targets, Dims: dims, Inventory: true})
+		// A partial probe may have inherited successful but old dimensions in
+		// the durable ledger. Only the current acquisition can drive alerts.
+		if v != nil && res.Batch != "" {
+			v = v.ForDevices(res.Current, r.Inventory.All())
+		}
+		return a.evaluateRound(ctx, r, bus, dimensionResult(len(targets), res, v), res.Import, err)
 	}
 	selectors, err := r.CollectionSelector(ctx, sel.positional, sel.flags)
 	if err != nil {

@@ -39,7 +39,7 @@ func (r *Resources) Assets(ctx context.Context, batch string, from, to time.Time
 		if err != nil {
 			return nil, err
 		}
-		rows = append(rows, ledger.AssetRows(m, l.Devices(), sel)...)
+		rows = append(rows, ledger.AssetHistoryRows(m, l.Devices(), sel)...)
 	}
 	slices.SortStableFunc(rows, func(a, b ledger.AssetObservation) int {
 		return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.Batch, b.Batch), a.Device.Mgmt.Compare(b.Device.Mgmt))

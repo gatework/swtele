@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -11,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/collection"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/term"
@@ -120,9 +122,9 @@ func (a *app) readLive(cmd *cobra.Command, s *session, args []string) error {
 	}
 	switch {
 	case len(targets) == 0:
-		return invalid("刷新需要用选择器指定设备；全网采集请用 swtele collect")
+		return invalid("刷新需要用选择器指定设备；全网采集请用 swtele collect --all")
 	case len(targets) > maxRefresh:
-		return invalid("将刷新 %d 台设备，超过 %d 台上限；请缩小选择范围，或用 swtele collect 全量采集", len(targets), maxRefresh)
+		return invalid("将刷新 %d 台设备，超过 %d 台上限；请缩小选择范围，或用 swtele collect --all 全量采集", len(targets), maxRefresh)
 	}
 	// A standalone live query starts with ledger identities. Do not dial a
 	// replacement that has inherited a selected management address.
@@ -190,7 +192,7 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	if err != nil {
 		return nil, err
 	}
-	targets, err := refreshTargets(app, base, sel)
+	targets, err := refreshTargets(ctx, app, base, sel)
 	if err != nil {
 		return nil, err
 	}
@@ -199,12 +201,12 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 		return nil, err
 	}
 	events, finish := a.collectionProgress(cmd)
-	res, v, err := app.Refresh(ctx, base, workflow.RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, Configs: cfg, Inventory: true, Events: events})
+	res, v, err := a.refreshAndPublish(ctx, s.r, app, base, workflow.RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, Configs: cfg, Inventory: true, Events: events})
 	if errors.Is(err, workflow.ErrRefreshLimit) {
-		return nil, errors.Join(invalid("查询补采超过 %d 台上限，请缩小选择范围或用 swtele collect 全量采集", maxRefresh), finish(""))
+		return nil, errors.Join(invalid("查询补采超过 %d 台上限，请缩小选择范围或用 swtele collect --all 全量采集", maxRefresh), finish(""))
 	}
 	err = errors.Join(err, finish(res.Batch))
-	if err != nil && res.Batch != "" {
+	if err != nil && (res.Batch != "" || res.CollectionID != "") {
 		return nil, a.publishedError(err, nil, &res)
 	}
 	detail := a.refresh[cmd] != nil && a.refresh[cmd].versionDetails
@@ -220,7 +222,10 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	if len(res.Partial)+len(res.Failed) > 0 {
 		a.readErr = errors.Join(a.readErr, errors.New("所选设备的采集证据不完整"))
 	}
-	a.freshness = &queryFreshness{Mode: "collect", Batch: res.Batch}
+	a.freshness = &queryFreshness{Mode: "collect", Batch: res.Batch, CollectionID: res.CollectionID, ProjectionStatus: res.ProjectionStatus}
+	if res.ProjectionStatus == "reused" {
+		a.freshness.Batch = base.Manifest.Batch
+	}
 	for _, rc := range res.Receipts {
 		a.freshness.Devices = append(a.freshness.Devices, cache.Freshness{Device: rc.Device, Receipt: &rc, Failure: rc.Failure})
 	}
@@ -233,12 +238,13 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	return s, nil
 }
 
-func refreshTargets(app *workflow.App, base *workflow.View, sel selection) ([]*swtele.Device, error) {
+func refreshTargets(ctx context.Context, app *workflow.App, base *workflow.View, sel selection) ([]*swtele.Device, error) {
 	ids, err := app.Refresher.Targets(sel.flags, base.Ledger)
 	if err != nil {
 		return nil, err
 	}
 	var targets []*swtele.Device
+	var selected []device.Device
 	for _, id := range ids {
 		d := base.Ledger.ByMgmt(id.Mgmt)
 		if !d.Matches(sel.positional, id) {
@@ -248,9 +254,13 @@ func refreshTargets(app *workflow.App, base *workflow.View, sel selection) ([]*s
 			d = swtele.New(id, time.Time{})
 		}
 		targets = append(targets, d)
+		selected = append(selected, id)
 	}
 	if len(targets) == 0 {
 		return nil, errors.New("设备清单没有匹配的采集目标")
+	}
+	if err := collection.ValidateTargets(ctx, selected); err != nil {
+		return nil, err
 	}
 	return targets, nil
 }

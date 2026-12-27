@@ -114,3 +114,17 @@ func AssetRows(m Manifest, devs []*swtele.Device, sel device.Selector) []AssetOb
 	slices.SortFunc(rows, func(a, b AssetObservation) int { return a.Device.Mgmt.Compare(b.Device.Mgmt) })
 	return rows
 }
+
+// AssetHistoryRows excludes inventory dimensions never requested by a probe.
+// Keep attempted but failed or unsupported readings for gap analysis.
+func AssetHistoryRows(m Manifest, devs []*swtele.Device, sel device.Selector) []AssetObservation {
+	if scope := m.Refreshed; scope != nil && len(scope.Dims) > 0 && !slices.ContainsFunc(scope.Dims, func(dim evidence.Dimension) bool {
+		return dim == swtele.DimSystem || dim == swtele.DimVersion || dim == swtele.DimOpticsInv
+	}) {
+		return []AssetObservation{}
+	}
+	return slices.DeleteFunc(AssetRows(m, devs, sel), func(row AssetObservation) bool {
+		return row.Status == "unobserved" && row.VersionCoverage == evidence.StatusNotRequested &&
+			row.SystemCoverage == evidence.StatusNotRequested && row.OpticsCoverage == evidence.StatusNotRequested
+	})
+}

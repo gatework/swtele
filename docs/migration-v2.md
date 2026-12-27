@@ -9,7 +9,7 @@ v2 指 NetOps 依赖和公共操作信封。当前 CLI 使用目录版本 3，�
 3. 选择空的 `GATEWORK_HOME`（默认 `~/.gatework`）并初始化根配置 `gatework.yml`。移除 `GATEWORK_DATA_HOME`、`GATEWORK_CONFIG_HOME` 和模块设置中的 `data_dir`、`events_file`、`netdisco.cache_directory`、`environment`。按[目录表](../README.md)整理每个环境的配置，核对相对引用并单独设置私密凭据。用 `swtele settings import FILE --dry-run` 预览已转换的模块文件，确认后再导入。
 4. 在新环境重新生成原生证据和导出。旧批次可在隔离的旧版本中复核，禁止将旧快照手工改版、复制为新缓存或用后续登录结果补写历史身份。回退时停止新版作业，切回备份对应的旧二进制及原目录。
 
-本轮设备模型与指标文件均为版本 5，SQLite 历史表结构和端点投影修订号均为 7。即使此前在 v2 预览环境中试跑过，旧表结构也不能直接写入。创建独立的新数据根，原数据根保留只读。新版不再因发现 `swtele.db` 自动切换归档。仅用能核对设备、命令和原观测时间的原始资料重建，无法核验的资料标注缺口。切换前核对同一环境的 `ledger list`、`cache status --collection`、`ledger changes --gaps` 和历史趋势。
+本轮设备模型与指标文件均为版本 5，新建的 SQLite 历史表使用版本 8，端点投影修订号为 7。已有版本 7 保留原键约束读写。更早的格式按[观测生命周期](observation-lifecycle.md)隔离重建。创建独立的新数据根，原数据根保留只读。新版不再因发现 `swtele.db` 自动切换归档。仅用能核对设备、命令和原观测时间的原始资料重建，无法核验的资料标注缺口。切换前核对同一环境的 `ledger list`、`cache status --collection`、`ledger changes --gaps` 和历史趋势。
 
 ## 二、核对采集、配置和外部来源
 
