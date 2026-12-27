@@ -218,6 +218,9 @@ func queryCapture(c capture.Capture, commands []string) capture.Capture {
 // it does not touch the filesystem, including on a first offline read.
 func (r *Resources) runtimeCache() *snapshot.Fleet {
 	root := r.Data
+	if r.boot.Managed() {
+		root = r.paths().Cache()
+	}
 	if r.Environment != nil {
 		root = r.Environment.CacheDir
 	}

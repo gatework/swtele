@@ -17,7 +17,7 @@ import (
 )
 
 func main() {
-	os.Exit(ncli.RunCommandProcess(cli.OperatorCommands, run))
+	os.Exit(ncli.RunAppProcess("swtele", cli.OperatorCommands, nil, run))
 }
 
 func run(ctx context.Context) int {

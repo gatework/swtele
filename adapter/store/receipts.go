@@ -15,7 +15,7 @@ func (s *Store) readReceipts(ctx context.Context, batch string, m *ledger.Manife
 	if m.ReceiptDigest == "" {
 		return nil
 	}
-	body, err := s.root.Read(ctx, "ledger/"+batch+"/receipts.json", deviceLimit)
+	body, err := s.root.Read(ctx, s.batchDir+"/"+batch+"/receipts.json", deviceLimit)
 	if err != nil {
 		return fmt.Errorf("store: load receipts: %w", err)
 	}

@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/gatework/netops/v2/store/environment"
 
@@ -28,7 +27,11 @@ var ErrGenerationChanged = environment.ErrGenerationChanged
 // OpenWriter permits initialization only on an explicit write.
 func OpenWriter(ctx context.Context, root string) (*sql.DB, error) {
 	if filepath.Ext(root) == ".sqlite" {
-		return environment.OpenDomainWriter(ctx, root, strings.TrimSuffix(filepath.Base(root), ".sqlite"))
+		name, err := environment.DatabaseName(root)
+		if err != nil {
+			return nil, err
+		}
+		return environment.OpenDomainWriter(ctx, root, name)
 	}
 	dir, err := nstore.Open(root)
 	if err != nil {

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.24.0（2026-12-27）
+
+- 分开保存观测历史、任务、事件和配置归档。保留原始采集与父批次关系，恢复时核验发布证据。
+- 与 Fabric v0.29.0、Wireless v0.23.0 一起使用显式快照及归档路径。
+
+**目录切换要求**：默认根为 `~/.gatework`，可通过 `GATEWORK_HOME` 选择全新绝对路径。先停止旧写入者并保留只读副本。用新版 NetOps CLI 执行 `netops settings migrate --from-config DIR --dry-run --json` 预览配置。重新部署凭据并重建缓存，旧记录只用原工具查看。参阅[布局和迁移步骤](https://github.com/gatework/netops/blob/v2.4.0/docs/layout-v3.md)。
+
 ## v0.23.0（2026-12-26）
 
 - [运行检查与验收](docs/runtime-contract.md)记录本轮审查和复测入口。实时查询保留可信的单项测量，缺证时返回 `partial` 和非零退出码。设备状态不完整时健康分留空。

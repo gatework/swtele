@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
+	"github.com/gatework/netops/v2/store/disk"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/metrics"
@@ -23,6 +27,9 @@ type MetricWindow struct {
 	Daily    bool
 	Pending  []string
 	Load     func(context.Context, string) (history.Projection, error)
+	// TempDir confines pending metric projections to the environment's run directory.
+	// The standalone SDK leaves this empty to use SQLite's default scratch store.
+	TempDir string
 }
 
 // ReadMetrics merges observations missing from the archive without writing to it.
@@ -35,22 +42,14 @@ func ReadMetrics(ctx context.Context, root string, w MetricWindow, visit func(*H
 	if len(w.Pending) == 0 {
 		return ReadHistory(ctx, root, visit)
 	}
-	var work *History
-	closeWork := func() error {
-		if work == nil {
-			return nil
-		}
-		err := work.db.Close()
-		work = nil
-		return storageError("close metric workspace", err)
-	}
-	defer func() { err = errors.Join(err, closeWork()) }()
+	var work metricWorkspace
+	defer func() { err = errors.Join(err, work.close()) }()
 	visited := false
 	prepare := func(source *History) error {
 		visited = true
 		// A changed generation invalidates both the copy and the original
 		// list of pending files. Recheck even expired publication checkpoints.
-		if err := closeWork(); err != nil {
+		if err := work.close(); err != nil {
 			return err
 		}
 		indexed, err := source.indexedBatches(ctx, w.Pending)
@@ -60,22 +59,21 @@ func ReadMetrics(ctx context.Context, root string, w MetricWindow, visit func(*H
 		if !slices.ContainsFunc(w.Pending, func(id string) bool { return !indexed[id] }) {
 			return visit(source)
 		}
-		work, err = w.project(ctx, source, indexed)
-		return err
+		return work.project(ctx, w, source, indexed)
 	}
 	err = ReadHistory(ctx, root, prepare)
 	if err == nil && !visited {
-		work, err = w.project(ctx, nil, nil)
+		err = work.project(ctx, w, nil, nil)
 		// Even the first backfill can finish while the file-only projection
 		// runs. If an archive appeared, repeat against its checkpoints.
 		if checkErr := ReadHistory(ctx, root, prepare); visited || checkErr != nil {
 			err = checkErr
 		}
 	}
-	if err != nil || work == nil {
+	if err != nil || work.history == nil {
 		return err
 	}
-	return visit(work)
+	return visit(work.history)
 }
 
 // indexedBatches binds a single JSON array per chunk, independent of SQLite's
@@ -102,23 +100,72 @@ func (h *History) indexedBatches(ctx context.Context, ids []string) (map[string]
 	return indexed, nil
 }
 
-func (w MetricWindow) project(ctx context.Context, source *History, indexed map[string]bool) (*History, error) {
-	// SQLite treats an empty filename as a private temporary database. Pages
-	// beyond its cache may spill, and closing the sole connection deletes it.
-	db, err := sql.Open("sqlite", "")
+type metricWorkspace struct {
+	history *History
+	dir     string
+}
+
+func (m *metricWorkspace) close() error {
+	var err error
+	if m.history != nil {
+		err = m.history.db.Close()
+		m.history = nil
+	}
+	if m.dir != "" {
+		err = errors.Join(err, os.RemoveAll(m.dir))
+		m.dir = ""
+	}
+	return storageError("close metric workspace", err)
+}
+
+func (m *metricWorkspace) dataSource(parent string) (string, error) {
+	if parent == "" {
+		return "", nil
+	}
+	if err := disk.PrepareDir(parent); err != nil {
+		return "", storageError("prepare metric directory", err)
+	}
+	dir, err := os.MkdirTemp(parent, "metrics-")
 	if err != nil {
-		return nil, storageError("open metric workspace", err)
+		return "", storageError("create metric directory", err)
+	}
+	m.dir = dir
+	path := filepath.Join(dir, "window.sqlite")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return "", storageError("create metric file", err)
+	}
+	if err = f.Close(); err != nil {
+		return "", storageError("close metric file", err)
+	}
+	// The projection can exceed the page cache. Keep it and its journal in
+	// this private directory while using memory for SQLite's transient sorts.
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_pragma=temp_store(MEMORY)"}
+	return u.String(), nil
+}
+
+func (m *metricWorkspace) project(ctx context.Context, w MetricWindow, source *History, indexed map[string]bool) error {
+	if err := ctx.Err(); err != nil {
+		return storageError("project metrics", err)
+	}
+	dsn, err := m.dataSource(w.TempDir)
+	if err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return storageError("open metric workspace", err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	h := &History{db: db}
+	m.history = &History{db: db}
 	if w.Daily {
 		w.From = w.From.UTC().Truncate(24 * time.Hour)
 		if day := w.To.UTC().Truncate(24 * time.Hour); w.To.After(day) {
 			w.To = day.Add(24 * time.Hour)
 		}
 	}
-	err = h.transaction(ctx, false, func(tx *sql.Tx) error {
+	return m.history.transaction(ctx, false, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, schema); err != nil {
 			return storageError("prepare metric workspace", err)
 		}
@@ -129,7 +176,6 @@ func (w MetricWindow) project(ctx context.Context, source *History, indexed map[
 		}
 		return w.appendFiles(ctx, tx, source, indexed)
 	})
-	return h, err
 }
 
 func (w MetricWindow) appendFiles(ctx context.Context, tx *sql.Tx, source *History, indexed map[string]bool) error {

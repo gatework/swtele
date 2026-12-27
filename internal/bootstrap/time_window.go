@@ -85,6 +85,12 @@ func (a ArchiveReader) metricWindow(ctx context.Context, w sqlite.MetricWindow, 
 			w.Pending = append(w.Pending, p.ID)
 		}
 	}
+	if len(w.Pending) > 0 && a.r.boot.Managed() {
+		w.TempDir = a.r.boot.TempDir(a.r.boot.EnvironmentName(a.r.Environment))
+		if err := a.r.boot.CheckPath(w.TempDir); err != nil {
+			return err
+		}
+	}
 	w.Load = func(ctx context.Context, id string) (history.Projection, error) {
 		l, m, err := a.r.App.Ledgers.Load(ctx, id)
 		if err != nil {

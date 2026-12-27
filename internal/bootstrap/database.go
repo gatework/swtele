@@ -19,7 +19,7 @@ func (r *Resources) resolveDatabase(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	root := r.boot.DataRoot()
+	root := r.boot.DatabaseTarget(r.boot.EnvironmentName(r.Environment))
 	if root == "" {
 		root = r.Data
 	}

@@ -90,7 +90,7 @@ func (s *Store) metricsLocked(ctx context.Context, batch string) (metrics.Snapsh
 func (s *Store) readMetrics(ctx context.Context, mf ledger.Manifest) (metrics.Snapshot, error) {
 	batch := mf.Batch
 	var m metrics.Snapshot
-	body, err := s.root.Read(ctx, "ledger/"+batch+"/metrics.json", metricsLimit)
+	body, err := s.root.Read(ctx, s.batchDir+"/"+batch+"/metrics.json", metricsLimit)
 	if errors.Is(err, nstore.ErrNotFound) {
 		return m, fmt.Errorf("%w: %s", ErrNoMetrics, batch)
 	}
@@ -169,7 +169,7 @@ func (s *Store) SaveMetrics(ctx context.Context, m metrics.Snapshot) error {
 }
 
 func (s *Store) writeMetrics(ctx context.Context, m metrics.Snapshot) error {
-	return writeMetricFiles(ctx, s.root, "ledger/"+m.Batch+"/", m)
+	return writeMetricFiles(ctx, s.root, s.batchDir+"/"+m.Batch+"/", m)
 }
 
 // derivedMetrics runs inside publication. A parent with an old cache can

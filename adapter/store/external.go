@@ -37,6 +37,15 @@ func writeExternal(ctx context.Context, batch *nstore.Store, m *ledger.Manifest)
 // ReadExternal verifies the observation sidecar of the exact published batch.
 // Older batches without a sidecar yield no bytes.
 func ReadExternal(ctx context.Context, root string, m ledger.Manifest) ([]byte, error) {
+	return CollectionLayout{Root: root}.ReadExternal(ctx, m)
+}
+
+// ReadExternal opens a sidecar from this collection's batch namespace.
+func (l CollectionLayout) ReadExternal(ctx context.Context, m ledger.Manifest) ([]byte, error) {
+	batches, _, err := l.paths()
+	if err != nil {
+		return nil, err
+	}
 	if m.ExternalDigest == "" {
 		if len(m.ExternalSources) != 0 {
 			return nil, errors.New("store: external source versions without a sidecar digest")
@@ -46,11 +55,11 @@ func ReadExternal(ctx context.Context, root string, m ledger.Manifest) ([]byte, 
 	if m.Batch == "" || m.Batch != filepath.Base(m.Batch) || strings.HasPrefix(m.Batch, ".") || !m.ExternalDigest.Valid() {
 		return nil, errors.New("store: invalid external observation reference")
 	}
-	st, err := nstore.OpenExisting(root)
+	st, err := nstore.OpenExisting(l.Root)
 	if err != nil {
 		return nil, fmt.Errorf("store: open external observations: %w", err)
 	}
-	body, err := st.Read(ctx, "ledger/"+m.Batch+"/external.json", deviceLimit)
+	body, err := st.Read(ctx, batches+"/"+m.Batch+"/external.json", deviceLimit)
 	if err != nil {
 		return nil, fmt.Errorf("store: read external observations for %s: %w", m.Batch, err)
 	}

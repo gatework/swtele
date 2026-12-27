@@ -214,9 +214,24 @@ func TestInterruptedInputPublication(t *testing.T) {
 }
 
 func TestOfflinePublicationRecoversAtLatest(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ batches, latest string }{{"ledger", "ledger/LATEST"}, {"batches", "latest"}} {
+		t.Run(tc.batches, func(t *testing.T) {
+			t.Parallel()
+			checkOfflineRecovery(t, tc.batches, tc.latest)
+		})
+	}
+}
+
+func checkOfflineRecovery(t *testing.T, batches, latestPath string) {
+	t.Helper()
 	for _, committed := range []bool{false, true} {
 		ctx, root := t.Context(), t.TempDir()
-		s, err := OpenContext(ctx, root)
+		layout := CollectionLayout{Root: root}
+		if batches == "batches" {
+			layout.Batches = filepath.Join(root, batches)
+		}
+		s, err := layout.Open(ctx, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -230,7 +245,7 @@ func TestOfflinePublicationRecoversAtLatest(t *testing.T) {
 		if err := s.preparePublication(); err != nil {
 			t.Fatal(err)
 		}
-		b, err := nstore.NewBatch(filepath.Join(root, "ledger"), at.Add(time.Minute))
+		b, err := nstore.NewBatch(filepath.Join(root, batches), at.Add(time.Minute))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -241,12 +256,12 @@ func TestOfflinePublicationRecoversAtLatest(t *testing.T) {
 		want := parent.Batch
 		if committed {
 			want = m.Batch
-			if _, err := s.root.Write(ctx, "ledger/LATEST", []byte(want)); err != nil {
+			if _, err := s.root.Write(ctx, latestPath, []byte(want)); err != nil {
 				t.Fatal(err)
 			}
 		}
 		for range 2 {
-			reopened, err := OpenContext(ctx, root)
+			reopened, err := layout.Open(ctx, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -566,5 +581,32 @@ func TestMetricsWindowPinsPublishedBatches(t *testing.T) {
 	got, err := s.MetricsWindow(ctx, "", 2, nil)
 	if err != nil || len(got) != 1 || got[0].Batch == parent.Batch {
 		t.Fatalf("window after retention: %v %v", got, err)
+	}
+}
+
+func TestManagedRecoveryRejectsLinkedInputJournal(t *testing.T) {
+	t.Parallel()
+	for _, item := range []string{pendingInputs, "new", "old", "absent", "batch"} {
+		t.Run(item, func(t *testing.T) {
+			t.Parallel()
+			root, external := t.TempDir(), t.TempDir()
+			layout := CollectionLayout{Root: root, Batches: filepath.Join(root, "batches")}
+			target := filepath.Join(root, "raw", pendingInputs)
+			if item != pendingInputs {
+				target = filepath.Join(target, item)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(external, target); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := layout.Open(t.Context(), false); err == nil {
+				t.Fatal("accepted linked input journal")
+			}
+			if _, err := os.Lstat(target); err != nil {
+				t.Fatalf("recovery ran before validation: %v", err)
+			}
+		})
 	}
 }

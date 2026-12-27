@@ -34,7 +34,7 @@ func validCollectionID(kind overlay.Kind, id string) bool {
 func (round *CollectionRound) consumeCollection(ctx context.Context, rec *ledger.CollectionSource, selected map[netip.Addr]device.Device, start, end time.Time, live, dry bool) {
 	r := round.res
 	ref := environment.CollectionRef{ID: rec.CollectionID, Environment: r.boot.EnvironmentName(r.Environment), Module: rec.Kind}
-	path, err := environment.Path(r.boot.DataRoot(), ref.Environment)
+	path, err := environment.Path(r.boot.DatabaseTarget(ref.Environment), ref.Environment)
 	if err != nil {
 		rec.Status, rec.Reason = "failed", "collection_unavailable"
 		return

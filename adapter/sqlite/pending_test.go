@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io/fs"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -380,5 +382,50 @@ func TestPendingMetricDailyPrefersNewerRetainedCarry(t *testing.T) {
 	}
 	if err := check(h); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestManagedMetricWorkspace(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	root, _ := metricArchive(t)
+	tmp := filepath.Join(t.TempDir(), "run", "swtele", "tmp")
+	p := counterBatch("pending", time.Now().UTC(), device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.4")}, 17)
+	w := sqlite.MetricWindow{Metric: metrics.CRC, TempDir: tmp}
+	if err := sqlite.ReadMetrics(ctx, root, w, func(*sqlite.History) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(tmp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unnecessary workspace: %v", err)
+	}
+	w.Pending = []string{p.Manifest.Batch}
+	for _, loadErr := range []error{nil, fs.ErrNotExist} {
+		loaded := false
+		w.Load = func(context.Context, string) (history.Projection, error) {
+			loaded = true
+			paths, err := filepath.Glob(filepath.Join(tmp, "metrics-*", "window.sqlite"))
+			if err != nil || len(paths) != 1 {
+				t.Fatalf("workspace %v: %v", paths, err)
+			}
+			for name, mode := range map[string]fs.FileMode{paths[0]: 0600, filepath.Dir(paths[0]): 0700} {
+				if st, err := os.Stat(name); err != nil || st.Mode().Perm() != mode {
+					t.Fatalf("non-private workspace %s: %v", name, err)
+				}
+			}
+			return p, loadErr
+		}
+		err := sqlite.ReadMetrics(ctx, root, w, func(h *sqlite.History) error {
+			rows, err := h.Samples(ctx, w.Metric, time.Time{}, time.Time{}, w.Filter)
+			if err == nil && len(rows) == 0 {
+				t.Error("pending measurement missing")
+			}
+			return err
+		})
+		if !loaded || !errors.Is(err, loadErr) {
+			t.Fatalf("load=%t returned %v, expected %v", loaded, err, loadErr)
+		}
+		if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
+			t.Fatalf("workspace leaked %v: %v", entries, err)
+		}
 	}
 }

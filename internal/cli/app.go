@@ -184,7 +184,7 @@ func (a *app) root() *cobra.Command {
 	root.PersistentFlags().StringVar(&a.environment, "environment", "", "设备清单与缓存所属环境")
 	root.PersistentFlags().StringVar(&a.envFile, "env-file", "", "凭据文件")
 	root.PersistentFlags().StringVar(&a.config, "settings", "", "工具运行设置 YAML 文件")
-	root.PersistentFlags().BoolVar(&a.noSettings, "no-settings", false, "跳过自动发现的设置与凭据文件")
+	root.PersistentFlags().BoolVar(&a.noSettings, "no-settings", false, "仅跳过可选模块设置，保留环境配置与凭据")
 	root.PersistentFlags().StringVar(&a.batch, "batch", "", flagBatch)
 	root.PersistentFlags().BoolVar(&a.quiet, "quiet", false, "隐藏采集进度和成功提示")
 	root.PersistentFlags().BoolVar(&a.json, "json", false, flagJSON)
@@ -263,7 +263,7 @@ func (a *app) openResources(ctx context.Context, opts bootstrap.Settings) (*boot
 	opts.Logger = ncli.OperationLogger(ctx).With("module", bootstrap.App)
 	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, opts)
 	if errors.Is(err, bootstrap.ErrNoDataDir) {
-		return nil, invalid("无法确定数据目录，请设置 HOME 或 data_dir")
+		return nil, invalid("无法确定数据目录，请设置 HOME 或 GATEWORK_HOME")
 	}
 	if err != nil {
 		return nil, err

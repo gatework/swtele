@@ -28,19 +28,18 @@ import (
 	"github.com/gatework/swtele/adapter/oui"
 	"github.com/gatework/swtele/adapter/sightings"
 	"github.com/gatework/swtele/adapter/snapshot"
-	"github.com/gatework/swtele/adapter/store"
 	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/vendors"
 )
 
 // ErrNoDataDir reports a run without home directory or data_dir.
-var ErrNoDataDir = errors.New("bootstrap: no data directory: set HOME or data_dir")
+var ErrNoDataDir = errors.New("bootstrap: no data directory: set HOME or GATEWORK_HOME")
 
 // App is the tool name for configuration and data paths.
 const App = "swtele"
 
-// Config is ~/.gatework/swtele.yml. Every field is optional.
+// Config describes the selected environment’s config/swtele.yml. Every field is optional.
 type Config struct {
 	ObservationSources []ObservationSource `yaml:"observation_sources,omitempty"`
 	ObservationSkew    time.Duration       `yaml:"observation_skew,omitempty"`
@@ -71,7 +70,7 @@ type Config struct {
 	// Online collection: SSH settings, concurrency, per-device timeout,
 	// and whether to collect the decoded but not yet lab-verified extra
 	// commands. Credentials come from NC_DEVICE_USERNAME/PASSWORD (or the
-	// platform-specific NC_<PLATFORM>_* variables) in ~/.gatework/.env.
+	// platform-specific NC_<PLATFORM>_* variables) in the environment’s private credential file.
 	SSH           SSH    `yaml:"ssh"`
 	Parallel      int    `yaml:"parallel,omitempty"`
 	DeviceTimeout string `yaml:"device_timeout"`
@@ -100,7 +99,7 @@ func (cfg Config) location() *time.Location {
 // Webhook posts watch events as signed JSON.
 type Webhook struct {
 	URL string `yaml:"url"`
-	// SecretEnv names the variable (in ~/.gatework/.env or the process)
+	// SecretEnv names the variable (in the private credential file or process)
 	// holding the HMAC signing key; empty sends unsigned bodies.
 	SecretEnv string `yaml:"secret_env"`
 	// MinSeverity is the lowest severity posted (default medium).
@@ -183,6 +182,9 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 
 	r := &Resources{Logger: opts.Logger, boot: env, settings: opts, Environment: profile, Config: cfg, Path: path, Data: data, ConfigsDir: resolve(cfg.Configs), EventsFile: resolve(cfg.EventsFile),
 		Location: cfg.location()}
+	if err := r.bindStorePaths(); err != nil {
+		return nil, err
+	}
 	if err := r.openApp(ctx, opts.ReadOnly); err != nil {
 		return nil, err
 	}
@@ -208,7 +210,7 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 			return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 		}
 	}
-	if !opts.Query && !opts.Pinned && !opts.Offline {
+	if !opts.Query && !opts.Pinned && !opts.Offline && !opts.ReadOnly {
 		effective, err := credentials()
 		if err != nil {
 			return nil, err
@@ -236,7 +238,7 @@ func (r *Resources) roundCredentials(ctx context.Context) credentialSource {
 		envFile = cmp.Or(envFile, profile.EnvFile)
 	}
 	return sync.OnceValues(func() (map[string]string, error) {
-		values, err := env.LoadCredentials(ctx, path, envFile, opts.Disabled)
+		values, err := env.LoadCredentials(ctx, path, envFile, env.SkipCredentialDiscovery(opts.Disabled))
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 		}
@@ -250,7 +252,7 @@ func (r *Resources) openApp(ctx context.Context, readOnly bool) error {
 	if err != nil {
 		return err
 	}
-	r.App, err = newApp(ctx, r.Config, r.Data, readOnly)
+	r.App, err = r.newApp(ctx, readOnly)
 	if err == nil && !readOnly {
 		r.App.PruneFiles = r.prunePublishedFiles
 	}
@@ -261,6 +263,9 @@ func dataDirectory(env nboot.Env, cfg Config, profile *nboot.Environment, base s
 	name := ""
 	if profile != nil {
 		name = profile.Name
+	}
+	if env.Managed() {
+		return env.Paths(name).Collections()
 	}
 	if cfg.DataDir != "" {
 		custom := env
@@ -298,6 +303,12 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 			return Config{}, nil, fmt.Errorf("bootstrap: %s: %w", path, err)
 		}
 	}
+	if env.Managed() {
+		if err := checkManagedSettings(env, cfg, path); err != nil {
+			return Config{}, nil, err
+		}
+		cfg.SSH.KnownHosts = nboot.ResolvePath(cfg.SSH.KnownHosts, filepath.Dir(path), env.Home)
+	}
 	cfg.Parallel = cmp.Or(opts.Parallel, cfg.Parallel)
 	var profile *nboot.Environment
 	if !opts.BoundEnvironment || opts.Environment != "" {
@@ -322,6 +333,11 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 	if err := validateSettings(&cfg); err != nil {
 		return Config{}, nil, fmt.Errorf("bootstrap: %s: %w", path, err)
 	}
+	knownHosts, err := env.ManagedKnownHosts(cfg.SSH.KnownHosts)
+	if err != nil {
+		return Config{}, nil, err
+	}
+	cfg.SSH.KnownHosts = knownHosts
 	for i := range cfg.ObservationSources {
 		src := &cfg.ObservationSources[i]
 		src.Path = nboot.ResolvePath(src.Path, filepath.Dir(path), env.Home)
@@ -331,18 +347,17 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 	return cfg, profile, nil
 }
 
-func newApp(ctx context.Context, cfg Config, data string, readOnly bool) (*workflow.App, error) {
-	var st *store.Store
-	var hist *sightings.Store
-	var err error
-	if readOnly {
-		st, err = store.OpenReadOnly(data)
-	} else {
-		st, err = store.OpenContext(ctx, data)
-	}
+func (r *Resources) newApp(ctx context.Context, readOnly bool) (*workflow.App, error) {
+	cfg := r.Config
+	st, err := r.collections().Open(ctx, readOnly)
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: %w", err)
 	}
+	data := r.Data
+	if r.boot.Managed() {
+		data = r.paths().Observations()
+	}
+	var hist *sightings.Store
 	if readOnly {
 		hist, err = sightings.OpenReadOnly(data)
 	} else {
@@ -380,7 +395,7 @@ func wireInventory(ctx context.Context, r *Resources, inventoryPath string, cred
 	if inv.Len() == 0 {
 		return nil
 	}
-	c, err := newCollector(r.Config, credentials, inv, r.Data, r.runtimeCache(), readOnly || offline)
+	c, err := newCollector(r.Config, credentials, inv, r.Data, r.configurationArchive(), r.runtimeCache(), readOnly || offline)
 	if err != nil {
 		return err
 	}

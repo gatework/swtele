@@ -62,7 +62,7 @@ func (s *Store) publish(ctx context.Context, expectedLatest string, m ledger.Man
 			return ledger.Manifest{}, err
 		}
 	}
-	lroot, err := s.root.Path("ledger")
+	lroot, err := s.root.Path(s.batchDir)
 	if err != nil {
 		return ledger.Manifest{}, fmt.Errorf("store: %w", err)
 	}
@@ -80,7 +80,7 @@ func (s *Store) publish(ctx context.Context, expectedLatest string, m ledger.Man
 	m.Batch, m.Schema, m.At = filepath.Base(b.Root()), swtele.Schema, m.At.UTC()
 	err = s.writeBatchWith(ctx, b, &m, parent, devs, install)
 	if err == nil {
-		receipt, writeErr := s.root.Write(ctx, "ledger/LATEST", []byte(m.Batch+"\n"))
+		receipt, writeErr := s.root.Write(ctx, s.latest, []byte(m.Batch+"\n"))
 		if receipt.Committed && writeErr != nil {
 			// A visible pointer may still need directory synchronization. Keep
 			// its batch and journal so recovery can finish the durable commit.
@@ -91,7 +91,7 @@ func (s *Store) publish(ctx context.Context, expectedLatest string, m ledger.Man
 	if err != nil {
 		cleanup := s.recoverInputsLocked(context.WithoutCancel(ctx))
 		if cleanup == nil {
-			cleanup = s.root.Remove("ledger/" + m.Batch)
+			cleanup = s.root.Remove(s.batchDir + "/" + m.Batch)
 		}
 		return ledger.Manifest{}, fmt.Errorf("store: %w", errors.Join(err, cleanup))
 	}
@@ -106,7 +106,7 @@ func (s *Store) publish(ctx context.Context, expectedLatest string, m ledger.Man
 // Reserve before allocation. A crash can leave a gap but cannot release an ID.
 // The logical clock affects names only, never the manifest or device timestamps.
 func (s *Store) reserveBatchTime(ctx context.Context, at time.Time, latest string) (time.Time, error) {
-	const path = "ledger/.sequence"
+	path := s.batchDir + "/.sequence"
 	var last time.Time
 	body, err := s.root.Read(ctx, path, 128)
 	if err == nil {
@@ -281,7 +281,7 @@ func (s *Store) inherit(ctx context.Context, b *nstore.Store, m *ledger.Manifest
 }
 
 func (s *Store) inheritFile(b *nstore.Store, parent, rel string) error {
-	from, err := s.root.Path("ledger/" + parent + "/" + rel)
+	from, err := s.root.Path(s.batchDir + "/" + parent + "/" + rel)
 	if err != nil {
 		return err
 	}

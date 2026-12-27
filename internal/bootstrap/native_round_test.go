@@ -55,11 +55,11 @@ func TestFullCollectionBindsGuardedConfigAndUsesObservedFeatures(t *testing.T) {
 			}
 		}
 	}
-	raw, err := snapshot.ReadDir(t.Context(), filepath.Join(filepath.Dir(f.c.raw.Root()), "configurations", "procedures", string(b.Procedure), d.Mgmt.String()))
+	raw, err := snapshot.ReadDir(t.Context(), filepath.Join(f.c.configurations, "procedures", string(b.Procedure), d.Mgmt.String()))
 	if err != nil || len(raw.Outputs) != 1 || raw.DeviceKey != b.DeviceKey || raw.Outputs[0].Digest() != model.Acquisition[swtele.DimConfigBackup].Commands[0].Digest {
 		t.Fatalf("wire evidence mismatch: %v", err)
 	}
-	archive, err := openNativeConfigArchive(filepath.Join(filepath.Dir(f.c.raw.Root()), "configurations"))
+	archive, err := openNativeConfigArchive(f.c.configurations)
 	if err != nil {
 		t.Fatal(err)
 	}

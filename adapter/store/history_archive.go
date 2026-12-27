@@ -39,7 +39,7 @@ func (s *Store) PruneArchived(ctx context.Context, keep int, preview bool, index
 		}
 		// The archive scan ran before acquiring this lock. Match the file
 		// being unlinked to its checkpoint, including after detail expiry.
-		body, err := s.root.Read(ctx, "ledger/"+id+"/manifest.json", manifestLimit)
+		body, err := s.root.Read(ctx, s.batchDir+"/"+id+"/manifest.json", manifestLimit)
 		if err != nil {
 			return 0, fmt.Errorf("store: verify batch %s before pruning: %w", id, err)
 		}
@@ -50,7 +50,7 @@ func (s *Store) PruneArchived(ctx context.Context, keep int, preview bool, index
 	}
 	if !preview {
 		for i, id := range expired {
-			if err := s.root.Remove("ledger/" + id); err != nil {
+			if err := s.root.Remove(s.batchDir + "/" + id); err != nil {
 				return i, fmt.Errorf("store: %w", err)
 			}
 		}
