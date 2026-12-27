@@ -100,10 +100,21 @@ go build -mod=readonly -o "$lab/" ./swtele/cmd/swtele ./net-mcp/cmd/net-mcp
 python3 net-mcp/scripts/verify-swtele.py --swtele "$lab/swtele" --net-mcp "$lab/net-mcp" --lab "$lab/check" --skip-codex
 ```
 
-关闭工作区后，NetOps 自身通过独立测试。其余三个仓库在离线、只读依赖模式下仍缺少锁定候选模块的校验记录。待配套模块可用后，按仓库逐个验证依赖来源，补齐对应的 `go.sum` 并重跑独立构建。工作区内的替换关系仅用于联调。
+工作区内的替换关系仅用于联调。使用正式标签构建时，按依赖顺序在各仓库根目录分别核验。SWTele v0.23.0 配套 NetOps v2.3.0、net-connector v0.30.0、Fabric v0.28.0 和 Wireless v0.22.0。使用下列命令确认实际依赖和构建结果。
+
+```sh
+export GOWORK=off GOFLAGS=-mod=readonly
+go mod verify
+go mod tidy -diff
+go list -m -f '{{.Path}} {{.Version}} {{if .Replace}}=> {{.Replace.Path}}{{end}}' all | grep '^github.com/gatework/'
+go test -race -shuffle=on -count=1 -timeout=35m ./...
+go build -trimpath ./cmd/swtele
+```
+
+在干净的发布检出中运行。若出现本地替换、候选版本或模块校验失败，停止发布，核对标签和校验和。现场设备验收应由运维人员使用已授权的设备另行执行。
 
 ### 切换检查
 
 1. 按[迁移说明](migration-v2.md)保留旧数据，建立新的 v2 数据根。核验发布环境、设备数量、批次来源和关键指标的采样时间。新旧数据不能混写。
 2. 在配套 Go 工作区跑各层回归、并发检测、发布中断恢复和 MCP 契约测试。确认读请求零采集，越界选择在连接前拒绝，故障样本保留可信维度。按[模型表契约](mcp-readiness.md)验证分页和脱敏。
-3. 发布前在每个模块关闭工作区，按锁定依赖执行独立构建与校验。候选依赖缺失、历史来源无法核验、契约漂移未审阅或现场设备未通过验收时，保持在研状态。回退使用只读保留的原环境与配套版本。
+3. 发布前在每个模块关闭工作区，按锁定依赖执行独立构建与校验。依赖缺失、历史来源无法核验、契约漂移未审阅或现场设备未通过验收时，暂停生产切换。回退使用只读保留的原环境与配套版本。

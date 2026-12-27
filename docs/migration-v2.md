@@ -5,7 +5,7 @@
 ## 一、先隔离旧数据
 
 1. 停止旧版 `watch` 和自动采集，记录所用环境、配置路径、时区和最近发布的批次 ID。保留原始配置、设备清单、旧数据库和导出目录的只读备份。
-2. 同步升级 Fabric、Wireless 生产方及 SWTele。Go 代码中把共享类型的导入统一改为 `github.com/gatework/netops/v2/...`。使用本仓库 `go.mod` 所列配套依赖，候选版本未发布期间在配套的 Go 工作区内验证。
+2. 同步升级 Fabric、Wireless 生产方及 SWTele。Go 代码中把共享类型的导入统一改为 `github.com/gatework/netops/v2/...`。使用本仓库 `go.mod` 所列配套依赖，按[运行时验收手册](runtime-contract.md)验证独立构建。
 3. 保持原有 `GATEWORK_DATA_HOME` 设置，NetOps 会在其下添加一次 `v2/`。默认布局为 `~/.local/share/gatework/v2/<环境>.sqlite` 和 `~/.local/share/gatework/v2/environments/<环境>/tools/swtele/`。环境库保存共享采集记录、清单编辑和历史数据，工具目录保存批次、运行记录和原始证据。自定义 `data_dir` 也按版本隔离。显式配置的 `events_file`、外部来源路径需要分别检查。
 4. 在新环境重新生成原生证据和导出。旧批次可在隔离的旧版本中复核，禁止将旧快照手工改版、复制为新缓存或用后续登录结果补写历史身份。回退时停止新版作业，切回备份对应的旧二进制及原目录。
 
