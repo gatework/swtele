@@ -6,9 +6,10 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/ledger"
 )
 
 // RouteDisplay recovers vendor fields for the few historical routes printed to
@@ -132,12 +133,12 @@ func (d *RouteDisplay) replay(ctx context.Context, original *swtele.Device) *swt
 		c = verifiedRouteCommands(ctx, d.source, h, rc.Commands)
 	} else {
 		var verified bool
-		c, verified = d.app.parentInput(ctx, original, m.Inputs[h.String()], []Source{d.source})
+		c, verified, _ = d.app.parentInput(ctx, original, m.Inputs[h.String()], []Source{d.source})
 		if !verified {
 			return nil
 		}
 	}
-	if c.Empty() || c.Host != h || ctx.Err() != nil {
+	if c.Empty() || c.Host != h || ledger.CaptureConflict(c) || ledger.DimensionConflict(rc) || ctx.Err() != nil {
 		return nil
 	}
 	dev, err := d.app.Decoder.Decode(ctx, original.Identity, c)

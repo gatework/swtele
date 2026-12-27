@@ -5,16 +5,23 @@ import (
 	"context"
 	"path/filepath"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cli/settings"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cli/settings"
 )
 
 // A module settings file can name a different network from the suite server.
 // Discard the entire document in that case, including its relative data paths.
 func (s Settings) readSettings(ctx context.Context, env nboot.Env) (nboot.SettingsFile, error) {
 	doc, err := env.ReadSettings(ctx, s.Path, s.Disabled)
-	if err != nil || !s.BoundEnvironment || doc.Path == "" {
+	if err != nil {
 		return doc, err
+	}
+	return s.boundDocument(doc)
+}
+
+func (s Settings) boundDocument(doc nboot.SettingsFile) (nboot.SettingsFile, error) {
+	if !s.BoundEnvironment || doc.Path == "" {
+		return doc, nil
 	}
 	var cfg Config
 	if err := nboot.DecodeYAML(doc.Body, &cfg); err != nil {
@@ -27,8 +34,8 @@ func (s Settings) readSettings(ctx context.Context, env nboot.Env) (nboot.Settin
 }
 
 // DescribeSettings resolves the active service settings without opening device or archive I/O.
-func DescribeSettings(ctx context.Context, env nboot.Env, opts Settings) (settings.Locations, error) {
-	doc, err := opts.readSettings(ctx, env)
+func DescribeSettings(ctx context.Context, env nboot.Env, opts Settings, doc nboot.SettingsFile) (settings.Locations, error) {
+	doc, err := opts.boundDocument(doc)
 	if err != nil {
 		return settings.Locations{}, err
 	}
@@ -36,5 +43,14 @@ func DescribeSettings(ctx context.Context, env nboot.Env, opts Settings) (settin
 	if err != nil {
 		return settings.Locations{}, err
 	}
-	return settings.DescribeResolved(env, doc, profile, nboot.ResolvePath(cfg.Inventory, filepath.Dir(doc.Path), env.Home)), nil
+	base := filepath.Dir(doc.Path)
+	loc := settings.DescribeResolved(env, doc, profile, nboot.ResolvePath(cfg.Inventory, base, env.Home))
+	loc.ToolDir = dataDirectory(env, cfg, profile, base)
+	if cfg.DataDir != "" {
+		loc.ToolDirSource = "settings.data_dir"
+	}
+	if loc.ToolDir == "" {
+		return settings.Locations{}, ErrNoDataDir
+	}
+	return loc, nil
 }

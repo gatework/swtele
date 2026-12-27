@@ -3,9 +3,9 @@ package ledger
 import (
 	"slices"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/swtele"
 )
 
@@ -47,7 +47,9 @@ func (m Manifest) Round() Round {
 		r.receipts[h] = rc
 		if rc.Failure == failure.CodeUnsupported {
 			r.failures[h] = "unsupported"
-		} else if !rc.Stored && r.failures[h] == "" {
+		} else if IdentityConflict(*rc) {
+			r.failures[h] = "identity_mismatch"
+		} else if rc.Source == cache.SourceUnavailable && r.failures[h] == "" {
 			r.failures[h] = "observation_failed"
 		}
 	}
@@ -106,7 +108,7 @@ func receiptStatus(rc *cache.Receipt, dim evidence.Dimension) evidence.Status {
 // DimensionStatus limits a receipt to evidence admitted for this round.
 // Command outcomes take precedence over a contradictory success summary.
 func DimensionStatus(dr cache.DimensionReceipt) evidence.Status {
-	if !sampled(dr.Source) || !dr.Status.Valid() {
+	if DimensionConflict(dr) || !sampled(dr.Source) || !dr.Status.Valid() {
 		return evidence.StatusNotRequested
 	}
 	status := dr.Status

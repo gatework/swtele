@@ -9,6 +9,7 @@ import (
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/locate"
+	"github.com/gatework/swtele/topology"
 )
 
 // VPCProof identifies a working multi-chassis bundle and the interval
@@ -21,18 +22,16 @@ type VPCProof struct {
 }
 
 func (proof *VPCProof) include(skew time.Duration, times ...time.Time) bool {
+	w := topology.Window{First: proof.From, Last: proof.Until}
 	for _, at := range times {
-		if at.IsZero() {
+		var ok bool
+		w, ok = w.Add(at, skew)
+		if !ok {
 			return false
 		}
-		if proof.From.IsZero() || at.Before(proof.From) {
-			proof.From = at
-		}
-		if proof.Until.IsZero() || at.After(proof.Until) {
-			proof.Until = at
-		}
 	}
-	return skew == 0 || proof.Until.Sub(proof.From) <= skew
+	proof.From, proof.Until = w.First, w.Last
+	return true
 }
 
 func (proof *VPCProof) binding(b Binding, skew time.Duration) bool {

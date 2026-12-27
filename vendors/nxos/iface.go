@@ -4,7 +4,6 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -21,7 +20,6 @@ type ifRule struct {
 
 type ifBlock struct {
 	section string // "rx", "tx" or ""
-	window  time.Duration
 }
 
 var ifRules = []ifRule{
@@ -86,35 +84,11 @@ var ifRules = []ifRule{
 	{regexp.MustCompile(`^(\d+) interface resets$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
 		i.Counters.Resets = clidoc.Uint(m[1])
 	}},
-	{regexp.MustCompile(`^(\d+) seconds (input|output) rate (\d+) bits/sec, (\d+) packets/sec$`), func(m []string, i *swtele.Interface, b *ifBlock) {
-		w := time.Duration(clidoc.Int(m[1]).Or(0)) * time.Second
-		if w < b.window {
-			return // keep the longest load interval
-		}
-		b.window = w
-		i.Rates.Window = w
-		if m[2] == "input" {
-			i.Rates.InBps, i.Rates.InPps = clidoc.Float(m[3]), clidoc.Float(m[4])
-		} else {
-			i.Rates.OutBps, i.Rates.OutPps = clidoc.Float(m[3]), clidoc.Float(m[4])
-		}
-	}},
+
 	{regexp.MustCompile(`^(?i)(RX|TX)$`), func(m []string, _ *swtele.Interface, b *ifBlock) {
 		b.section = strings.ToLower(m[1])
 	}},
-	{regexp.MustCompile(`^(\d+) minutes? (input|output) rate (\d+) bits/sec, (\d+) packets/sec$`), func(m []string, i *swtele.Interface, b *ifBlock) {
-		w := time.Duration(clidoc.Int(m[1]).Or(0)) * time.Minute
-		if w < b.window {
-			return
-		}
-		b.window = w
-		i.Rates.Window = w
-		if m[2] == "input" {
-			i.Rates.InBps, i.Rates.InPps = clidoc.Float(m[3]), clidoc.Float(m[4])
-		} else {
-			i.Rates.OutBps, i.Rates.OutPps = clidoc.Float(m[3]), clidoc.Float(m[4])
-		}
-	}},
+
 	{regexp.MustCompile(`^vPC Status: .*`), func([]string, *swtele.Interface, *ifBlock) {}},
 	{regexp.MustCompile(`^Members in this channel: (.*)$`), func([]string, *swtele.Interface, *ifBlock) {}},
 }
@@ -171,19 +145,21 @@ func decodeInterface(doc *clidoc.Doc, st *state) {
 		switch m[2] {
 		case "up":
 			i.Oper = swtele.StateUp
+		case "admin down", "administratively down":
+			i.Admin, i.Oper, i.DownCause = swtele.StateDown, swtele.StateDown, swtele.CauseAdmin
 		default:
 			i.Oper = swtele.StateDown
 		}
 		if m[4] != "" {
 			i.Protocol = upDown(m[4])
 		}
-		if reason := strings.ToLower(m[3]); reason != "" {
+		if reason := strings.ToLower(m[3]); reason != "" && i.DownCause == swtele.CauseNone {
 			i.DownCause = downCause(reason)
 		}
 		doc.Mark(block[0])
 		b := &ifBlock{}
 		for _, l := range block[1:] {
-			if decodeIfLine(l.Text, i, b) {
+			if doc.CiscoRate(l, &i.Rates) || decodeIfLine(l.Text, i, b) {
 				doc.Mark(l)
 			}
 		}

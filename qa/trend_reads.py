@@ -40,7 +40,7 @@ def with_imports(source):
 
 def instrument():
     package = subprocess.check_output(
-        ["go", "list", "-f", "{{.Dir}}", "github.com/gatework/netops/store/disk"],
+        ["go", "list", "-f", "{{.Dir}}", "github.com/gatework/netops/v2/store/disk"],
         cwd=REPO, text=True).strip()
     disk = Path(package) / "disk.go"
     source = with_imports(disk.read_text())

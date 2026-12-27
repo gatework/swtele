@@ -8,11 +8,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/report"
-	"github.com/gatework/netops/report/render"
-	"github.com/gatework/netops/store/disk"
-	"github.com/gatework/netops/term"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/report"
+	"github.com/gatework/netops/v2/report/render"
+	"github.com/gatework/netops/v2/store/disk"
+	"github.com/gatework/netops/v2/term"
 )
 
 func reportFileFormat(path string) (string, error) {

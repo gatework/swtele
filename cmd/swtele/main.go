@@ -7,18 +7,25 @@ import (
 	"context"
 	"os"
 
-	nboot "github.com/gatework/netops/bootstrap"
+	ncboot "github.com/gatework/net-connector/bootstrap"
 
-	ncli "github.com/gatework/netops/cli"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+
+	ncli "github.com/gatework/netops/v2/cli"
 
 	"github.com/gatework/swtele/internal/cli"
 )
 
 func main() {
-	os.Exit(ncli.RunProcess(run))
+	os.Exit(ncli.RunCommandProcess(cli.OperatorCommands, run))
 }
 
 func run(ctx context.Context) int {
+	var limits ncboot.ServiceLimits
+	ctx, err := limits.Local(ctx)
+	if err != nil {
+		return ncli.ExitCode(err)
+	}
 	home, _ := os.UserHomeDir()
 	return cli.Run(ctx, os.Args[1:], cli.Env{Stdout: os.Stdout, Stderr: os.Stderr, Environ: nboot.Environ(os.Environ()), Home: home})
 }

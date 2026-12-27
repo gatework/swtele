@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -36,6 +36,9 @@ const (
 
 // End is one side of a link.
 type End struct {
+	// Ambiguous marks multiple managed peers on the queried port. LinksOn
+	// preserves their individual advertisements and protocol states.
+	Ambiguous  bool `json:"ambiguous,omitempty"`
 	Unobserved bool `json:"unobserved,omitempty"`
 	Device     *swtele.Device
 	// Name is the remote system name when Device is nil.
@@ -181,10 +184,11 @@ func remotePort(remote *swtele.Device, port string) string {
 
 func (e End) key() portKey { return portKey{e.Device, swtele.InterfaceKey(e.Port)} }
 
-// remoteID identifies the system behind an advertisement.
+// remoteID distinguishes conflicting managed ports while collapsing aliases
+// and MAC-form port identifiers for the same physical interface.
 func remoteID(d *swtele.Device, n swtele.Neighbor) string {
 	if d != nil {
-		return "dev:" + d.Identity.Mgmt.String()
+		return "dev:" + d.Identity.Mgmt.String() + "/" + swtele.InterfaceKey(remotePort(d, n.Port))
 	}
 	if k := swtele.HostnameKey(n.System); k != "" {
 		return "name:" + k
@@ -343,9 +347,13 @@ func (g *Graph) Peer(d *swtele.Device, port string) (End, bool) {
 			far = link.A
 		}
 		if far.Device != nil {
-			return far, true
+			if found.Device != nil && found.key() != far.key() {
+				return End{Ambiguous: true}, true
+			}
+			found, ok = far, true
+			continue
 		}
-		if !ok || !found.Unobserved && far.Unobserved {
+		if !ok || found.Device == nil && !found.Unobserved && far.Unobserved {
 			found, ok = far, true
 		}
 	}
@@ -416,6 +424,17 @@ func (g *Graph) indexLinks(devices []*swtele.Device) {
 			aggregate := portKey{d, swtele.InterfaceKey(a.Name)}
 			for _, m := range a.Members {
 				k := portKey{d, swtele.InterfaceKey(m.Port)}
+				if !slices.Contains(parents[k], aggregate) {
+					parents[k] = append(parents[k], aggregate)
+				}
+			}
+		}
+		for _, i := range d.Interfaces.All() {
+			if i.Aggregate == "" {
+				continue
+			}
+			k, aggregate := portKey{d, i.Key()}, portKey{d, swtele.InterfaceKey(i.Aggregate)}
+			if !slices.Contains(parents[k], aggregate) {
 				parents[k] = append(parents[k], aggregate)
 			}
 		}

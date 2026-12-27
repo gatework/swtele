@@ -9,7 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/v2/report"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/locate"
@@ -39,7 +39,7 @@ func (a *app) locateCmd() *cobra.Command {
 				}
 				all = append(all, l)
 			}
-			if len(all) == 1 && (o.format == "table" || o.format == "text") && !a.json {
+			if len(all) == 1 && !o.paged() && (o.format == "table" || o.format == "text") && !a.json {
 				a.printLocation(s, all[0], why)
 				return nil
 			}
@@ -49,7 +49,7 @@ func (a *app) locateCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return a.writeQuery(locations(shown))
+				return a.writePage(&o, len(all), locations(shown))
 			}
 			return emitRows(a, &o, "终端定位", t, all, s.dataNote())
 		},

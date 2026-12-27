@@ -13,11 +13,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/lifecycle"
-	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/lifecycle"
+	"github.com/gatework/netops/v2/report"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/query"
@@ -139,7 +139,7 @@ func (a *app) assetSoftwareCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "software [选择器...]", Short: shortAssetSoftware,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if nonCompliant {
+			if nonCompliant && (a.refresh[cmd].live || a.refresh[cmd].collect) {
 				r, err := a.queryResources(cmd.Context(), a.refresh[cmd])
 				if err != nil {
 					return err
@@ -153,7 +153,14 @@ func (a *app) assetSoftwareCmd() *cobra.Command {
 				return err
 			}
 			var verdicts map[*swtele.Device]lifecycle.Verdict
-			if lp := s.r.Lifecycle; lp != nil {
+			lp, err := s.v.LifecyclePolicy(s.r.Lifecycle)
+			if err != nil {
+				return err
+			}
+			if nonCompliant && lp == nil {
+				return invalid("该批次未启用 lifecycle 策略，无法判定版本合规")
+			}
+			if lp != nil {
 				verdicts = s.v.Lifecycle(*lp, s.devs)
 			}
 			selected := s.devs
@@ -163,32 +170,36 @@ func (a *app) assetSoftwareCmd() *cobra.Command {
 			if a.refresh[cmd].versionDetails {
 				return a.softwareDetails(&o, s, selected, verdicts)
 			}
-			tl := newTally[*swtele.Device]()
-			for _, d := range selected {
-				tl.add(d, platformText(d.Identity.Platform), dash(d.RunningVersion()), dash(lifecycleText[verdicts[d].Status]))
-			}
-			var groups []softwareAsset
-			t := &report.Table{Columns: []string{"平台", "版本", "合规", "设备数", "型号", "示例设备"}}
-			for _, k := range tl.sorted() {
-				key, ds := tl.keys[k], tl.rows[k]
-				group := softwareAsset{key[0], key[1], key[2], len(ds), models(ds), examples(ds)}
-				groups = append(groups, group)
-				t.Add(group.Platform, group.Version, group.Compliance, strconv.Itoa(group.Devices), group.Models, group.Examples)
-			}
-			n := 0
-			for _, ds := range tl.rows {
-				n += len(ds)
-			}
-			notes := []string{fmt.Sprintf("%s，%d 个版本", matched(n, len(s.devs), "台设备"), len(tl.order))}
-			if s.r.Lifecycle == nil {
-				notes = append(notes, "未配置 lifecycle 策略文件，合规列为空")
-			}
-			return emitSummaries(a, &o, "软件版本", t, groups, append(notes, s.dataNote())...)
+			return a.softwareSummary(&o, s, selected, verdicts)
 		},
 	}
 	cmd.Flags().BoolVar(&nonCompliant, "non-compliant", false, flagNonCompliant)
 	o.add(cmd, 200)
 	return cmd
+}
+
+func (a *app) softwareSummary(o *outFlags, s *session, selected []*swtele.Device, verdicts map[*swtele.Device]lifecycle.Verdict) error {
+	tl := newTally[*swtele.Device]()
+	for _, d := range selected {
+		tl.add(d, platformText(d.Identity.Platform), dash(d.RunningVersion()), dash(lifecycleText[verdicts[d].Status]))
+	}
+	var groups []softwareAsset
+	t := &report.Table{Columns: []string{"平台", "版本", "合规", "设备数", "型号", "示例设备"}}
+	for _, k := range tl.sorted() {
+		key, ds := tl.keys[k], tl.rows[k]
+		group := softwareAsset{key[0], key[1], key[2], len(ds), models(ds), examples(ds)}
+		groups = append(groups, group)
+		t.Add(group.Platform, group.Version, group.Compliance, strconv.Itoa(group.Devices), group.Models, group.Examples)
+	}
+	n := 0
+	for _, ds := range tl.rows {
+		n += len(ds)
+	}
+	notes := []string{fmt.Sprintf("%s，%d 个版本", matched(n, len(s.devs), "台设备"), len(tl.order))}
+	if verdicts == nil {
+		notes = append(notes, "未配置 lifecycle 策略文件，合规列为空")
+	}
+	return emitSummaries(a, o, "软件版本", t, groups, append(notes, s.dataNote())...)
 }
 
 func (a *app) assetHardwareCmd() *cobra.Command {

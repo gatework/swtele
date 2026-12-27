@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/parse"
 	"github.com/gatework/netparse/observation"
 	"github.com/gatework/swtele/overlay"
 )

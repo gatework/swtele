@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/parse"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"

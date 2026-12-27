@@ -5,7 +5,7 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/v2/capture"
 )
 
 // LoadCommands reads selected bodies without taking a writer lock on a retained source.

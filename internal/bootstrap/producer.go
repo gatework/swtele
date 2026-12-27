@@ -3,7 +3,8 @@ package bootstrap
 import (
 	"context"
 	"debug/buildinfo"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"net/netip"
@@ -14,12 +15,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/store/snapshot"
+	"github.com/gatework/netops/v2/term"
 
-	"github.com/gatework/swtele/adapter/observations"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/overlay"
 	"github.com/gatework/swtele/vendors"
 )
@@ -140,29 +143,55 @@ func (r *Resources) runProducer(ctx context.Context, src ObservationSource, outp
 	if err := cmd.Start(); err != nil {
 		return producerResult{}, producerError("producer_start_failed")
 	}
-	const maxResult = 64 << 20
-	body, readErr := io.ReadAll(io.LimitReader(stdout, maxResult+1))
+	result, status, readErr := decodeProducer(stdout, src.Kind, output == "")
 	_ = stdout.Close()
 	exitErr := cmd.Wait()
 	if err := ctx.Err(); err != nil {
 		return producerResult{}, err
 	}
-	var doc struct {
-		Result *producerResult `json:"result"`
-	}
-	if len(body) == 0 && exitErr != nil {
-		return producerResult{}, producerError("producer_failed_without_result")
-	}
-	if readErr != nil || len(body) > maxResult || json.Unmarshal(body, &doc) != nil || doc.Result == nil {
-		return producerResult{}, producerError("invalid_producer_result")
-	}
-	if output == "" && doc.Result.Targets == nil {
-		return producerResult{}, producerError("invalid_producer_plan")
+	if readErr != nil {
+		return producerResult{}, readErr
 	}
 	if exitErr != nil {
-		return *doc.Result, producerError("producer_failed")
+		if exit, ok := errors.AsType[*exec.ExitError](exitErr); ok && status == "partial" && exit.ExitCode() == term.ExitStatus(status) {
+			return result, producerError("producer_partial")
+		}
+		return producerResult{}, producerError("producer_failed")
 	}
-	return *doc.Result, nil
+	if status != "ok" {
+		return producerResult{}, producerError("invalid_producer_result")
+	}
+	return result, nil
+}
+
+// Parse exactly one bounded operation. Duplicate names, another operation,
+// stale envelopes and unstructured failures cannot authorize a handoff.
+func decodeProducer(src io.Reader, kind overlay.Kind, preview bool) (producerResult, string, error) {
+	const maxResult = 32 << 20
+	reader := &io.LimitedReader{R: src, N: maxResult + 1}
+	var doc struct {
+		Schema    string           `json:"schema"`
+		Operation string           `json:"operation"`
+		Version   int              `json:"result_version"`
+		Request   string           `json:"request_id"`
+		Status    string           `json:"status"`
+		Result    *producerResult  `json:"result"`
+		Issues    []jsontext.Value `json:"issues"`
+		Actions   []jsontext.Value `json:"next_actions"`
+		Evidence  jsontext.Value   `json:"evidence"`
+	}
+	if err := json.UnmarshalRead(reader, &doc); err != nil || reader.N == 0 || doc.Schema != term.OperationSchema || doc.Operation != string(kind)+".collect" ||
+		doc.Version != 1 || strings.TrimSpace(doc.Request) == "" || doc.Result == nil || doc.Issues == nil || doc.Actions == nil ||
+		(doc.Evidence.Kind() != '[' && doc.Evidence.Kind() != '{') || (doc.Status != "ok" && doc.Status != "partial") {
+		return producerResult{}, "", producerError("invalid_producer_result")
+	}
+	if preview && (doc.Status != "ok" || doc.Result.Targets == nil || doc.Result.Path != "" || doc.Result.CollectionID != "") {
+		return producerResult{}, "", producerError("invalid_producer_plan")
+	}
+	if !preview && doc.Result.CollectionID == "" && doc.Result.Path == "" {
+		return producerResult{}, "", producerError("invalid_producer_result")
+	}
+	return *doc.Result, doc.Status, nil
 }
 
 // fixedExport accepts one concrete batch directly under this invocation's private root.
@@ -278,21 +307,42 @@ func verifyProducerCommands(c capture.Capture, r *cache.Receipt, wanted func(str
 	}
 	seen := make(map[string]bool, len(c.Outputs))
 	for _, o := range c.Outputs {
-		p, ok := proofs[o.Command]
-		if !ok || seen[o.Command] || p.Source != cache.SourceCollected && p.Source != cache.SourceReused ||
-			o.Failure != p.Failure || !p.Digest.Valid() || p.Digest != o.Digest() || !o.RecordedAt.Equal(p.ObservedAt) ||
-			o.OK() && p.ObservedAt.IsZero() || !p.ObservedAt.IsZero() && (p.ObservedAt.Before(start) || p.ObservedAt.After(end)) {
+		proof, ok := proofs[o.Command]
+		if !ok || seen[o.Command] {
 			return nil, false, false
 		}
+		checked, ok := verifyExportedProof(o, proof, start, end)
+		if !ok {
+			return nil, false, false
+		}
+		proofs[o.Command] = checked
 		seen[o.Command] = true
 	}
 	return proofs, partial, true
 }
 
+// Normalize the file claim only after checking that repeated receipt
+// references agree. A transferable file cannot attest a live session.
+func verifyExportedProof(o capture.Output, proof cache.CommandReceipt, start, end time.Time) (cache.CommandReceipt, bool) {
+	if proof.Identity == cache.IdentityMatched {
+		if proof.CollectionID == "" {
+			return cache.CommandReceipt{}, false
+		}
+		proof.Identity = cache.IdentityUnavailable
+	}
+	if proof.Source != cache.SourceCollected && proof.Source != cache.SourceReused ||
+		!matchesCollection(o, proof) || o.Failure != proof.Failure || !proof.Digest.Valid() || proof.Digest != o.Digest() || !o.RecordedAt.Equal(proof.ObservedAt) {
+		return cache.CommandReceipt{}, false
+	}
+	if proof.ObservedAt.IsZero() {
+		return proof, !o.OK()
+	}
+	return proof, !proof.ObservedAt.Before(start) && !proof.ObservedAt.After(end)
+}
+
 type producerInput struct {
 	ref      environment.CollectionRef
 	path     string
-	kind     overlay.Kind
 	commands map[string]cache.CommandReceipt
 }
 
@@ -303,13 +353,13 @@ func (round *CollectionRound) deviceInputs(ctx context.Context, d device.Device)
 	var raw capture.Capture
 	best := map[string]cache.CommandReceipt{}
 	for _, input := range round.inputs[key] {
-		c, err := input.read(ctx, key)
-		if err != nil || c.Host != d.Mgmt || c.DeviceKey != key {
+		c, err := input.read(ctx, d, round.res.boot.EnvironmentName(round.res.Environment))
+		if err != nil || c.Host != d.Mgmt || c.DeviceKey != key || ledger.CaptureConflict(c) {
 			continue
 		}
 		c.Outputs = slices.DeleteFunc(c.Outputs, func(o capture.Output) bool {
 			p := input.commands[o.Command]
-			if !o.OK() || !o.RecordedAt.Equal(p.ObservedAt) || o.Digest() != p.Digest {
+			if !o.OK() || !matchesCollection(o, p) || !o.RecordedAt.Equal(p.ObservedAt) || o.Digest() != p.Digest {
 				return true
 			}
 			if prev, ok := best[o.Command]; !ok || !prev.ObservedAt.After(p.ObservedAt) {
@@ -326,15 +376,19 @@ func (round *CollectionRound) deviceInputs(ctx context.Context, d device.Device)
 	return raw, proofs, ctx.Err()
 }
 
-// Private handoffs are reopened per worker, retaining only small immutable
-// references between preparation and collection. Legacy exports are read selectively.
-func (input producerInput) read(ctx context.Context, key string) (capture.Capture, error) {
+// Reopen and verify the immutable handoff or the complete external member
+// for each worker. A file replacement after planning cannot inherit a proof.
+func (input producerInput) read(ctx context.Context, d device.Device, scope string) (capture.Capture, error) {
 	if input.ref.ID != "" {
-		m, err := environment.LoadHandoff(ctx, input.path, input.ref, key)
+		m, err := environment.LoadHandoff(ctx, input.path, input.ref, cache.DeviceKey(d, d.Labels["view"]))
+		if err == nil && (!m.Receipt.BatchStored || ledger.IdentityConflict(m.Receipt)) {
+			return capture.Capture{}, producerError("invalid_producer_receipt")
+		}
 		return m.Capture, err
 	}
-	return observations.ReadCommands(ctx, input.path, input.kind, true, func(cmd string) bool {
-		_, ok := input.commands[cmd]
-		return ok
-	})
+	resolved, err := filepath.EvalSymlinks(input.path)
+	if err != nil || resolved != input.path {
+		return capture.Capture{}, producerError("invalid_producer_export")
+	}
+	return snapshot.ReadExport(ctx, input.path, scope, d)
 }

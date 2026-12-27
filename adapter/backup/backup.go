@@ -6,7 +6,7 @@ import (
 	"net/netip"
 	"time"
 
-	source "github.com/gatework/netops/store/backup"
+	source "github.com/gatework/netops/v2/store/backup"
 )
 
 // Dir indexes available configurations by management address.

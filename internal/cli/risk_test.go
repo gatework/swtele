@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/lifecycle"
-	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/v2/assess"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/lifecycle"
+	"github.com/gatework/netops/v2/report"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
@@ -233,9 +233,13 @@ func TestRiskComparesBothLifecycleVerdicts(t *testing.T) {
 	if err := os.WriteFile(settings, []byte("lifecycle: lifecycle.yml\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(l.home, "lifecycle.yml"), []byte("rules:\n  - name: baseline\n    blocked: ['1.0']\n"), 0o600); err != nil {
+	// The settings now point at a different policy. Both sides must still
+	// replay the rule that was frozen when each batch was published.
+	if err := os.WriteFile(filepath.Join(l.home, "lifecycle.yml"), []byte("rules: []\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	published := []byte("rules:\n  - name: baseline\n    blocked: ['1.0']\n")
+	var previous string
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	var batches []string
 	for n, v := range []string{"2.0", "1.0", "1.0", "", "1.0", "2.0"} {
@@ -245,7 +249,12 @@ func TestRiskComparesBothLifecycleVerdicts(t *testing.T) {
 			d.Observe(swtele.DimVersion, evidence.StatusComplete)
 			d.Collect(swtele.DimVersion, d.Observed)
 		}
-		batches = append(batches, l.save(t, d))
+		m, err := l.store.Publish(t.Context(), previous, ledger.Manifest{At: d.Observed, LifecyclePolicy: published}, []*swtele.Device{d}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		previous = m.Batch
+		batches = append(batches, m.Batch)
 	}
 	for _, tc := range []struct {
 		n    int
@@ -283,6 +292,10 @@ func TestWatchAssessesPinnedParentAndLifecycleAfterPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Lifecycle, r.App.Retain = &policy, 1
+	r.App.PublishedLifecycle, err = policy.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
 	round := refreshInputs(t, at)
 	round.input.Outputs = []capture.Output{{Command: "display version", Raw: "H3C Comware Software, Version 1.0\nH3C LAB uptime is 5 days", RecordedAt: at.Add(time.Hour)}, {Command: "display interface", RecordedAt: at.Add(time.Hour), Raw: "GigabitEthernet1/0/1\nCurrent state: UP\nLine protocol state: UP\n Input (total):  9000 packets, 900000 bytes\n Input:  100 input errors, 0 runts, 0 giants, 0 throttles\n 100 CRC, 0 frame, - overruns, 0 aborts\n"}}
 	r.App.Collector = round

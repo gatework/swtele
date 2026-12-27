@@ -7,7 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/v2/report"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/capacity"

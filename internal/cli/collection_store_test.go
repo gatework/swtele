@@ -5,12 +5,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/environment"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
 )
 
@@ -41,5 +43,24 @@ func TestReceiptRequiresMatchingObservation(t *testing.T) {
 	got := rows[id.Mgmt]
 	if !got.Observed.IsZero() || got.Collected != 0 || got.Gap != "no_observation" {
 		t.Fatalf("foreign observations entered status: %+v", got)
+	}
+}
+
+func TestPublishCollectionMarksEnvironmentCommitOnlyAfterSuccess(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	var spool environment.CaptureSpool
+	c := environment.NewCollection("swtele", time.Now())
+	c.Finished = time.Now()
+	original := []cache.Receipt{{Device: device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}, Source: cache.SourceUnavailable, Failure: failure.CodeTimeout}}
+	run := workflow.CollectResult{Receipts: original}
+	if err := publishCollection(t.Context(), root, "../invalid", c, &spool, &run); err == nil || run.Receipts[0].BatchStored {
+		t.Fatalf("failed commit: %v", err)
+	}
+	if err := publishCollection(t.Context(), root, "lab", c, &spool, &run); err != nil {
+		t.Fatal(err)
+	}
+	if original[0].BatchStored || !run.Receipts[0].BatchStored || run.Receipts[0].Stored {
+		t.Fatalf("mixed storage outcomes: before=%+v after=%+v", original, run.Receipts)
 	}
 }

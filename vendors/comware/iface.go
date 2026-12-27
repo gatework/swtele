@@ -3,12 +3,11 @@ package comware
 import (
 	"net/netip"
 	"regexp"
-	"strconv"
 	"strings"
-	"time"
 
-	"github.com/gatework/netops/parse"
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/parse"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -27,6 +26,7 @@ type lineRule struct {
 // ifBlock carries the multi-line context of one interface block.
 type ifBlock struct {
 	st          *state
+	invalid     evidence.Dimension
 	section     string // counter section: "in", "out", "in_normal", "out_normal", "ipv4"
 	vlans       string // which VLAN list a continuation line extends
 	lists       map[string]*set.Set[int]
@@ -48,10 +48,10 @@ var ignored = regexp.MustCompile(`(?i)^(?:` + strings.Join([]string{
 }, "|") + `)$`)
 
 var ifRules = []lineRule{
-	{regexp.MustCompile(`^Current state: (.+)$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
+	{regexp.MustCompile(`^Current state: (.+)$`), func(m []string, i *swtele.Interface, b *ifBlock) {
 		s := strings.TrimSpace(m[1])
 		switch {
-		case strings.HasPrefix(s, "UP"):
+		case s == "UP" || strings.HasPrefix(s, "UP ") || strings.HasPrefix(s, "UP("):
 			i.Admin, i.Oper = swtele.StateUp, swtele.StateUp
 		case strings.HasPrefix(s, "Administratively DOWN"):
 			i.Admin, i.Oper, i.DownCause = swtele.StateDown, swtele.StateDown, swtele.CauseAdmin
@@ -59,18 +59,24 @@ var ifRules = []lineRule{
 			i.Admin, i.Oper, i.DownCause = swtele.StateUp, swtele.StateDown, swtele.CauseSTP
 		case strings.Contains(s, "Link-Aggregation"):
 			i.Admin, i.Oper, i.DownCause = swtele.StateUp, swtele.StateDown, swtele.CauseAggregate
-		case strings.HasPrefix(s, "DOWN"):
+		case s == "DOWN" || strings.HasPrefix(s, "DOWN ") || strings.HasPrefix(s, "DOWN("):
 			i.Admin, i.Oper = swtele.StateUp, swtele.StateDown
 		default:
 			i.Oper = swtele.StateUnknown
+			b.invalid = swtele.DimInterfaces
 		}
 	}},
-	{regexp.MustCompile(`^Line protocol (?:state|current state): (.+)$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
+	{regexp.MustCompile(`^Line protocol (?:state|current state): (.+)$`), func(m []string, i *swtele.Interface, b *ifBlock) {
 		i.Protocol = upDown(m[1])
+		if i.Protocol == swtele.StateUnknown && !clidoc.Null(m[1]) {
+			b.invalid = swtele.DimInterfaces
+		}
 	}},
-	{regexp.MustCompile(`^IP(?:v[46])? [Pp]acket [Ff]rame [Tt]ype: .*?, [Hh]ardware [Aa]ddress: (\S+)$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
+	{regexp.MustCompile(`^IP(?:v[46])? [Pp]acket [Ff]rame [Tt]ype: .*?, [Hh]ardware [Aa]ddress: (\S+)$`), func(m []string, i *swtele.Interface, b *ifBlock) {
 		if mac, err := swtele.ParseMAC(m[1]); err == nil {
 			i.MAC = mac
+		} else if !clidoc.Null(m[1]) {
+			b.invalid = swtele.DimInterfaces
 		}
 	}},
 	{regexp.MustCompile(`^Description: ?(.*)$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
@@ -79,9 +85,11 @@ var ifRules = []lineRule{
 	{regexp.MustCompile(`^(?:Maximum (?:frame length|transmission unit) ?:|The Maximum Frame Length is) (\d+)$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
 		i.MTU = clidoc.Int(m[1])
 	}},
-	{regexp.MustCompile(`^Internet [Aa]ddress(?: is)?:? ?(\S+?)(?: \(([\w-]+)\))?$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
+	{regexp.MustCompile(`^Internet [Aa]ddress(?: is)?:? ?(\S+?)(?: \(([\w-]+)\))?$`), func(m []string, i *swtele.Interface, b *ifBlock) {
 		if p, err := netip.ParsePrefix(m[1]); err == nil {
 			i.Addresses = append(i.Addresses, swtele.IfAddr{Prefix: p, Primary: !strings.EqualFold(m[2], "Sub")})
+		} else if !clidoc.Null(m[1]) {
+			b.invalid = swtele.DimAddresses
 		}
 	}},
 	{regexp.MustCompile(`^Media type is ([^,]+?)(?:, (?:[Pp]ort hardware type is (.+)|promiscuous mode:? (?:not )?set))?$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
@@ -90,11 +98,14 @@ var ifRules = []lineRule{
 	{regexp.MustCompile(`^Port hardware type is (.+)$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
 		media(i, "", m[1])
 	}},
-	{regexp.MustCompile(`^(\S+?)-speed mode, (\S+?)-duplex mode$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
+	{regexp.MustCompile(`^(\S+?)-speed mode, (\S+?)-duplex mode$`), func(m []string, i *swtele.Interface, b *ifBlock) {
 		if strings.EqualFold(m[1], "unknown") {
 			return
 		}
 		i.Speed = clidoc.Speed(m[1])
+		if !i.Speed.OK && !clidoc.Null(m[1]) && !strings.EqualFold(m[1], "auto") {
+			b.invalid = swtele.DimInterfaces
+		}
 		switch strings.ToLower(m[2]) {
 		case "full":
 			i.Duplex = swtele.DuplexFull
@@ -113,33 +124,47 @@ var ifRules = []lineRule{
 			sw.Mode = swtele.ModeHybrid
 		}
 	}},
-	{regexp.MustCompile(`^PVID: (\d+)$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
-		switching(i).PVID = clidoc.Int(m[1])
+	{regexp.MustCompile(`^PVID: (\d+)$`), func(m []string, i *swtele.Interface, b *ifBlock) {
+		if v := clidoc.Int(m[1]); v.OK && v.V >= 1 && v.V <= 4094 {
+			switching(i).PVID = v
+		} else {
+			b.invalid = swtele.DimInterfaces
+		}
 	}},
-	{regexp.MustCompile(`^Last link flapping: (.+)$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
+	{regexp.MustCompile(`^Last link flapping: (.+)$`), func(m []string, i *swtele.Interface, b *ifBlock) {
 		if strings.EqualFold(strings.TrimSpace(m[1]), "never") {
 			i.Flap.Never = true
 			return
 		}
 		i.Flap.Since = clidoc.Duration(m[1])
+		if !i.Flap.Since.OK && !clidoc.Null(m[1]) {
+			b.invalid = swtele.DimFlap
+		}
 	}},
 	{regexp.MustCompile(`^Last time when physical state changed to (up|down):\s*(.*)$`), func(m []string, i *swtele.Interface, b *ifBlock) {
 		t := clidoc.Timestamp(m[2], b.st.loc)
+		if !t.OK && !clidoc.Null(m[2]) && !strings.EqualFold(m[2], "never") {
+			b.invalid = swtele.DimFlap
+		}
 		if m[1] == "up" {
 			i.Flap.LastUp = t
 		} else {
 			i.Flap.LastDown = t
 		}
 	}},
-	{regexp.MustCompile(`^Last (\d+) seconds? (input|output) rate [\d.]+ bytes/sec, (\d+(?:\.\d+)?) bits/sec, (\d+(?:\.\d+)?) packets/sec$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
-		setRates(i, m[1], m[2], clidoc.Float(m[3]), clidoc.Float(m[4]))
+	{regexp.MustCompile(`^Last (\d+) seconds? (input|output) rate [\d.]+ bytes/sec, (\d+(?:\.\d+)?) bits/sec, (\d+(?:\.\d+)?) packets/sec$`), func(m []string, i *swtele.Interface, b *ifBlock) {
+		if !clidoc.SetRate(&i.Rates, m[1]+"s", m[2], clidoc.Float(m[3]), clidoc.Float(m[4])) {
+			b.invalid = swtele.DimRates
+		}
 	}},
-	{regexp.MustCompile(`^Last (\d+) seconds? (input|output):\s+(\d+) packets/sec (\d+) bytes/sec (?:-|[\d.]+)%$`), func(m []string, i *swtele.Interface, _ *ifBlock) {
+	{regexp.MustCompile(`^Last (\d+) seconds? (input|output):\s+(\d+) packets/sec (\d+) bytes/sec (?:-|[\d.]+)%$`), func(m []string, i *swtele.Interface, b *ifBlock) {
 		pps, bps := clidoc.Float(m[3]), clidoc.Float(m[4])
 		if bps.OK {
 			bps.V *= 8
 		}
-		setRates(i, m[1], m[2], bps, pps)
+		if !clidoc.SetRate(&i.Rates, m[1]+"s", m[2], bps, pps) {
+			b.invalid = swtele.DimRates
+		}
 	}},
 	{regexp.MustCompile(`^(Input|Output)\s+\((total|normal)\):\s+(.*)$`), func(m []string, i *swtele.Interface, b *ifBlock) {
 		b.section = strings.ToLower(m[1])
@@ -152,16 +177,6 @@ var ifRules = []lineRule{
 		b.section = strings.ToLower(m[1]) + "_errors"
 		b.counters(i, m[2])
 	}},
-}
-
-func setRates(i *swtele.Interface, window, direction string, bps, pps swtele.Opt[float64]) {
-	win, _ := strconv.Atoi(window)
-	i.Rates.Window = time.Duration(win) * time.Second
-	if direction == "input" {
-		i.Rates.InPps, i.Rates.InBps = pps, bps
-	} else {
-		i.Rates.OutPps, i.Rates.OutBps = pps, bps
-	}
 }
 
 // counterItem is one "<n> <label>" pair of a counter line.
@@ -259,6 +274,10 @@ func decodeIfLine(doc *clidoc.Doc, l parse.Line, i *swtele.Interface, b *ifBlock
 	for _, r := range ifRules {
 		if m := r.re.FindStringSubmatch(text); m != nil {
 			r.do(m, i, b)
+			if b.invalid != "" {
+				doc.Degrade(b.invalid, clidoc.IssueValue, &l)
+				b.invalid = ""
+			}
 			return true
 		}
 	}
@@ -353,7 +372,7 @@ func media(i *swtele.Interface, kind, hw string) {
 func upDown(s string) swtele.State {
 	s = strings.ToUpper(strings.TrimSpace(s))
 	switch {
-	case strings.HasPrefix(s, "UP"):
+	case s == "UP" || strings.HasPrefix(s, "UP ") || strings.HasPrefix(s, "UP("):
 		return swtele.StateUp
 	case strings.HasPrefix(s, "DOWN"), strings.HasPrefix(s, "ADM"), strings.HasPrefix(s, "*DOWN"):
 		return swtele.StateDown

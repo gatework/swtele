@@ -11,12 +11,11 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	nstore "github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	nstore "github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/disk"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -177,11 +176,6 @@ func (s *Store) writeBatchWith(ctx context.Context, b *nstore.Store, m *ledger.M
 	}
 	m.Devices = slices.Sorted(maps.Keys(changed))
 	m.Receipts = slices.Clone(m.Receipts)
-	for i, rc := range m.Receipts {
-		if rc.Source == cache.SourceCollected || rc.Source == cache.SourceReused && changed[rc.Device.Mgmt.String()] {
-			m.Receipts[i].Stored = changed[rc.Device.Mgmt.String()]
-		}
-	}
 	if m.Refreshed != nil {
 		m.Refreshed = &ledger.Refreshed{Hosts: slices.Clone(m.Devices), Retired: sortedUnique(m.Refreshed.Retired), Dims: sortedUnique(m.Refreshed.Dims), Failed: sortedUnique(m.Failed)}
 		for _, host := range m.Refreshed.Retired {

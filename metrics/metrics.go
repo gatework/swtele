@@ -8,14 +8,14 @@ import (
 	"math"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/query"
 )
 
 // Schema versions the snapshot file.
-const Schema = 4
+const Schema = 5
 
 // Port is one port's numbers.
 type Port struct {
@@ -29,6 +29,7 @@ type Port struct {
 
 // Device is one device's numbers.
 type Device struct {
+	Coverage  evidence.Coverage                `json:"coverage"`
 	DeviceKey string                           `json:"device_key,omitempty"`
 	ID        string                           `json:"id,omitempty"`
 	Name      string                           `json:"name"`
@@ -51,22 +52,34 @@ type Snapshot struct {
 func From(batch string, at time.Time, devs []*swtele.Device) Snapshot {
 	s := Snapshot{Schema: Schema, Batch: batch, At: at.UTC(), Devices: make(map[string]Device, len(devs))}
 	for _, d := range devs {
-		m := Device{DeviceKey: swtele.ObservationKey(d.Identity), ID: d.Identity.Normalize().ID, Name: d.Name(), Collected: map[evidence.Dimension]time.Time{}, Ports: map[string]Port{}}
+		m := Device{Coverage: d.Coverage, DeviceKey: swtele.ObservationKey(d.Identity), ID: d.Identity.Normalize().ID, Name: d.Name(), Collected: map[evidence.Dimension]time.Time{}, Ports: map[string]Port{}}
 		for _, dim := range []evidence.Dimension{swtele.DimCounters, swtele.DimRates, swtele.DimOptics, swtele.DimCPU, swtele.DimMemory, swtele.DimEnvironment} {
 			if sample := d.CollectedAt(dim); !sample.IsZero() {
 				m.Collected[dim] = sample.UTC()
 			}
 		}
-		m.CPU = opt(query.CPU(d))
-		m.Memory = opt(query.Memory(d))
-		m.Temp = opt(query.Temperature(d))
+		if d.Coverage.Complete(swtele.DimCPU) {
+			m.CPU = opt(query.CPU(d))
+		}
+		if d.Coverage.Complete(swtele.DimMemory) {
+			m.Memory = opt(query.Memory(d))
+		}
+		if d.Coverage.Complete(swtele.DimEnvironment) {
+			m.Temp = opt(query.Temperature(d))
+		}
 		for _, i := range d.Interfaces.All() {
 			if i.Kind != swtele.KindPhysical && i.Kind != swtele.KindAggregate {
 				continue
 			}
 			c := i.Counters
-			p := Port{CRC: c.CRC, InErrors: c.In.Errors, OutDiscards: c.Out.Discards, Util: i.Utilization(d.Config.Port(i.Name)).Peak()}
-			if x := i.Optics; x != nil && i.Up() && x.DOM == swtele.DOMSupported {
+			var p Port
+			if d.Coverage.Complete(swtele.DimCounters) {
+				p.CRC, p.InErrors, p.OutDiscards = c.CRC, c.In.Errors, c.Out.Discards
+			}
+			if d.Coverage.Complete(swtele.DimRates) {
+				p.Util = i.Utilization(d.Config.Port(i.Name)).Peak()
+			}
+			if x := i.Optics; d.Coverage.Complete(swtele.DimOptics) && x != nil && i.Up() && x.DOM == swtele.DOMSupported {
 				p.Rx = weakest(x)
 			}
 			m.Ports[i.Name] = p

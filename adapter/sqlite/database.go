@@ -13,11 +13,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/store/environment"
 
 	_ "modernc.org/sqlite" // database/sql driver
 
-	nstore "github.com/gatework/netops/store"
+	nstore "github.com/gatework/netops/v2/store"
 )
 
 const databaseName = "swtele.db"

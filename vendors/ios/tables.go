@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/parse"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -236,8 +236,12 @@ func decodeCPU(doc *clidoc.Doc, st *state) {
 		case blank(l.Text), procRow.MatchString(l.Text):
 		case cpuLine.MatchString(l.Text):
 			m := cpuLine.FindStringSubmatch(l.Text)
-			st.dev.System.CPU = append(st.dev.System.CPU, swtele.CPULoad{Unit: swtele.Unit{Slot: 1},
-				Now: clidoc.Float(m[1]), Min1: clidoc.Float(m[2]), Min5: clidoc.Float(m[3])})
+			st.dev.System.CPU = append(st.dev.System.CPU, swtele.CPULoad{
+				Unit: swtele.Unit{Slot: 1},
+				Now:  doc.Percentage(swtele.DimCPU, &l, m[1]),
+				Min1: doc.Percentage(swtele.DimCPU, &l, m[2]),
+				Min5: doc.Percentage(swtele.DimCPU, &l, m[3]),
+			})
 		default:
 			continue
 		}
@@ -385,20 +389,18 @@ func decodeARP(doc *clidoc.Doc, st *state) {
 		case blank(l.Text), strings.HasPrefix(l.Text, "Protocol "):
 		case arpRow.MatchString(l.Text):
 			m := arpRow.FindStringSubmatch(l.Text)
-			e := swtele.ARPEntry{Interface: longName(m[4])}
-			e.IP, _ = netip.ParseAddr(m[1])
-			if mac, err := swtele.ParseMAC(m[3]); err == nil {
-				e.MAC = mac
-			} else {
-				e.Incomplete = true
+			port := longName(m[4])
+			vlan, named := strings.CutPrefix(port, "Vlan")
+			if !named {
+				vlan = ""
 			}
+			e, ok := (clidoc.ARPCells{IP: m[1], MAC: m[3], Age: m[2], AgeUnit: time.Minute, VLAN: vlan}).Entry()
+			if !ok {
+				continue
+			}
+			e.Interface = port
 			if m[2] == "-" {
 				e.Kind = "local"
-			} else if age := clidoc.Int(m[2]); age.OK {
-				e.Age = swtele.Some(time.Duration(age.V) * time.Minute)
-			}
-			if v, ok := strings.CutPrefix(e.Interface, "Vlan"); ok {
-				e.VLAN = clidoc.Int(v).Or(0)
 			}
 			st.dev.L3.ARP = append(st.dev.L3.ARP, e)
 		default:

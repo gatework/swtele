@@ -6,8 +6,9 @@ import (
 	"io/fs"
 	"net/netip"
 
-	"github.com/gatework/netops/capture"
-	nsnap "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	nsnap "github.com/gatework/netops/v2/store/snapshot"
+	"github.com/gatework/swtele/ledger"
 )
 
 // Cache reads live captures under the snapshot store's per-host lock.
@@ -46,7 +47,7 @@ func (c *Cache) Load(ctx context.Context, host netip.Addr) (capture.Capture, err
 		return capture.Capture{}, fmt.Errorf("snapshot: %w", err)
 	}
 	if !ok {
-		return capture.Capture{}, fmt.Errorf("snapshot: %s: %w", host, fs.ErrNotExist)
+		return capture.Capture{}, fmt.Errorf("snapshot: %s: %w: %w", host, ledger.ErrNoInput, fs.ErrNotExist)
 	}
 	return input, nil
 }

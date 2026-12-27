@@ -7,19 +7,31 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/topology"
 )
 
 // Comparable reports whether the object and any baseline required by a rule
 // were observed. The caller also checks the engine outcome for this rule.
 func (t *Target) Comparable(f assess.Finding) bool {
-	if peer := slices.IndexFunc(f.Fields, func(field evidence.Field) bool { return field.Key == "peer_mgmt" }); peer >= 0 {
-		return t.comparableLink(f, f.Fields[peer].Value)
+	if peer := findingValue(f, "peer_mgmt"); peer != "" {
+		return t.comparableLink(f, peer)
+	}
+	if len(f.Subject.Parts()) == 0 {
+		return false
 	}
 	switch f.Rule {
+	case "link.half_duplex":
+		i := t.Device.Interfaces.Get(f.Subject.Key())
+		return i != nil && i.Kind == swtele.KindPhysical && i.Up() && i.Duplex != swtele.DuplexUnknown
+	case "flap.recent":
+		i := t.Device.Interfaces.Get(f.Subject.Key())
+		return i != nil && i.Kind == swtele.KindPhysical && (i.Flap.Never || i.Flap.Since.OK && i.Flap.Since.V >= 0)
+	case "flap.logged":
+		return t.Device.Interfaces.Get(f.Subject.Key()) != nil
 	case "counters.error_history":
 		i := t.Device.Interfaces.Get(f.Subject.Key())
 		return i != nil && i.Kind == swtele.KindPhysical && i.Counters.InboundErrors().OK
@@ -35,8 +47,11 @@ func (t *Target) Comparable(f assess.Finding) bool {
 	case "counters.error_growth", "counters.discard_growth", "flap.resets":
 		return t.comparableCounters(f)
 	case "stack.member_lost":
-		return t.Prev != nil && t.Prev.Coverage.Complete(swtele.DimStack) &&
-			t.Device.SampleInterval(t.Prev, swtele.DimStack) > 0
+		// A second depleted sample is not a recovery. At least one end
+		// of this interval must actually have the original member count.
+		before, err := strconv.Atoi(findingValue(f, "previous_members"))
+		return err == nil && before > 0 && t.Prev != nil && t.Prev.Coverage.Complete(swtele.DimStack) &&
+			t.Device.SampleInterval(t.Prev, swtele.DimStack) > 0 && max(members(t.Prev), members(t.Device)) >= before
 	case "optics.rx_power", "optics.rx_margin", "optics.module", "optics.lane_imbalance":
 		return t.measuredOptics(f)
 	case "optics.swapped":
@@ -44,23 +59,19 @@ func (t *Target) Comparable(f assess.Finding) bool {
 		return t.Prev != nil && t.Prev.Coverage.Complete(swtele.DimOpticsInv) && t.Device.SampleInterval(t.Prev, swtele.DimOpticsInv) > 0 &&
 			i != nil && p != nil && i.Optics != nil && p.Optics != nil && i.Optics.Inventory.Serial != "" && p.Optics.Inventory.Serial != ""
 	case "routing.peer_down", "routing.peer_lost", "routing.peer_recent":
-		parts := f.Subject.Parts()
-		proto := swtele.Protocol(parts[len(parts)-1].Kind)
-		peer := swtele.Peer{Proto: proto, VRF: findingValue(f, "vrf"), Family: findingValue(f, "family"), Process: findingValue(f, "process")}
-		dim := peer.Dimension()
-		return t.complete(t.Device, dim) && t.Device.L3.ObservedPeerTable(peer) && (f.Rule != "routing.peer_lost" ||
-			t.Prev != nil && t.Prev.Coverage.Complete(dim) && t.Prev.L3.ObservedPeerTable(peer) && t.Device.SampleInterval(t.Prev, dim) > 0)
-	case "health.cpu":
-		return slices.ContainsFunc(t.Device.System.CPU, func(c swtele.CPULoad) bool {
-			return c.Unit.String() == f.Subject.Key() && (c.Min5.OK || c.Now.OK)
-		})
-	case "health.memory":
-		return slices.ContainsFunc(t.Device.System.Memory, func(m swtele.MemoryUsage) bool {
-			_, ok := m.UsedPercent()
-			return m.Unit.String() == f.Subject.Key() && ok
+		return t.comparablePeer(f)
+	case "health.cpu", "health.memory", "health.temperature", "health.fan_power":
+		return t.comparableHealth(f)
+	case "stack.link", "stack.mad_disabled", "stack.mad_status":
+		return t.comparableStack(f)
+	case "lag.member_unselected", "lag.lacp_state", "lag.single_member", "lag.same_member":
+		return t.comparableAggregate(f)
+	case "stp.down_port":
+		return slices.ContainsFunc(t.Device.L2.STP.Ports, func(p swtele.STPPort) bool {
+			return swtele.InterfaceKey(p.Port) == swtele.InterfaceKey(f.Subject.Key()) && (p.Down || p.State != "")
 		})
 	default:
-		return true
+		return t.comparableConfig(f)
 	}
 }
 
@@ -130,52 +141,211 @@ func measuredComponent(x *swtele.Transceiver, component string) bool {
 
 func (t *Target) comparableLink(f assess.Finding, mgmt string) bool {
 	addr, err := netip.ParseAddr(mgmt)
+	if err != nil || t.Graph == nil {
+		return false
+	}
+	local, remote := swtele.InterfaceKey(f.Subject.Key()), swtele.InterfaceKey(findingValue(f, "peer_port"))
+	for l := range t.Graph.LinksOn(t.Device, f.Subject.Key()) {
+		peer := l.B.Device
+		if peer == nil || peer.Identity.Mgmt != addr {
+			continue
+		}
+		if f.Rule == "link.one_way" {
+			if swtele.InterfaceKey(l.A.Port) == local && swtele.InterfaceKey(l.B.Port) == remote &&
+				(l.State == topology.Confirmed || l.State == topology.OneWay && l.Neighbor.LocalPort != "") && t.observedLink(l) {
+				return true
+			}
+			continue
+		}
+		if !t.confirmed(l, swtele.DimInterfaces) {
+			continue
+		}
+		a, b := t.Device.Interfaces.Get(l.A.Port), peer.Interfaces.Get(l.B.Port)
+		if a == nil || b == nil || !a.Up() || !b.Up() {
+			continue
+		}
+		if f.Rule == "link.allowed_vlans" {
+			a, b = t.Device.SwitchingPort(a), peer.SwitchingPort(b)
+		}
+		if a.Key() != local || b.Key() != remote {
+			continue
+		}
+		return t.linkMeasurements(f, l, a, b)
+	}
+	return false
+}
+
+func (t *Target) linkMeasurements(f assess.Finding, l topology.Link, a, b *swtele.Interface) bool {
+	switch f.Rule {
+	case "link.pvid_mismatch":
+		return a.Aggregate == "" && a.Switching != nil && a.Switching.PVID.OK && l.Neighbor.PVID.OK
+	case "link.allowed_vlans":
+		return trunksObserved(a, b)
+	case "optics.link_loss":
+		return t.confirmed(l, swtele.DimInterfaces, swtele.DimOptics) && opticalSignal(a, b)
+	case "link.mtu_mismatch":
+		return a.Kind == swtele.KindPhysical && b.Kind == swtele.KindPhysical && a.MTU.OK && b.MTU.OK
+	case "link.speed_mismatch":
+		return negotiationObserved(f, a, b)
+	}
+	return false
+}
+
+func negotiationObserved(f assess.Finding, a, b *swtele.Interface) bool {
+	needSpeed, needDuplex := false, false
+	for _, criterion := range f.Fields {
+		if criterion.Value == "true" {
+			needSpeed = needSpeed || criterion.Key == "speed_mismatch"
+			needDuplex = needDuplex || criterion.Key == "duplex_mismatch"
+		}
+	}
+	if !needSpeed && !needDuplex { // Older findings did not record which values differed.
+		needSpeed, needDuplex = true, true
+	}
+	return (!needSpeed || a.Speed.OK && b.Speed.OK) &&
+		(!needDuplex || a.Duplex != swtele.DuplexUnknown && b.Duplex != swtele.DuplexUnknown)
+}
+
+func (t *Target) comparablePeer(f assess.Finding) bool {
+	parts := f.Subject.Parts()
+	address, err := netip.ParseAddr(f.Subject.Key())
 	if err != nil {
 		return false
 	}
-	peer := t.Ledger.ByMgmt(addr)
-	if peer == nil || !t.complete(peer, swtele.DimNeighbors) {
+	peer := swtele.Peer{Address: address, RouterID: findingValue(f, "router_id"), Proto: swtele.Protocol(parts[len(parts)-1].Kind), VRF: findingValue(f, "vrf"), Family: findingValue(f, "family"), Process: findingValue(f, "process")}
+	dim := peer.Dimension()
+	if !t.complete(t.Device, dim) || !t.Device.L3.ObservedPeerTable(peer) {
 		return false
 	}
-	if f.Rule == "link.one_way" {
-		return true
+	key := peerKey(peer)
+	matches := func(p swtele.Peer) bool { return peerKey(p) == key }
+	if f.Rule == "routing.peer_lost" {
+		return t.Prev != nil && t.Prev.Coverage.Complete(dim) && t.Prev.L3.ObservedPeerTable(peer) && t.Device.SampleInterval(t.Prev, dim) > 0 && (slices.ContainsFunc(t.Device.L3.Peers, matches) || slices.ContainsFunc(t.Prev.L3.Peers, matches))
 	}
-	if !t.complete(peer, swtele.DimInterfaces) {
-		return false
+	for _, p := range t.Device.L3.Peers {
+		if !matches(p) {
+			continue
+		}
+		if f.Rule == "routing.peer_recent" {
+			return p.Established && p.Up.OK && p.Up.V >= 0
+		}
+		return p.State != ""
 	}
-	a := t.Device.Interfaces.Get(f.Subject.Key())
-	n := slices.IndexFunc(f.Fields, func(field evidence.Field) bool { return field.Key == "peer_port" })
-	if a == nil || n < 0 {
-		return false
-	}
-	b := peer.Interfaces.Get(f.Fields[n].Value)
-	if b == nil {
+	return false
+}
+
+func (t *Target) comparableConfig(f assess.Finding) bool {
+	c := t.Device.Config
+	if c == nil {
 		return false
 	}
 	switch f.Rule {
-	case "link.mtu_mismatch":
-		return a.MTU.OK && b.MTU.OK
-	case "link.speed_mismatch":
-		needSpeed, needDuplex := false, false
-		for _, criterion := range f.Fields {
-			if criterion.Value == "true" {
-				needSpeed = needSpeed || criterion.Key == "speed_mismatch"
-				needDuplex = needDuplex || criterion.Key == "duplex_mismatch"
+	case "config.stale":
+		return !c.At.IsZero()
+	case "stp.disabled":
+		return c.STPEnabled.OK
+	case "stp.edge_unguarded":
+		if c.BPDUProtection.Or(false) {
+			return true
+		}
+		known := false
+		for _, field := range f.Fields {
+			if field.Key == "edge_port" {
+				if c.Port(field.Value) == nil || t.Device.Interfaces.Get(field.Value) == nil {
+					return false
+				}
+				known = true
 			}
 		}
-		if !needSpeed && !needDuplex { // Older findings did not record which values differed.
-			needSpeed, needDuplex = true, true
+		return known
+	}
+	i := t.Device.Interfaces.Get(f.Subject.Key())
+	p := c.Port(f.Subject.Key())
+	if i == nil || p == nil || i.Kind != swtele.KindPhysical && i.Kind != swtele.KindAggregate {
+		return false
+	}
+	switch f.Rule {
+	case "config.port_mode":
+		return i.Aggregate == "" && i.Switching != nil && i.Switching.Mode != swtele.ModeUnknown && p.Mode != swtele.ModeUnknown && p.Mode != swtele.ModeRouted
+	case "config.allowed_vlans":
+		return i.Aggregate == "" && p.Allowed != nil && p.Mode == swtele.ModeTrunk && i.Switching != nil && i.Switching.Mode == swtele.ModeTrunk && i.Switching.Allowed != nil
+	case "config.admin_state":
+		return i.Kind == swtele.KindPhysical && i.Admin != swtele.StateUnknown && p.Shutdown.OK
+	case "config.aggregate":
+		return i.Kind == swtele.KindPhysical
+	}
+	return false
+}
+
+func (t *Target) comparableStack(f assess.Finding) bool {
+	stack := t.Device.Stack
+	if stack == nil {
+		return false
+	}
+	parts := f.Subject.Parts()
+	kind, name := parts[len(parts)-1].Kind, f.Subject.Key()
+	switch f.Rule {
+	case "stack.mad_disabled":
+		return members(t.Device) >= 2 && stack.Kind == swtele.StackIRF && stack.MAD != nil
+	case "stack.mad_status":
+		if stack.MAD == nil {
+			return false
 		}
-		return (!needSpeed || a.Speed.OK && b.Speed.OK) &&
-			(!needDuplex || a.Duplex != swtele.DuplexUnknown && b.Duplex != swtele.DuplexUnknown)
-	case "link.allowed_vlans":
-		return a.Switching != nil && b.Switching != nil && a.Switching.Allowed != nil && b.Switching.Allowed != nil
-	case "optics.link_loss":
-		return t.complete(peer, swtele.DimOptics) && singleLane(a.Optics) && singleLane(b.Optics) &&
-			a.Optics.Lanes[0].RxPower.Value.OK && b.Optics.Lanes[0].TxPower.Value.OK
-	default:
+		if kind == "member" {
+			return slices.ContainsFunc(stack.MAD.Members, func(m swtele.MADMember) bool { return strconv.Itoa(m.Member) == name && m.Status != "" })
+		}
+		return stack.MAD.Recovering || stack.MAD.Status != ""
+	}
+	if members(t.Device) < 2 {
+		return false
+	}
+	if kind == "interface" {
+		return slices.ContainsFunc(stack.Links, func(l swtele.StackLink) bool {
+			return swtele.InterfaceKey(l.Interface) == swtele.InterfaceKey(name) && (l.State == swtele.StateUp || l.State == swtele.StateDown)
+		})
+	}
+	up := 0
+	for _, l := range stack.Links {
+		if fmt.Sprintf("%d/%d", l.Member, l.Port) != name {
+			continue
+		}
+		if l.State == swtele.StateUp {
+			up++
+		} else if l.State != swtele.StateDown {
+			return false
+		}
+	}
+	return up > 0
+}
+
+func (t *Target) comparableAggregate(f assess.Finding) bool {
+	name := f.Subject.Key()
+	if f.Rule == "lag.single_member" || f.Rule == "lag.same_member" {
+		a := t.Device.Aggregate(name)
+		if a == nil || len(a.Members) == 0 {
+			return false
+		}
+		if f.Rule == "lag.single_member" {
+			return true
+		}
+		if members(t.Device) < 2 || t.Device.Stack.Kind != swtele.StackIRF || len(a.Members) < 2 {
+			return false
+		}
+		for _, m := range a.Members {
+			if !slices.ContainsFunc(t.Device.Stack.Members, func(s swtele.Member) bool { return strconv.Itoa(s.ID) == memberOf(m.Port) }) {
+				return false
+			}
+		}
 		return true
 	}
+	i := t.Device.Interfaces.Get(name)
+	a := t.Device.Aggregate(findingValue(f, "aggregate"))
+	if a == nil || i == nil || !i.Up() {
+		return false
+	}
+	return slices.ContainsFunc(a.Members, func(m swtele.AggMember) bool {
+		return swtele.InterfaceKey(m.Port) == i.Key() && (f.Rule != "lag.lacp_state" || a.Mode == swtele.AggLACP && m.Flags != "")
+	})
 }
 
 // A reset, a missing counter, and replaying the same sample all yield an
@@ -205,4 +375,31 @@ func (t *Target) comparableCounters(f assess.Finding) bool {
 		}
 		return i.Kind == swtele.KindPhysical
 	}
+}
+
+func (t *Target) comparableHealth(f assess.Finding) bool {
+	switch f.Rule {
+	case "health.cpu":
+		return slices.ContainsFunc(t.Device.System.CPU, func(c swtele.CPULoad) bool {
+			_, ok := c.Utilization()
+			return c.Unit.String() == f.Subject.Key() && ok
+		})
+	case "health.memory":
+		return slices.ContainsFunc(t.Device.System.Memory, func(m swtele.MemoryUsage) bool {
+			_, ok := m.UsedPercent()
+			return m.Unit.String() == f.Subject.Key() && ok
+		})
+	case "health.temperature":
+		return slices.ContainsFunc(t.Device.System.Sensors, func(s swtele.Sensor) bool {
+			return s.Unit.String()+" "+s.Name == f.Subject.Key() && s.Value.OK && (findingValue(f, "alarm") == "true" && s.Alarm.OK || findingValue(f, "alarm") != "true" && s.Warning.OK)
+		})
+	case "health.fan_power":
+		parts := f.Subject.Parts()
+		list := t.Device.System.Fans
+		if parts[len(parts)-1].Kind == "psu" {
+			list = t.Device.System.PSUs
+		}
+		return slices.ContainsFunc(list, func(c swtele.Component) bool { return c.ID == f.Subject.Key() && c.OK.OK })
+	}
+	return false
 }

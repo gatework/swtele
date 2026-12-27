@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/gatework/netops/iface"
+	"github.com/gatework/netops/v2/iface"
 )
 
 // Opt is a value a device may not report. The zero value is absent.

@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/gatework/netops/evidence"
-	nstore "github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/evidence"
+	nstore "github.com/gatework/netops/v2/store"
 
 	"github.com/gatework/swtele/ledger"
 )

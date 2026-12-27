@@ -5,12 +5,21 @@ import (
 	"context"
 	"io"
 	"maps"
+	"strconv"
 	"strings"
 
-	op "github.com/gatework/netops/operator"
-	"github.com/gatework/netops/operator/replay"
+	"github.com/gatework/netops/v2/term"
+
+	op "github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/operator/replay"
 	domain "github.com/gatework/swtele/internal/cli"
 )
+
+// HumanOnly reports direct operations unavailable to AI clients even
+// when a client may request a scoped supplemental collection.
+func HumanOnly(item op.Operation) bool {
+	return strings.HasPrefix(item.ID, "swtele.") && (item.Effect == "watch" || item.Effect == "collect" && item.ID != "swtele.refresh")
+}
 
 // Operations returns executable tasks for the suite's request-selected environment.
 func Operations() []op.Operation { return operations(scope{}) }
@@ -39,9 +48,12 @@ func operations(s scope) []op.Operation {
 	for i := range items {
 		declareResult(&items[i])
 		configure(s, &items[i])
+		items[i] = items[i].WithResultVersions(domain.ResultVersions(items[i].ID)...)
 	}
-	items = append(items, replay.Operations(items, "swtele", s.environment, s.bound)...)
-	items = append(items, modelOperation(s))
+	extra := append(replay.Operations(items, "swtele", s.environment, s.bound), modelOperation(s))
+	for _, item := range extra {
+		items = append(items, item.WithResultVersions(1))
+	}
 	if s.bound {
 		return managedAccess(items)
 	}
@@ -65,14 +77,14 @@ func configure(s scope, item *op.Operation) {
 	item.Invoke = func(ctx context.Context, in fields) (fields, error) {
 		for key := range in {
 			if _, exists := properties[key]; !exists {
-				return invalid(id), nil
+				return invalid(id, in), nil
 			}
 		}
 		args := maps.Clone(in)
 		call := invocation{scope: s}
 		defer func() { call.files.Close() }()
 		if err := call.prepare(ctx, id, args); err != nil {
-			return invalid(id), ctx.Err()
+			return invalid(id, in), ctx.Err()
 		}
 		doc, err := invoke(context.WithValue(ctx, invocationKey{}, &call), args)
 		if err != nil {
@@ -138,6 +150,12 @@ func fileField() fields {
 	return fields{"type": "string", "minLength": 1, "description": "当前环境 artifacts 目录内的相对路径", "pattern": filePattern}
 }
 
-func invalid(id string) fields {
-	return fields{"schema": "swtele." + id + ".error.v1", "status": "invalid", "result": nil, "evidence": []any{}, "issues": []any{fields{"code": "invalid_arguments"}}, "next_actions": []any{}}
+func invalid(id string, args fields) fields {
+	operation := "swtele." + id
+	var detail *bool
+	if value, ok := args["detail"].(bool); ok {
+		detail = &value
+	}
+	version := domain.ResultVersion(operation, detail, args["rule"] != nil)
+	return term.OperationDocument(operation, "", fields{"schema": operation + ".v" + strconv.Itoa(version), "status": "invalid", "result": nil, "evidence": []any{}, "issues": []any{fields{"code": "invalid_arguments"}}, "next_actions": []any{}})
 }

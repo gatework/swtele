@@ -8,13 +8,13 @@ import (
 	"testing"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	nsnap "github.com/gatework/netops/store/snapshot"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	nsnap "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
 )
@@ -90,8 +90,13 @@ func TestRuntimeReadAcquiresOnlyStaleDimensions(t *testing.T) {
 	// response. The live query returns the latter and still fails overall.
 	devs, fs, err = read(targets[1:], dims, cache.ModeLive)
 	if err == nil || len(devs) != 1 || len(devs[0].System.Memory) == 0 || len(fs) != 1 || fs[0].Failure == "" ||
-		!fs[0].Receipt.Dimensions[1].Status.Complete() || fs[0].Receipt.Dimensions[1].Source != cache.SourceCollected {
+		!fs[0].Receipt.Dimensions[1].Status.Complete() || fs[0].Receipt.Dimensions[1].Source != cache.SourceCollected ||
+		fs[0].Attempt == nil || !fs[0].Attempt.Dimensions[0].Status.Complete() || fs[0].Receipt.Dimensions[0].Status.Complete() {
 		t.Fatalf("lost current dimension on partial device: %d devices, %v, %v", len(devs), fs, err)
+	}
+	live, err := f.app.Live(t.Context(), []*swtele.Device{f.parent.Ledger.ByMgmt(targets[1].Mgmt)}, dims)
+	if err == nil || live == nil || live.Ledger.ByMgmt(targets[1].Mgmt) == nil || len(live.Ledger.ByMgmt(targets[1].Mgmt).System.Memory) == 0 || live.Ledger.ByMgmt(targets[1].Mgmt).Coverage.Complete(swtele.DimCPU) {
+		t.Fatalf("standalone live lost current memory or accepted failed CPU: %v", err)
 	}
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -272,5 +277,35 @@ func TestLiveVersionQueriesOnlyOneProbe(t *testing.T) {
 		if ds[0].RunningVersion() != "7.1 R1" || ds[0].Coverage.Status(swtele.DimVersion) != tc.status || ds[0].System.Uptime.OK != tc.status.Complete() || fs[0].Receipt.Dimensions[0].Source != cache.SourceCollected {
 			t.Fatalf("unexpected %s version evidence", tc.status)
 		}
+	}
+}
+
+type brokenPeerStore struct {
+	*nsnap.Fleet
+	err error
+}
+
+func (s brokenPeerStore) LoadCommands(ctx context.Context, host netip.Addr, commands []string) (capture.Capture, bool, error) {
+	if slices.Contains(commands, testPeerCommand) && !slices.Contains(commands, testRouteCommand) {
+		return capture.Capture{}, false, s.err
+	}
+	return s.Fleet.LoadCommands(ctx, host, commands)
+}
+
+func TestRuntimeOptionalCacheFailureReportsErrorAndKeepsRoutes(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	cause := errors.New("unreadable peer cache")
+	s := brokenPeerStore{Fleet: nsnap.NewFleet(t.TempDir(), f.c.inv.Inventory), err: cause}
+	f.c.snapshots = s
+	r := Resources{App: f.app, runtime: f.c}
+	id := f.c.inv.all[0]
+	c := capture.Capture{Host: id.Mgmt, Outputs: []capture.Output{{Command: testRouteCommand, Raw: testRouteBody, RecordedAt: time.Now().UTC().Add(-time.Minute)}}}
+	if err := s.MergeCommands(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	ds, fs, err := r.ReadRuntime(t.Context(), []device.Device{id}, []evidence.Dimension{swtele.DimForwarding}, cache.ModeOffline, time.Now, "ipv4")
+	if !errors.Is(err, cause) || len(ds) != 1 || !ds[0].Coverage.Complete(swtele.DimForwarding) || len(fs) != 1 || fs[0].Failure != failure.CodeStorage || len(f.dial.opened) != 0 {
+		t.Fatalf("route coverage: %d, freshness: %+v, err: %v", len(ds), fs, err)
 	}
 }

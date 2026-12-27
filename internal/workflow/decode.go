@@ -8,9 +8,9 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 )
@@ -110,7 +110,7 @@ func (a *App) decodeOne(ctx context.Context, src Source, cfg Configs, h netip.Ad
 func (a *App) decodeCapture(ctx context.Context, c capture.Capture, cfg Configs, parent *swtele.Device) decoded {
 	h := c.Host
 	r := decoded{host: h}
-	if c.Empty() {
+	if c.Empty() || ledger.CaptureConflict(c) {
 		r.err = ErrNoCaptures
 		return r
 	}

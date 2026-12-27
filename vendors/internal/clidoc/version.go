@@ -4,8 +4,8 @@ import (
 	"strings"
 
 	"github.com/gatework/net-connector/profiles"
-	"github.com/gatework/netops/facts"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/facts"
+	"github.com/gatework/netops/v2/failure"
 
 	"github.com/gatework/swtele"
 )

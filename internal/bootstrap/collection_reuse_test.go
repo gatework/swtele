@@ -7,9 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
@@ -67,7 +68,9 @@ func TestReusableCollectionRequiresCompletePinnedRuntimeAndConfiguration(t *test
 	if err := os.WriteFile(paths[0], []byte("corrupted"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	reuse(time.Minute, now, "")
+	if id, err := r.ReusableCollection(t.Context(), sel, time.Minute, now); id != "" || failure.Primary(err) != failure.CodeStorage {
+		t.Fatalf("corrupt proof triggered silent network fallback: id=%q err=%v", id, err)
+	}
 	if err := os.WriteFile(paths[0], original, 0600); err != nil {
 		t.Fatal(err)
 	}

@@ -13,11 +13,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cache"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/cache"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/internal/bootstrap"
@@ -88,16 +88,33 @@ type queryFreshness struct {
 }
 
 func (a *app) writeQuery(result any) error {
-	state, ok := result.(interface{ ResultStatus() string })
-	if !ok || state.ResultStatus() != "partial" {
-		return a.invocation.WriteResult(result, a.freshness)
+	if a.freshness == nil {
+		return a.writeQueryEvidence(result, nil)
 	}
+	return a.writeQueryEvidence(result, a.freshness)
+}
+
+func (a *app) writeQueryEvidence(result, evidence any) error {
+	state, ok := result.(interface{ ResultStatus() string })
+	if !ok || state.ResultStatus() != "partial" || a.batch != "" || a.freshness == nil || len(a.freshness.Devices) == 0 || len(a.freshness.Devices) > maxRefresh {
+		return a.invocation.WriteResult(result, evidence)
+	}
+	// Keep previews inside the observed scope. A historical query or an
+	// unknown scope must never suggest previewing today's entire inventory.
+	selectors := make([]string, 0, len(a.freshness.Devices))
+	for _, member := range a.freshness.Devices {
+		if !member.Device.Mgmt.IsValid() {
+			return a.invocation.WriteResult(result, evidence)
+		}
+		selectors = append(selectors, "ip="+member.Device.Mgmt.String())
+	}
+	slices.Sort(selectors)
 	// The shared outcome writer extracts follow-up actions from a wire document.
 	// Preserve the original precision of counters and durations.
 	details := map[string]any{}
-	args := map[string]any{}
-	if a.freshness != nil {
-		body, err := json.Marshal(a.freshness)
+	args := map[string]any{"select": slices.Compact(selectors)}
+	if evidence != nil {
+		body, err := json.Marshal(evidence)
 		if err != nil {
 			return err
 		}
@@ -106,9 +123,9 @@ func (a *app) writeQuery(result any) error {
 		if err = dec.Decode(&details); err != nil {
 			return err
 		}
-		if env := a.freshness.Environment; env != "" && a.env.boundEnvironment == nil {
-			args["environment"] = env
-		}
+	}
+	if a.freshness.Environment != "" && a.env.boundEnvironment == nil {
+		args["environment"] = a.freshness.Environment
 	}
 	details["next_action"] = map[string]any{"operation": "swtele.collect.preview", "arguments": args}
 	return a.invocation.WriteResult(result, details)
@@ -155,7 +172,7 @@ func (a *app) querySession(cmd *cobra.Command, args []string, withPrev bool, tar
 	v, err := s.openView(cmd, sel, sp, a.batch, withPrev, a.json, targets)
 	if err != nil {
 		if a.batch != "" && errors.Is(err, ledger.ErrNoBatch) {
-			return nil, fmt.Errorf("找不到台账批次 %q，请用 swtele ledger list 查看已有批次", a.batch)
+			return nil, fmt.Errorf("找不到台账批次 %q，请用 swtele ledger list 查看已有批次：%w", a.batch, err)
 		}
 		return nil, friendly(err)
 	}
@@ -178,6 +195,9 @@ func (a *app) querySession(cmd *cobra.Command, args []string, withPrev bool, tar
 	if cmd.Flags().Changed("exclude") || (!sel.flags.Empty() && (cmd.Name() == "locate" || cmd.Name() == "path" || cmd.Name() == "topology" || cmd.Name() == "access" || cmd.Name() == "map")) {
 		// Whole-ledger analyses (locate, path, topology) see the same scope.
 		s.scopeToSelected()
+	}
+	if s.runtime {
+		return s, nil
 	}
 	a.recordLedgerGaps(s, sp, len(gaps))
 	if a.json && (sp == nil || !sp.live) {
@@ -382,7 +402,7 @@ func runtimeFault(f cache.Freshness) bool {
 	if (f.Receipt != nil && f.Receipt.StorageFailure != "") || (f.Attempt != nil && f.Attempt.StorageFailure != "") {
 		return true
 	}
-	return slices.Contains([]failure.Code{failure.CodeCancelled, failure.CodeStorage, failure.CodeInternal, failure.CodeInvalid, failure.CodeProtocol}, f.Failure)
+	return slices.Contains([]failure.Code{failure.CodeCancelled, failure.CodeStorage, failure.CodeInternal, failure.CodeInvalid, failure.CodeDrifted, failure.CodeProtocol}, f.Failure)
 }
 
 func (a *app) runtimeMode(s *session, sp *refreshSpec, targets int) (cache.Mode, error) {
@@ -413,6 +433,13 @@ func (a *app) runtimeSession(cmd *cobra.Command, s *session, sel selection, sp *
 	if err != nil {
 		return nil, err
 	}
+	if err := a.readRuntimeTargets(cmd, s, sp, targets, mode, withPrev); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (a *app) readRuntimeTargets(cmd *cobra.Command, s *session, sp *refreshSpec, targets []device.Device, mode cache.Mode, withPrev bool) error {
 	ctx := cmd.Context()
 	if sp.routeFamily != "" && mode != cache.ModeOffline && !a.json && !a.quiet {
 		fmt.Fprintf(cmd.ErrOrStderr(), "正在检查 %d 台清单设备的路由和接口数据，%s。\n", len(targets), runtimeCollectionNote(mode))
@@ -433,7 +460,7 @@ func (a *app) runtimeSession(cmd *cobra.Command, s *session, sel selection, sp *
 			if a.json {
 				err = errors.Join(err, a.writeQuery(nil))
 			}
-			return nil, err
+			return err
 		}
 		a.readErr = err
 	}
@@ -445,7 +472,7 @@ func (a *app) runtimeSession(cmd *cobra.Command, s *session, sel selection, sp *
 		// current devices or evidence. A new environment has no baseline.
 		prev, err := a.runtimeBaseline(cmd, s, targets)
 		if err != nil && !errors.Is(err, ledger.ErrNoBatch) && !errors.Is(err, ledger.ErrRebuildRequired) {
-			return nil, err
+			return err
 		}
 		if prev != nil {
 			v = v.WithPrevious(prev)
@@ -454,7 +481,7 @@ func (a *app) runtimeSession(cmd *cobra.Command, s *session, sel selection, sp *
 	}
 	s.setView(v)
 	s.devs, s.runtime = s.v.Ledger.Devices(), true
-	return s, nil
+	return nil
 }
 
 func runtimeTopology(batch string, at time.Time, devs []*swtele.Device, inventory []device.Device) (*ledger.Ledger, *topology.Graph) {
@@ -506,7 +533,6 @@ func ledgerFreshness(s *session, selected []*swtele.Device, sp *refreshSpec) *qu
 			}
 			stored := workflow.StoredReceipt(d, source, s.r.App.QueryDimensions(d, dims))
 			*rec = stored
-			rec.Stored = source == cache.SourceStored
 			for _, dr := range rec.Dimensions {
 				if !dr.ObservedAt.IsZero() && (f.Oldest.IsZero() || dr.ObservedAt.Before(f.Oldest)) {
 					f.Oldest = dr.ObservedAt

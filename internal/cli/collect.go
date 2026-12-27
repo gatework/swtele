@@ -12,14 +12,15 @@ import (
 
 	"github.com/spf13/cobra"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/capture"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store/environment"
-	"github.com/gatework/netops/term"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/capture"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/operator/replay"
+	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
@@ -72,12 +73,21 @@ func (a *app) collectOnce(
 	}()
 	round := r.NewCollectionRound(syncErr, progress)
 	app := round.Workflow(&events)
+	if replay.IsRefresh(ctx, bootstrap.App) {
+		prepare := events.Prepare
+		events.Prepare = func(ctx context.Context, targets []device.Device) error {
+			if err := checkRefreshScope(selectors, len(targets), r.Inventory.Len()); err != nil {
+				return err
+			}
+			return prepare(ctx, targets)
+		}
+	}
 	cr, ir, err = app.Collect(ctx, selectors, cfg, events)
 	if errors.Is(err, bootstrap.ErrNoCredentials) {
-		err = invalid("缺少设备凭据：请在 ~/.gatework/.env 中设置 NC_DEVICE_USERNAME 与 NC_DEVICE_PASSWORD（或按平台的 NC_<平台>_USERNAME/PASSWORD）")
+		err = term.WithIssue(invalid("缺少设备凭据：请在 ~/.gatework/.env 中设置 NC_DEVICE_USERNAME 与 NC_DEVICE_PASSWORD（或按平台的 NC_<平台>_USERNAME/PASSWORD）：%w", err), term.Issue{Code: string(failure.CodeNoCreds)})
 	}
 	if errors.Is(err, workflow.ErrNoCollector) {
-		err = errors.New("未配置在线采集：请在 ~/.gatework/swtele.yml 中设置 inventory（设备清单），并在 ~/.gatework/.env 中提供 NC_DEVICE_USERNAME/NC_DEVICE_PASSWORD")
+		err = fmt.Errorf("未配置在线采集：请在 ~/.gatework/swtele.yml 中设置 inventory（设备清单），并在 ~/.gatework/.env 中提供 NC_DEVICE_USERNAME/NC_DEVICE_PASSWORD：%w", err)
 	}
 	if len(cr.Receipts) > 0 && events.Observe != nil {
 		collection.Finished = a.env.Now()
@@ -143,6 +153,15 @@ func (a *app) collectionProgress(cmd *cobra.Command) (workflow.CollectionEvents,
 	}
 }
 
+// Check the actual expansion against the publication parent before any
+// producer or device is contacted. Fleet operations belong to the operator.
+func checkRefreshScope(selection device.Selector, targets, inventory int) error {
+	if selection.Empty() || targets < 1 || targets > maxRefresh || (inventory > 1 && targets >= inventory) {
+		return ncli.WithIssue(ncli.ErrUsage, "select", "refresh_scope")
+	}
+	return nil
+}
+
 func (a *app) collectCmd() *cobra.Command {
 	var configs string
 	var maxAge time.Duration
@@ -154,6 +173,10 @@ func (a *app) collectCmd() *cobra.Command {
 			if err := ncli.ValidateCollection(true, maxAge); err != nil {
 				return err
 			}
+			scoped := replay.IsRefresh(cmd.Context(), bootstrap.App)
+			if scoped && (!nativeOnly || maxAge != 0 || dryRun) {
+				return operator.ErrDenied
+			}
 			sel, err := selectDevices(cmd, args)
 			if err != nil {
 				return err
@@ -163,7 +186,7 @@ func (a *app) collectCmd() *cobra.Command {
 				return err
 			}
 			var syncErr error
-			if !dryRun && r.Config.Netdisco != nil {
+			if !dryRun && r.Config.Netdisco != nil && !scoped {
 				syncErr, err = r.PrepareInventory(cmd.Context(), a.env.Now(), true)
 				if err != nil {
 					return err
@@ -186,9 +209,7 @@ func (a *app) collectCmd() *cobra.Command {
 					return err
 				}
 			}
-			events, finish := a.collectionProgress(cmd)
-			cr, ir, err := a.collectOnce(cmd.Context(), r, selectors, configs, events, syncErr)
-			return errors.Join(collectionDiagnostic(err), finish(ir.Manifest.Batch), a.writeCollection(cr, ir, r))
+			return a.runCollection(cmd, r, selectors, configs, syncErr)
 		},
 	}
 	cmd.Flags().BoolVar(&nativeOnly, "native-only", false, "只采集本模块设备，跳过 Fabric 和 Wireless 外部来源")
@@ -196,6 +217,15 @@ func (a *app) collectCmd() *cobra.Command {
 	ncli.CollectionFlags(cmd.Flags(), nil, &maxAge)
 	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
 	return cmd
+}
+
+func (a *app) runCollection(cmd *cobra.Command, r *bootstrap.Resources, selectors device.Selector, configs string, syncErr error) error {
+	events, finish := a.collectionProgress(cmd)
+	cr, ir, err := a.collectOnce(cmd.Context(), r, selectors, configs, events, syncErr)
+	if err != nil && ir.Manifest.Batch == "" && len(cr.Receipts) == 0 && errors.Is(err, ncli.ErrUsage) {
+		return errors.Join(err, finish(""))
+	}
+	return errors.Join(collectionDiagnostic(err), finish(ir.Manifest.Batch), a.writeCollection(cr, ir, r))
 }
 
 func (a *app) useRecentCollection(cmd *cobra.Command, r *bootstrap.Resources, sel device.Selector, age time.Duration) (bool, error) {

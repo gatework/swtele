@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 )
@@ -52,6 +52,13 @@ var measurements = map[Metric]measurement{
 	Temp:     {dimension: swtele.DimEnvironment, deviceGauge: func(d Device) swtele.Opt[float64] { return d.Temp }},
 }
 
+// Interrupted reports an explicit failure or partial observation, independent
+// of a timestamp carried by older evidence. An unrequested probe is neutral.
+func (m Metric) Interrupted(d Device) bool {
+	st := d.Coverage.Status(measurements[m].dimension)
+	return st == evidence.StatusFailed || st == evidence.StatusPartial
+}
+
 // Counter reports whether m is a cumulative counter.
 func (m Metric) Counter() bool { return measurements[m].counter != nil }
 
@@ -73,10 +80,11 @@ func ParseMetric(s string) (Metric, error) {
 // representation in JSON. A counter's first point and a reset have no delta.
 type Point struct {
 	swtele.CounterChange
-	Batch   string              `json:"batch"`
-	At      time.Time           `json:"at"`
-	Value   json.Number         `json:"value"`
-	PerHour swtele.Opt[float64] `json:"per_hour,omitzero"`
+	AfterGap bool                `json:"after_gap,omitempty"`
+	Batch    string              `json:"batch"`
+	At       time.Time           `json:"at"`
+	Value    json.Number         `json:"value"`
+	PerHour  swtele.Opt[float64] `json:"per_hour,omitzero"`
 }
 
 // Series is one device or port over the batches.
@@ -129,6 +137,9 @@ func (s Series) Sustained() bool {
 	}
 	for n := 1; n < len(s.Points); n++ {
 		p, q := s.Points[n-1], s.Points[n]
+		if q.AfterGap {
+			return false
+		}
 		switch {
 		case s.Metric.Counter():
 			if q.Delta.Or(0) == 0 {
@@ -168,6 +179,35 @@ func number(n json.Number) float64 {
 	return v
 }
 
+type timedSample struct {
+	batch, mgmt string
+	device      Device
+	at          time.Time
+}
+
+func (m Metric) samples(snaps []Snapshot, keep map[string]bool) []timedSample {
+	def := measurements[m]
+	var samples []timedSample
+	for _, s := range snaps {
+		for mgmt, d := range s.Devices {
+			at := d.Collected[def.dimension]
+			if m.Interrupted(d) && s.At.After(at) {
+				at = s.At
+			}
+			if at.IsZero() || keep != nil && !keep[mgmt] {
+				continue
+			}
+			samples = append(samples, timedSample{batch: s.Batch, mgmt: mgmt, device: d, at: at})
+		}
+	}
+	if len(snaps) > 1 {
+		// An imported batch can contain older observations. Preserve publication
+		// order only for ties, so replaying a sample keeps the original batch.
+		slices.SortStableFunc(samples, func(a, b timedSample) int { return a.at.Compare(b.at) })
+	}
+	return samples
+}
+
 // Trend builds the series of m from snapshots (oldest first) for the
 // devices in keep (by management address; nil keeps all) and, when port
 // is not "", that port only.
@@ -177,31 +217,22 @@ func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) b
 	if !ok {
 		return nil
 	}
-	type observation struct {
-		batch, mgmt string
-		device      Device
-		at          time.Time
-	}
-	var samples []observation
-	for _, s := range snaps {
-		for mgmt, d := range s.Devices {
-			at := d.Collected[def.dimension]
-			if at.IsZero() || keep != nil && !keep[mgmt] {
-				continue
-			}
-			samples = append(samples, observation{batch: s.Batch, mgmt: mgmt, device: d, at: at})
-		}
-	}
-	if len(snaps) > 1 {
-		// An imported batch can contain older observations. Preserve publication
-		// order only for ties, so replaying a sample keeps the original batch.
-		slices.SortStableFunc(samples, func(a, b observation) int { return a.at.Compare(b.at) })
-	}
-	for _, obs := range samples {
+	// A failed dimension interrupts an interval even when a device carried
+	// forward the previous value. Replays of a complete sample do not.
+	gaps := map[seriesKey]time.Time{}
+	for _, obs := range m.samples(snaps, keep) {
 		d, mgmt := obs.device, obs.mgmt
+		key := seriesKey{deviceKey: d.DeviceKey, mgmt: mgmt, id: cmp.Or(d.ID, mgmt)}
+		if !d.Coverage.Complete(def.dimension) {
+			if m.Interrupted(d) {
+				gaps[key] = obs.at
+			}
+			continue
+		}
 		sample := Point{Batch: obs.batch, At: obs.at}
+		gap := gaps[key]
 		if def.deviceGauge != nil {
-			addPoint(by, seriesKey{deviceKey: d.DeviceKey, mgmt: mgmt, id: cmp.Or(d.ID, mgmt)}, d.Name, m, sample, swtele.Opt[uint64]{}, def.deviceGauge(d))
+			addPoint(by, key, d.Name, m, sample, gap, swtele.Opt[uint64]{}, def.deviceGauge(d))
 			continue
 		}
 		for name, p := range d.Ports {
@@ -215,7 +246,8 @@ func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) b
 			} else {
 				gauge = def.portGauge(p)
 			}
-			addPoint(by, seriesKey{deviceKey: d.DeviceKey, mgmt: mgmt, port: name, id: cmp.Or(d.ID, mgmt)}, d.Name, m, sample, counter, gauge)
+			key.port = name
+			addPoint(by, key, d.Name, m, sample, gap, counter, gauge)
 		}
 	}
 	out := make([]Series, 0, len(by))
@@ -235,7 +267,7 @@ type observations struct {
 	last   swtele.Opt[uint64]
 }
 
-func addPoint(by map[seriesKey]*observations, key seriesKey, device string, metric Metric, p Point, counter swtele.Opt[uint64], gauge swtele.Opt[float64]) {
+func addPoint(by map[seriesKey]*observations, key seriesKey, device string, metric Metric, p Point, gap time.Time, counter swtele.Opt[uint64], gauge swtele.Opt[float64]) {
 	if !counter.OK && !gauge.OK {
 		return
 	}
@@ -248,7 +280,12 @@ func addPoint(by map[seriesKey]*observations, key seriesKey, device string, metr
 	}
 	var elapsed time.Duration
 	if n := len(h.series.Points); n > 0 {
-		elapsed = p.At.Sub(h.series.Points[n-1].At)
+		previous := h.series.Points[n-1].At
+		elapsed = p.At.Sub(previous)
+		if gap.After(previous) {
+			p.AfterGap = true
+			h.last = swtele.Opt[uint64]{}
+		}
 		if elapsed <= 0 {
 			return // This batch carries the same or an older observation.
 		}

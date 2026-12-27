@@ -8,15 +8,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	op "github.com/gatework/netops/operator"
-	"github.com/gatework/netops/operator/replay"
-	"github.com/gatework/netops/operator/replay/replaytest"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	op "github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/operator/replay"
+	"github.com/gatework/netops/v2/operator/replay/replaytest"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 const interfaceBody = `Ethernet1/1 is up
@@ -29,6 +29,9 @@ Ethernet1/2 is down (XCVR not inserted)
 admin state is up, Dedicated Interface
 `
 
+const resourceBody = "CPU states : 4.0% user, 6.0% kernel, 90.0% idle\nMemory usage: 100K total, 40K used, 60K free\n"
+const versionBody = "Device name: PRIVATE_VALUE\nNXOS: version 10.4(1)\nKernel uptime is 0 day(s), 2 hour(s), 1 minute(s), 3 second(s)\n"
+
 func TestModelTables(t *testing.T) {
 	for _, tc := range []struct {
 		table, command, raw string
@@ -38,9 +41,15 @@ func TestModelTables(t *testing.T) {
 		{"aggregates", "show port-channel summary", "Group Port- Type Protocol Member Ports\n101 Po101(SU) Eth LACP Eth1/1(P) Eth1/2(D)\n", `"selected":1`},
 		{"mac", "show mac address-table", "* 171 0200.0000.0072 dynamic 0 F F Eth1/7\n", `"vlan":171`},
 		{"arp", "show ip arp vrf all", "Address Age MAC Address Interface Flags\n192.0.2.1 0.462022 5254.b1dd.ba99 Vlan2 +\n", `"incomplete":false`},
+		{"system", "show version", versionBody, `"uptime_seconds":7263`},
+		{"resources", "show system resources", resourceBody, `"cpu_percent":10`},
+		{"optics", "show interface transceiver details", "Ethernet1/1\n transceiver is present\n serial number is PRIVATE_VALUE\n Temperature 28 C\n Rx Power -12 dBm\n", `"rx_dbm":-12`},
+		{"neighbors", "show lldp neighbors detail", "Chassis id: 0200.0000.0020\nSystem Name: PRIVATE_VALUE\nPort id: Eth1/2\nLocal Port id: Eth1/1\n", `"discovery_protocol":"lldp"`},
+		{"routes", "show ip route vrf all", "IP Route Table for VRF \"PRIVATE_VALUE\"\n198.51.100.0/24, ubest/mbest: 1/0\n    *via 192.0.2.1, Eth1/1, [110/40], 19h00m, ospf-7, intra\n", `"prefix":"198.51.100.0/24"`},
+		{"routing_peers", "show ip ospf neighbors vrf all", "OSPF Process ID 10 VRF PRIVATE_VALUE\nTotal number of neighbors: 1\n192.0.2.1 1 2-WAY/DROTHER 1d10h 198.51.100.2 Eth1/1\n", `"established":true`},
 	} {
 		t.Run(tc.table, func(t *testing.T) {
-			req := modelRequest(t, tc.table, evidence.Dimension(tc.table), tc.command, tc.raw)
+			req := modelRequest(t, tc.table, modelDimensions(tc.table)[0], tc.command, tc.raw)
 			page, err := decodeModel(t.Context(), req)
 			if err != nil || len(page.Gaps) != 0 || len(page.Rows) == 0 {
 				t.Fatalf("page=%+v err=%v", page, err)
@@ -185,5 +194,117 @@ func TestModelForwardingDecoders(t *testing.T) {
 			}
 			assertPublicRows(t, req, page, `"mac":"02:00:00:00:00:72"`)
 		})
+	}
+}
+
+func TestModelConflictNeverSupportsRows(t *testing.T) {
+	t.Parallel()
+	for _, where := range []string{"receipt", "dimension", "command", "capture", "rejected"} {
+		req := defaultRequest(t)
+		switch where {
+		case "receipt":
+			req.Member.Receipt.Identity = cache.IdentityMismatch
+		case "dimension":
+			req.Member.Receipt.Dimensions[0].Identity = cache.IdentityMismatch
+		case "command":
+			req.Member.Receipt.Dimensions[1].Commands[0].Identity = cache.IdentityMismatch
+		case "capture":
+			req.Member.Capture.Outputs[1].Identity = evidence.IdentityMismatch
+		case "rejected":
+			req = modelRequest(t, "interfaces", "interfaces", "show interface", "% Invalid input detected at '^' marker.\n")
+		}
+		page, err := decodeModel(t.Context(), req)
+		if err != nil || len(page.Gaps) == 0 || len(page.Evidence) != 0 || page.Total != 0 || len(page.Rows) != 0 {
+			t.Errorf("%s: %+v, %v", where, page, err)
+		}
+	}
+}
+
+func TestModelScopeSeparation(t *testing.T) {
+	t.Parallel()
+	const entry = "192.0.2.1 0.462022 5254.b1dd.ba99 Vlan2 +\n"
+	req := modelRequest(t, "arp", "arp", "show ip arp vrf all", "IP ARP Table for context PRIVATE_VALUE\n"+entry+"IP ARP Table for context blue\n"+entry)
+	page, err := decodeModel(t.Context(), req)
+	if err != nil || len(page.Rows) != 2 || len(page.Gaps) != 0 || page.Rows[0].ScopeID == page.Rows[1].ScopeID || !page.Rows[0].ScopeID.Valid() {
+		t.Fatalf("lost scope: %+v %v", page, err)
+	}
+	assertPublicRows(t, req, page, `"scope_id"`)
+	req.Limit = 1
+	req.Offset = 1
+	next, err := decodeModel(t.Context(), req)
+	if err != nil || len(next.Rows) != 1 || next.Rows[0].ScopeID != page.Rows[1].ScopeID {
+		t.Fatalf("unstable paged scope: %+v %v", next, err)
+	}
+}
+
+func TestModelJointProbe(t *testing.T) {
+	t.Parallel()
+	req := modelRequest(t, "resources", "cpu", "show system resources", resourceBody)
+	page, err := decodeModel(t.Context(), req)
+	if err != nil || len(page.Rows) != 1 || page.Rows[0].Memory != nil {
+		t.Fatalf("unattested memory: %+v %v", page, err)
+	}
+	r := &req.Member.Receipt
+	m := r.Dimensions[1]
+	m.Dimension = "memory"
+	r.Dimensions = append(r.Dimensions, m)
+	page, err = decodeModel(t.Context(), req)
+	if err != nil || len(page.Rows) != 2 || len(page.Gaps) > 0 {
+		t.Fatalf("missing resource: %+v %v", page, err)
+	}
+	assertPublicRows(t, req, page, `"memory_percent":40`)
+	r.Dimensions[2].Status = evidence.StatusFailed
+	page, err = decodeModel(t.Context(), req)
+	if err != nil || len(page.Rows) != 1 || page.Rows[0].CPU == nil || !slices.Contains(page.Gaps, "table_partial") {
+		t.Fatalf("failed dimension: %+v %v", page, err)
+	}
+}
+
+func TestModelDynamicReads(t *testing.T) {
+	t.Parallel()
+	const lacp = " member 1: ethernet0/1\n status: active\n"
+	const route = "Routing Table: PRIVATE_VALUE\nGateway of last resort is not set\nC 192.0.2.0/24 is directly connected, Gi1/0/1\n"
+	for _, tc := range []struct {
+		platform, table, cmd, body, want string
+	}{
+		{"hillstone", "aggregates", "show lacp aggregate1", lacp, `"selected":1`},
+		{"hillstone", "aggregates", "show lacp aggregate", lacp, ""},
+		{"hillstone", "aggregates", "show lacp aggregate1_EXTRA", lacp, ""},
+		{"cisco_ios", "routes", "show ip route vrf PRIVATE_VALUE", route, `"route_source":"rib"`},
+		{"cisco_ios", "routes", "show ip route vrf PRIVATE_VALUE extra", route, ""},
+		{"cisco_ios", "routes", "show ip route vrf PRIVATE_VALUE|extra", route, ""},
+		{"cisco_ios", "routes", "show ip route 192.0.2.1", route, ""},
+	} {
+		req := vendorRequest(t, tc.platform, tc.table, modelDimensions(tc.table)[0], tc.cmd, tc.body)
+		page, err := decodeModel(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == "" {
+			if len(page.Gaps) == 0 || page.Total != 0 || len(page.Evidence) != 0 {
+				t.Errorf("unexpected command %q: %+v", tc.cmd, page)
+			}
+		} else {
+			if page.Total != 1 || len(page.Gaps) != 0 {
+				t.Errorf("expected command %q: %+v", tc.cmd, page)
+			}
+			assertPublicRows(t, req, page, tc.want)
+		}
+	}
+}
+
+func TestModelVersionAllowlist(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"10.4(1)", "10.4-PRIVATE_VALUE"} {
+		req := modelRequest(t, "system", "system", "show version", strings.Replace(versionBody, "10.4(1)", version, 1))
+		r := &req.Member.Receipt
+		d := r.Dimensions[1]
+		d.Dimension = "version"
+		r.Dimensions = append(r.Dimensions, d)
+		page, err := decodeModel(t.Context(), req)
+		if err != nil || len(page.Rows) != 1 || (page.Rows[0].Version != "") != (version == "10.4(1)") {
+			t.Fatalf("bad release token: %+v %v", page, err)
+		}
+		assertPublicRows(t, req, page, `"uptime_seconds":7263`)
 	}
 }

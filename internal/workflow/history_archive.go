@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/delta"
 	"github.com/gatework/swtele/history"
@@ -15,7 +15,7 @@ import (
 	"github.com/gatework/swtele/metrics"
 )
 
-func archiveAssess(ctx context.Context, v *View, policy assess.Policy) ([]history.Risk, error) {
+func archiveAssess(ctx context.Context, v *View, policy assess.Policy, opts AssessmentOptions) ([]history.Risk, error) {
 	m := v.Manifest
 	failed := m.Failed
 	if m.Refreshed != nil {
@@ -50,7 +50,7 @@ func archiveAssess(ctx context.Context, v *View, policy assess.Policy) ([]histor
 		}
 	}
 	selected := v.ForDevices(actual, nil)
-	assessments, err := selected.Assess(ctx, policy, nil)
+	assessments, err := selected.AssessWith(ctx, policy, nil, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func roundCoverage(d *swtele.Device, round ledger.Round) evidence.Coverage {
 }
 
 // ProjectArchive binds the assessments and differences to their actual comparison batch.
-func ProjectArchive(ctx context.Context, v *View, previous *View, policy assess.Policy, source string, snap metrics.Snapshot) (history.Projection, error) {
+func ProjectArchive(ctx context.Context, v *View, previous *View, policy assess.Policy, source string, snap metrics.Snapshot, opts AssessmentOptions) (history.Projection, error) {
 	p := history.Projection{Manifest: v.Manifest, Ledger: v.Ledger, Snapshot: snap, PolicySource: source}
 	b, err := json.Marshal(policy)
 	if len(v.Manifest.AssessPolicy) > 0 {
@@ -86,12 +86,16 @@ func ProjectArchive(ctx context.Context, v *View, previous *View, policy assess.
 	if err != nil {
 		return p, fmt.Errorf("workflow: encode archive policy: %w", err)
 	}
+	if v.Manifest.LifecyclePolicy != nil {
+		b = append(append(append([]byte(nil), b...), 0), v.Manifest.LifecyclePolicy...)
+	}
 	p.Policy = string(evidence.DigestOf(b))
 	if previous != nil {
 		p.Previous = previous.Ledger.Batch
 		v = v.WithPrevious(previous)
-		p.Changes = delta.Compare(delta.Batch{Ledger: previous.Ledger, Manifest: previous.Manifest}, delta.Batch{Ledger: v.Ledger, Manifest: v.Manifest}, nil, nil).Changes
+		comparison := delta.Compare(delta.Batch{Ledger: previous.Ledger, Manifest: previous.Manifest}, delta.Batch{Ledger: v.Ledger, Manifest: v.Manifest}, nil, nil)
+		p.Changes, p.Gaps = comparison.Changes, comparison.Gaps
 	}
-	p.Risks, err = archiveAssess(ctx, v, policy)
+	p.Risks, err = archiveAssess(ctx, v, policy, opts)
 	return p, err
 }

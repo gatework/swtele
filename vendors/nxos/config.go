@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/gatework/net-connector/profiles"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/parse"
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/parse"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -24,7 +24,7 @@ func Overlay(ctx context.Context, dev *swtele.Device, text string, at time.Time)
 		return fmt.Errorf("nxos: config: %w", err)
 	}
 	c := &swtele.DeviceConfig{At: at.UTC(), Source: "backup", Ports: map[string]*swtele.PortConfig{}}
-	for _, n := range doc.Root().Children {
+	for n := range doc.Root().Children() {
 		globalLine(c, n, "")
 	}
 	dev.Config = c
@@ -33,7 +33,7 @@ func Overlay(ctx context.Context, dev *swtele.Device, text string, at time.Time)
 }
 
 func globalLine(c *swtele.DeviceConfig, n *parse.Node, vrf string) {
-	f := strings.Fields(n.Text)
+	f := strings.Fields(n.Text())
 	if len(f) == 0 {
 		return
 	}
@@ -50,14 +50,14 @@ func globalLine(c *swtele.DeviceConfig, n *parse.Node, vrf string) {
 		c.STPMode = f[2]
 	case f[0] == "spanning-tree" && len(f) >= 5 && f[1] == "vlan" && f[3] == "priority":
 		c.STPPriority = clidoc.Int(f[4])
-	case n.Text == "spanning-tree port type edge bpduguard default":
+	case n.Text() == "spanning-tree port type edge bpduguard default":
 		c.BPDUProtection = swtele.Some(true)
-	case n.Text == "feature lldp":
+	case n.Text() == "feature lldp":
 		c.LLDP = swtele.Some(true)
 	case len(f) == 3 && f[0] == "vpc" && f[1] == "domain":
 		c.VPCDomain = f[2]
 	case len(f) == 3 && f[0] == "vrf" && f[1] == "context":
-		for _, ch := range n.Children {
+		for ch := range n.Children() {
 			globalLine(c, ch, f[2])
 		}
 	case len(f) >= 4 && f[0] == "ip" && f[1] == "route":
@@ -74,7 +74,7 @@ func vlans(c *swtele.DeviceConfig, list string, n *parse.Node) {
 	}
 	name := ""
 	for _, ch := range n.ChildrenWithPrefix("name") {
-		name = strings.TrimSpace(strings.TrimPrefix(ch.Text, "name"))
+		name = strings.TrimSpace(strings.TrimPrefix(ch.Text(), "name"))
 	}
 	for r := range s.All() {
 		for id := r.Min; id <= r.Max && id-r.Min < 4096; id++ {
@@ -89,19 +89,19 @@ func portConfig(_ string, n *parse.Node) *swtele.PortConfig {
 	// omits it, so only an explicit line is known.
 	p := &swtele.PortConfig{}
 	allowed := set.New[int](set.Range[int]{Min: 1, Max: 4094})
-	for _, ch := range n.Children {
-		f := strings.Fields(ch.Text)
+	for ch := range n.Children() {
+		f := strings.Fields(ch.Text())
 		switch {
 		case len(f) == 0:
 		case f[0] == "description":
-			p.Desc = strings.TrimSpace(strings.TrimPrefix(ch.Text, "description"))
-		case ch.Text == "shutdown":
+			p.Desc = strings.TrimSpace(strings.TrimPrefix(ch.Text(), "description"))
+		case ch.Text() == "shutdown":
 			p.Shutdown = swtele.Some(true)
-		case ch.Text == "no shutdown":
+		case ch.Text() == "no shutdown":
 			p.Shutdown = swtele.Some(false)
-		case ch.Text == "no switchport":
+		case ch.Text() == "no switchport":
 			p.Mode = swtele.ModeRouted
-		case ch.Text == "switchport" && p.Mode == swtele.ModeUnknown:
+		case ch.Text() == "switchport" && p.Mode == swtele.ModeUnknown:
 			p.Mode = swtele.ModeAccess
 		case len(f) == 3 && f[0] == "switchport" && f[1] == "mode":
 			p.Mode = swtele.PortMode(f[2])
@@ -122,9 +122,9 @@ func portConfig(_ string, n *parse.Node) *swtele.PortConfig {
 			}
 		case len(f) == 2 && f[0] == "mtu":
 			p.MTU = clidoc.Int(f[1])
-		case strings.HasPrefix(ch.Text, "spanning-tree port type edge"):
+		case strings.HasPrefix(ch.Text(), "spanning-tree port type edge"):
 			p.Edge = swtele.Some(true)
-		case ch.Text == "spanning-tree bpduguard enable":
+		case ch.Text() == "spanning-tree bpduguard enable":
 			p.BPDUProtection = swtele.Some(true)
 		case len(f) == 2 && f[0] == "vpc":
 			p.VPC = f[1]

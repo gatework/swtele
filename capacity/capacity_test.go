@@ -5,7 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/capacity"
@@ -48,5 +49,27 @@ func TestDevice(t *testing.T) {
 	}
 	if len(s.Hot) != 1 || s.Hot[0].Percent != 90 {
 		t.Errorf("hot %+v", s.Hot)
+	}
+}
+
+func TestDeviceRejectsUnmeasuredIdleAndHotPorts(t *testing.T) {
+	t.Parallel()
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, time.Unix(1, 0))
+	down, up := d.Interfaces.Ensure("GE1/0/1"), d.Interfaces.Ensure("GE1/0/2")
+	down.Kind, down.Admin, down.Oper = swtele.KindPhysical, swtele.StateUp, swtele.StateDown
+	down.Flap.Since = swtele.Some(40 * 24 * time.Hour)
+	up.Kind, up.Admin, up.Oper = swtele.KindPhysical, swtele.StateUp, swtele.StateUp
+	up.Speed, up.Rates.InBps = swtele.Some[uint64](1e9), swtele.Some(9e8)
+	if got := capacity.Device(d, capacity.Options{IdleDays: 1 << 30}); len(got.Idle) != 0 {
+		t.Fatal("large idle window overflowed")
+	}
+	d.Observe(swtele.DimFlap, evidence.StatusFailed)
+	d.Observe(swtele.DimRates, evidence.StatusPartial)
+	if got := capacity.Device(d, capacity.Options{}); len(got.Idle) != 0 || len(got.Hot) != 0 || got.Spare != 1 {
+		t.Fatalf("retained values from incomplete observations: %+v", got)
+	}
+	d.Observe(swtele.DimAggregates, evidence.StatusFailed)
+	if got := capacity.Device(d, capacity.Options{}); got.Spare != 0 {
+		t.Fatalf("unknown aggregate membership claimed as spare: %+v", got)
 	}
 }

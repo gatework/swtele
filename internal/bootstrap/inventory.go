@@ -11,10 +11,10 @@ import (
 	"time"
 
 	ncv "github.com/gatework/net-connector/vendors"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/secret"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/secret"
 	store "github.com/gatework/swtele/adapter/catalog"
 	"github.com/gatework/swtele/adapter/sqlite"
 )
@@ -171,13 +171,20 @@ func CacheMembers(ctx context.Context, env nboot.Env, opts Settings) (*nboot.Env
 	if err != nil || profile == nil {
 		return profile, nil, err
 	}
-	r := Resources{Config: cfg, Environment: profile, Data: dataDirectory(env, cfg, profile, filepath.Dir(document.Path))}
+	r := Resources{boot: env, settings: opts, Config: cfg, Environment: profile, Data: dataDirectory(env, cfg, profile, filepath.Dir(document.Path))}
+	r.databaseRoot, err = r.resolveDatabase(ctx)
+	if err != nil {
+		return profile, nil, err
+	}
 	inv, err := r.effectiveInventory(ctx, profile.Inventory)
 	return profile, inv, err
 }
 
 // PrepareWatch refreshes the effective inventory before freezing one scheduled collection.
 func (r *Resources) PrepareWatch(ctx context.Context, now time.Time) (syncErr, loadErr error) {
+	if r.credentials != nil {
+		r.credentials = r.roundCredentials(ctx)
+	}
 	return r.PrepareInventory(ctx, now, false)
 }
 

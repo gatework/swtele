@@ -5,7 +5,7 @@ import (
 	"regexp"
 	"strings"
 
-	ncli "github.com/gatework/netops/cli"
+	ncli "github.com/gatework/netops/v2/cli"
 )
 
 // usageErrors translates cobra's and pflag's usage errors, which are

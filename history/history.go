@@ -7,9 +7,9 @@ import (
 
 	"time"
 
-	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/v2/assess"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/delta"
@@ -67,6 +67,14 @@ type Change struct {
 	At       time.Time `json:"at"`
 }
 
+// ComparisonGap keeps the comparison pair and the side missing evidence.
+type ComparisonGap struct {
+	Batch    string    `json:"batch"`
+	Previous string    `json:"previous"`
+	At       time.Time `json:"at"`
+	Gap      delta.Gap `json:"not_comparable"`
+}
+
 // Risk records the rule outcomes and findings under one policy.
 type Risk struct {
 	DeviceID     string            `json:"device_id,omitempty"`
@@ -87,6 +95,7 @@ type Projection struct {
 	Ledger       *ledger.Ledger
 	Snapshot     metrics.Snapshot
 	Changes      []delta.Change
+	Gaps         []delta.Gap
 	Previous     string
 	Risks        []Risk
 	Policy       string
@@ -101,6 +110,7 @@ type PruneResult struct {
 	Details              int64 `json:"detail_batches"`
 	Samples              int64 `json:"samples"`
 	Daily                int64 `json:"daily"`
+	Gaps                 int64 `json:"comparison_gaps"`
 	Changes              int64 `json:"changes"`
 	Risks                int64 `json:"risks"`
 	Endpoints            int64 `json:"endpoints"`
@@ -109,6 +119,7 @@ type PruneResult struct {
 // DailyMetric summarizes one UTC day of actual observations. Counter growth
 // includes only positive intervals and reset observations start a new baseline.
 type DailyMetric struct {
+	Interrupted    bool           `json:"interrupted,omitempty"`
 	DeviceKey      string         `json:"device_key,omitempty"`
 	DeviceID       string         `json:"device_id"`
 	Intervals      int            `json:"intervals,omitempty"`

@@ -3,24 +3,17 @@ package query
 import (
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/topology"
 )
 
-type observationWindow struct{ first, last time.Time }
+type observationWindow topology.Window
 
 func (w observationWindow) add(skew time.Duration, at time.Time) (observationWindow, bool) {
-	if at.IsZero() {
-		return w, false
-	}
-	if w.first.IsZero() || at.Before(w.first) {
-		w.first = at
-	}
-	if w.last.IsZero() || at.After(w.last) {
-		w.last = at
-	}
-	return w, skew <= 0 || w.last.Sub(w.first) <= skew
+	next, ok := topology.Window(w).Add(at, skew)
+	return observationWindow(next), ok
 }
 
 // evidence adds the data used for a join. If correlation is disabled,

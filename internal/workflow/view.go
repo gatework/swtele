@@ -4,10 +4,12 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/lifecycle"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/lifecycle"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/check"
 	"github.com/gatework/swtele/ledger"
@@ -72,13 +74,37 @@ func (v *View) Sightings(o locate.Options) []locate.Sighting {
 func (v *View) Lifecycle(p lifecycle.Policy, devs []*swtele.Device) map[*swtele.Device]lifecycle.Verdict {
 	out := make(map[*swtele.Device]lifecycle.Verdict, len(devs))
 	for _, d := range devs {
-		id := d.Identity.Clone()
-		id.Name = d.Name()
-		id.Version = d.RunningVersion()
-		id.Model = cmp.Or(d.System.Model, id.Model)
-		out[d] = p.Evaluate(id, v.Ledger.At)
+		out[d] = v.verdict(p, d)
 	}
 	return out
+}
+
+// LifecycleLabels returns display labels for the lifecycle verdicts.
+func LifecycleLabels() map[lifecycle.Status]string {
+	return map[lifecycle.Status]string{
+		lifecycle.StatusBlocked: "运行禁用版本", lifecycle.StatusEndOfSupport: "软件已停止支持",
+		lifecycle.StatusBelowMinimum: "版本低于最低要求", lifecycle.StatusEndOfSupportSoon: "软件即将停止支持",
+		lifecycle.StatusNotTarget: "版本不是标准版本", lifecycle.StatusEndOfSale: "已停售",
+		lifecycle.StatusUnknown: "版本未知", lifecycle.StatusUnmanaged: "无适用的版本规则", lifecycle.StatusCompliant: "合规",
+	}
+}
+
+var lifecycleText = LifecycleLabels()
+
+// lifecycleFinding renders a verdict as a finding about the device.
+func lifecycleFinding(v lifecycle.Verdict) assess.Finding {
+	f := v.Finding()
+	f.Fields = append(f.Fields, evidence.Field{Key: "mgmt", Value: v.Device.Mgmt.String()})
+	f.Subject = assess.NewSubject("device", v.Device.Name)
+	f.Title = lifecycleText[v.Status]
+	f.Detail = fmt.Sprintf("当前 %s", cmp.Or(v.Version, "-"))
+	if v.Target != "" {
+		f.Detail += "，标准版本 " + v.Target
+	}
+	if v.Rule != "" {
+		f.Detail += "（规则 " + v.Rule + "）"
+	}
+	return f
 }
 
 // Trace returns the layer-2 path between two endpoints.
@@ -101,13 +127,21 @@ type DeviceAssessment struct {
 // Assess runs the risk catalog under policy over every device matching
 // keep (nil keeps all).
 func (v *View) Assess(ctx context.Context, policy assess.Policy, keep func(*swtele.Device) bool) ([]DeviceAssessment, error) {
-	cat, err := check.Catalog()
+	return v.AssessWith(ctx, policy, keep, AssessmentOptions{})
+}
+
+// AssessmentOptions configures lifecycle checks and safe logging of rule failures.
+type AssessmentOptions struct {
+	Lifecycle *lifecycle.Policy
+	Logger    *slog.Logger
+}
+
+// AssessWith uses the batch's frozen policies in preference to current settings.
+// A non-nil empty lifecycle policy explicitly disables lifecycle assessments.
+func (v *View) AssessWith(ctx context.Context, policy assess.Policy, keep func(*swtele.Device) bool, opts AssessmentOptions) ([]DeviceAssessment, error) {
+	eng, err := v.assessmentEngine(policy, &opts)
 	if err != nil {
-		return nil, fmt.Errorf("workflow: %w", err)
-	}
-	eng, err := assess.NewEngine(cat, policy, assess.Options{})
-	if err != nil {
-		return nil, fmt.Errorf("workflow: %w", err)
+		return nil, err
 	}
 	current := observations(v)
 	previous := observations(v.previous)
@@ -116,7 +150,7 @@ func (v *View) Assess(ctx context.Context, policy assess.Policy, keep func(*swte
 		if keep != nil && !keep(d) || current.unavailable[d.Identity.Mgmt.String()] {
 			continue
 		}
-		t := &check.Target{Ledger: v.Ledger, Graph: v.Graph, Device: d, Selected: keep, Observed: current.complete}
+		t := &check.Target{Ledger: v.Ledger, Graph: v.Graph, Device: d, Selected: keep, Observed: current.complete, MaxSkew: v.Manifest.ObservationSkew}
 		if v.Prev != nil && !previous.unavailable[d.Identity.Mgmt.String()] {
 			prior := v.Prev.ByMgmt(d.Identity.Mgmt)
 			if prior.SameObservation(d.Identity) {
@@ -132,10 +166,70 @@ func (v *View) Assess(ctx context.Context, policy assess.Policy, keep func(*swte
 		if err != nil {
 			return nil, fmt.Errorf("workflow: assess %s: %w", d.Name(), err)
 		}
-		out = append(out, DeviceAssessment{Target: t, Assessment: a})
+		da := DeviceAssessment{Target: t, Assessment: a}
+		if opts.Lifecycle != nil {
+			verdict := v.verdict(*opts.Lifecycle, d)
+			da.Lifecycle = verdict.Status
+			if !verdict.Compliant() {
+				f := lifecycleFinding(verdict)
+				da.Assessment.Findings = append(da.Assessment.Findings, f)
+				da.Assessment.Counts[f.Severity]++
+			}
+		}
+		out = append(out, da)
 	}
 	slices.SortFunc(out, func(a, b DeviceAssessment) int {
 		return cmp.Or(cmp.Compare(b.Assessment.Highest(), a.Assessment.Highest()), cmp.Compare(len(b.Assessment.Findings), len(a.Assessment.Findings)))
 	})
 	return out, nil
+}
+
+// LifecyclePolicy resolves the published policy, including an explicit
+// decision to disable lifecycle evaluation. Transient views use fallback.
+func (v *View) LifecyclePolicy(fallback *lifecycle.Policy) (*lifecycle.Policy, error) {
+	raw := v.Manifest.LifecyclePolicy
+	var policy *lifecycle.Policy
+	switch {
+	case raw == nil:
+		policy = fallback
+	case len(raw) > 0:
+		p, err := lifecycle.Decode(raw)
+		if err != nil {
+			return nil, fmt.Errorf("workflow: decode batch lifecycle policy: %w", err)
+		}
+		policy = &p
+	}
+	return policy, nil
+}
+
+func (v *View) verdict(p lifecycle.Policy, d *swtele.Device) lifecycle.Verdict {
+	id := d.Identity.Clone()
+	id.Name = d.Name()
+	id.Version = d.RunningVersion()
+	id.Model = cmp.Or(d.System.Model, id.Model)
+	return p.Evaluate(id, v.Ledger.At)
+}
+
+func (v *View) assessmentEngine(policy assess.Policy, opts *AssessmentOptions) (*assess.Engine[*check.Target], error) {
+	if raw := v.Manifest.AssessPolicy; len(raw) > 0 {
+		p, err := assess.DecodePolicy(raw)
+		if err != nil {
+			return nil, fmt.Errorf("workflow: decode batch assessment policy: %w", err)
+		}
+		policy = p
+	}
+	lp, err := v.LifecyclePolicy(opts.Lifecycle)
+	if err != nil {
+		return nil, err
+	}
+	opts.Lifecycle = lp
+	cat, err := check.Catalog()
+	if err != nil {
+		return nil, fmt.Errorf("workflow: %w", err)
+	}
+	eng, err := assess.NewEngine(cat, policy, assess.Options{Logger: opts.Logger})
+	if err != nil {
+		return nil, fmt.Errorf("workflow: %w", err)
+	}
+	return eng, nil
 }

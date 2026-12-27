@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/v2/assess"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/topology"
@@ -44,7 +44,7 @@ func recentFlap(in assess.Input[*Target]) []assess.Finding {
 		if r := t.Graph.Role(t.Device, i.Name); !edge && r != topology.RoleInfra && r != topology.RoleStack {
 			continue
 		}
-		if since, ok := i.Flap.Since.Get(); ok && since < window {
+		if since, ok := i.Flap.Since.Get(); ok && since >= 0 && since < window {
 			out = append(out, finding(t, portSubject(t.Device, i.Name), "端口近期抖动",
 				fmt.Sprintf("最近一次 up/down 发生在 %s 前，当前状态 %s", since.Round(time.Minute), i.Oper), field("since", since.Round(time.Second))))
 		}
@@ -120,10 +120,7 @@ func cpu(in assess.Input[*Target]) []assess.Finding {
 	limit := in.Params.Number("percent")
 	var out []assess.Finding
 	for _, c := range t.Device.System.CPU {
-		v, ok := c.Min5.Get()
-		if !ok {
-			v, ok = c.Now.Get()
-		}
+		v, ok := c.Utilization()
 		if ok && v >= limit {
 			out = append(out, finding(t, deviceSubject(t.Device).Child("cpu", c.Unit.String()), "CPU 利用率过高",
 				fmt.Sprintf("%.0f%%", v), field("percent", v)))
@@ -159,7 +156,7 @@ func temperature(in assess.Input[*Target]) []assess.Finding {
 		}
 		if limit.OK && v >= limit.V {
 			f := finding(t, deviceSubject(t.Device).Child("sensor", s.Unit.String()+" "+s.Name), "温度越限",
-				fmt.Sprintf("%s %.0f°C，阈值 %.0f°C", s.Name, v, limit.V), field("celsius", v))
+				fmt.Sprintf("%s %.0f°C，阈值 %.0f°C", s.Name, v, limit.V), field("celsius", v), field("alarm", sev == assess.SeverityHigh))
 			f.Severity = sev
 			out = append(out, f)
 		}
@@ -276,7 +273,7 @@ func memberLost(in assess.Input[*Target]) []assess.Finding {
 		return nil
 	}
 	if now, was := members(t.Device), members(t.Prev); was > now {
-		return []assess.Finding{finding(t, deviceSubject(t.Device), "IRF 成员减少", fmt.Sprintf("上次 %d 个成员，本次 %d 个", was, now))}
+		return []assess.Finding{finding(t, deviceSubject(t.Device), "IRF 成员减少", fmt.Sprintf("上次 %d 个成员，本次 %d 个", was, now), field("previous_members", was))}
 	}
 	return nil
 }

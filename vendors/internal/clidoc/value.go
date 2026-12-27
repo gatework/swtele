@@ -58,7 +58,17 @@ func Uint(s string) swtele.Opt[uint64] {
 	if Null(s) {
 		return swtele.Opt[uint64]{}
 	}
-	v, err := strconv.ParseUint(strings.ReplaceAll(s, ",", ""), 10, 64)
+	if strings.Contains(s, ",") {
+		first := true
+		for group := range strings.SplitSeq(s, ",") {
+			if len(group) > 3 || len(group) == 0 || !first && len(group) != 3 {
+				return swtele.Opt[uint64]{}
+			}
+			first = false
+		}
+		s = strings.ReplaceAll(s, ",", "")
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
 	if err != nil {
 		return swtele.Opt[uint64]{}
 	}
@@ -89,14 +99,23 @@ func Float(s string) swtele.Opt[float64] {
 	for end < len(s) && (s[end] >= '0' && s[end] <= '9' || s[end] == '.' || s[end] == '-' || s[end] == '+') {
 		end++
 	}
-	v, err := strconv.ParseFloat(s[:end], 64)
-	if err != nil {
+	switch strings.ToLower(strings.TrimSpace(s[end:])) {
+	case "", "%", "c", "°c", "v", "ma", "dbm", "mw", "w", "nm":
+	default:
+		return swtele.Opt[float64]{}
+	}
+	return decimal(s[:end])
+}
+
+func decimal(s string) swtele.Opt[float64] {
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsInf(v, 0) || math.IsNaN(v) {
 		return swtele.Opt[float64]{}
 	}
 	return swtele.Some(v)
 }
 
-var speedPattern = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*([kmgt])(?:b(?:ps|/s)?|bit/s)?`)
+var speedPattern = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*([kmgt])(?:b(?:ps|/s)?|bit/s)?(?:\(a\)|\*)?$`)
 
 // Speed parses "1G(a)", "2.5G", "100M", "10Gbps", "25 Gb/s", "1000" (Mb/s)
 // into bit/s; "auto" and nulls are absent.
@@ -108,9 +127,12 @@ func Speed(s string) swtele.Opt[uint64] {
 			return swtele.Opt[uint64]{}
 		}
 		mult := map[string]float64{"k": 1e3, "m": 1e6, "g": 1e9, "t": 1e12}[strings.ToLower(m[2])]
-		return swtele.Some(uint64(v * mult))
+		if bps := v * mult; bps > 0 && bps < 1<<64 && bps == math.Trunc(bps) {
+			return swtele.Some(uint64(bps))
+		}
+		return swtele.Opt[uint64]{}
 	}
-	if v, err := strconv.ParseUint(s, 10, 64); err == nil {
+	if v, err := strconv.ParseUint(s, 10, 64); err == nil && v > 0 && v <= math.MaxUint64/1_000_000 {
 		return swtele.Some(v * 1_000_000)
 	}
 	return swtele.Opt[uint64]{}
@@ -162,12 +184,7 @@ func Duration(s string) swtele.Opt[time.Duration] {
 	return swtele.Some(total)
 }
 
-func atoi(s string) int {
-	v, _ := strconv.Atoi(s)
-	return v
-}
-
-var zonePattern = regexp.MustCompile(`([+-])(\d{1,2}):(\d{2})(?::(\d{2}))?$`)
+var zonePattern = regexp.MustCompile(`([+-])(\d{1,2}:\d{2}(?::\d{2})?)$`)
 
 // Timestamp parses "2023-10-18 10:46:00" followed by an optional zone
 // name and offset ("beijing+08:00:00", "BJ+8+08:00:00"). Without an offset
@@ -179,15 +196,9 @@ func Timestamp(s string, loc *time.Location) swtele.Opt[time.Time] {
 	}
 	base, zone := s[:19], strings.TrimSpace(s[19:])
 	if m := zonePattern.FindStringSubmatch(zone); m != nil {
-		off := atoi(m[2])*3600 + atoi(m[3])*60
-		if m[1] == "-" {
-			off = -off
-		}
-		loc = time.FixedZone("device", off)
+		loc = ClockOffset(m[1], m[2])
+	} else {
+		loc = ClockZone(zone, DeviceLocation(loc))
 	}
-	t, err := time.ParseInLocation("2006-01-02 15:04:05", base, loc)
-	if err != nil {
-		return swtele.Opt[time.Time]{}
-	}
-	return swtele.Some(t.UTC())
+	return ClockTime("2006-01-02 15:04:05", base, loc)
 }

@@ -12,7 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/v2/report"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/delta"
@@ -140,12 +140,12 @@ func (a *app) emitComparison(o *outFlags, result delta.Comparison) error {
 		t.Add(g.Mgmt, cmp.Or(changeText[g.Kind], string(g.Dimension)), "不可比较", strings.TrimSpace(g.Key+" "+gapText(g.Reason)), g.Batch, "")
 		a.readErr = errors.New("批次存在不可比较的观测")
 	}
-	if a.outputFormat(o.format) == "json" && (o.sort != "" || o.command.Flags().Changed("limit")) {
+	if a.outputFormat(o.format) == "json" && (o.sort != "" || o.paged()) {
 		shown, err := comparisonPage(o, t, result)
 		if err != nil {
 			return err
 		}
-		return a.writeQuery(shown)
+		return a.writePage(o, len(t.Rows), shown)
 	}
 	var sum []string
 	for _, k := range slices.SortedFunc(maps.Keys(byKind), func(x, y delta.Kind) int { return cmp.Compare(byKind[y], byKind[x]) }) {
@@ -203,6 +203,9 @@ func (a *app) batchesCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "list", Short: shortBatches, Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if a.batch != "" && !archive && !window.active() {
+				return invalid("ledger list 使用 --batch 过滤时需要 --archive 或时间范围")
+			}
 			r, err := a.resources(cmd.Context(), true, true)
 			if err != nil {
 				return err
@@ -227,8 +230,8 @@ func (a *app) batchesCmd() *cobra.Command {
 					if cmd.Context().Err() != nil {
 						return err
 					}
-					data = append(data, ledger.Summary{Batch: b, At: m.At, Latest: b == latest, Error: err.Error()})
-					t.Add(b, clk.time(m.At), "-", "-", "-", err.Error(), "-")
+					data = append(data, ledger.Summary{Batch: b, At: m.At, Latest: b == latest, Error: "manifest_unavailable"})
+					t.Add(b, clk.time(m.At), "-", "-", "-", "批次清单不可读", "-")
 					a.readErr = errors.Join(a.readErr, err)
 					continue
 				}

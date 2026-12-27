@@ -13,8 +13,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/job"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/job"
 )
 
 func TestBoundedWatchSchedule(t *testing.T) {

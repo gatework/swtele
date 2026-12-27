@@ -12,12 +12,12 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cache"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/cache"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/bootstrap"
@@ -28,6 +28,7 @@ import (
 type deviceCollection struct {
 	Device         device.Device `json:"device"`
 	Receipt        cache.Receipt `json:"receipt"`
+	LedgerAdmitted bool          `json:"ledger_admitted"`
 	Observed       time.Time     `json:"observed_at,omitzero"`
 	Attempt        time.Time     `json:"last_attempt,omitzero"`
 	AttemptFailure failure.Code  `json:"attempt_failure,omitempty"`
@@ -46,6 +47,7 @@ func observedMembers(l *ledger.Ledger, m ledger.Manifest, sel device.Selector) m
 	round := m.Round()
 	for _, d := range l.Devices() {
 		row := deviceCollection{Device: d.Identity, Observed: d.Observed, Receipt: workflow.StoredReceipt(d, cache.SourceStored, nil), Gap: round.HostGap(d.Identity.Mgmt.String())}
+		row.LedgerAdmitted = row.Gap == ""
 		for _, dim := range d.Coverage.Dimensions() {
 			st := round.Status(d, dim)
 			if st.Complete() {
@@ -76,6 +78,9 @@ func observedMembers(l *ledger.Ledger, m ledger.Manifest, sel device.Selector) m
 		if row.Device.Mgmt.IsValid() && swtele.ObservationKey(row.Device) != rc.DeviceKey() {
 			// The receipt describes a replacement, not the inherited measurements.
 			row = deviceCollection{Gap: "no_observation"}
+		}
+		if ledger.IdentityConflict(rc) {
+			row.LedgerAdmitted, row.Gap = false, "identity_mismatch"
 		}
 		row.Device, row.Receipt = rc.Device, rc
 		out[rc.Device.Mgmt] = row

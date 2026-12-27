@@ -9,15 +9,32 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/v2/report"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/metrics"
 )
 
 var metricText = map[metrics.Metric]string{
 	metrics.CRC: "CRC", metrics.Errors: "输入错误", metrics.Discards: "出向丢弃", metrics.Util: "利用率%",
 	metrics.Rx: "收光 dBm", metrics.CPU: "CPU%", metrics.Memory: "内存%", metrics.Temp: "温度℃",
+}
+
+func needsTrendBaseline(series []metrics.Series, metric metrics.Metric, sustained bool) bool {
+	if !metric.Counter() && !sustained {
+		return false
+	}
+	minimum := 2
+	if sustained {
+		minimum = 3
+	}
+	return len(series) == 0 || slices.ContainsFunc(series, func(s metrics.Series) bool {
+		if len(s.Points) < minimum {
+			return true
+		}
+		return slices.ContainsFunc(s.Points[len(s.Points)-minimum+1:], func(p metrics.Point) bool { return p.AfterGap })
+	})
 }
 
 func (a *app) trendCmd() *cobra.Command {
@@ -56,7 +73,9 @@ func (a *app) trendCmd() *cobra.Command {
 			if err != nil {
 				return friendly(err)
 			}
-			a.requirePreviousSample(len(snaps) < 2 && (m.Counter() || sustained))
+			if len(snaps) == 0 {
+				return friendly(ledger.ErrNoBatch)
+			}
 			var pick func(string) bool
 			if port != "" {
 				k := swtele.InterfaceKey(port)
@@ -64,10 +83,7 @@ func (a *app) trendCmd() *cobra.Command {
 			}
 			all := metrics.Trend(snaps, m, keep, pick)
 			all = slices.DeleteFunc(all, func(x metrics.Series) bool { return identities[x.Mgmt] != x.DeviceKey })
-			for i := range all {
-				// Batch-mode v1 identifies rows by the selected batch and management address.
-				all[i].DeviceID, all[i].DeviceKey = "", ""
-			}
+			a.requirePreviousSample(needsTrendBaseline(all, m, sustained))
 			rows := slices.DeleteFunc(slices.Clone(all), func(x metrics.Series) bool {
 				// A counter that never grew is no trend; neither is a
 				// series that did not worsen every time, with --sustained.

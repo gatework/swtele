@@ -51,15 +51,27 @@ func selectedGroup(l *ledger.Ledger, end Terminal) string {
 	if i == nil || i.Aggregate == "" {
 		return ""
 	}
-	a := d.Aggregate(i.Aggregate)
-	if a == nil {
-		return ""
-	}
-	key := swtele.InterfaceKey(i.Name)
-	for _, member := range a.Members {
-		if member.Selected && swtele.InterfaceKey(member.Port) == key {
-			return a.Name
-		}
+	if a, selected, known := memberStatus(d, i); known && selected {
+		return a.Name
 	}
 	return ""
+}
+
+// Interface.Aggregate identifies membership even when the port is suspended.
+// Forwarding needs an explicit selection from the member table.
+func memberStatus(d *swtele.Device, i *swtele.Interface) (a *swtele.Aggregate, selected, known bool) {
+	a = d.Aggregate(i.Aggregate)
+	if a == nil {
+		return nil, false, false
+	}
+	for _, member := range a.Members {
+		if swtele.InterfaceKey(member.Port) != i.Key() {
+			continue
+		}
+		if known && selected != member.Selected {
+			return nil, false, false
+		}
+		selected, known = member.Selected, true
+	}
+	return a, selected, known
 }

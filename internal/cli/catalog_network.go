@@ -11,8 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/report"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/report"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/swtele/catalog"
 	"github.com/gatework/swtele/internal/bootstrap"

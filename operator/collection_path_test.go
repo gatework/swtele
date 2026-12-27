@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/environment"
 	"github.com/gatework/swtele/operator"
 )
 
@@ -34,6 +34,13 @@ func TestPinnedPathRetainsOnlySelectedEvidence(t *testing.T) {
 	m := environment.Member{Device: d, Receipt: rc, Capture: capture.Capture{Host: d.Mgmt, DeviceKey: rc.DeviceKey(), Outputs: []capture.Output{o}}}
 	save := func(id string, m environment.Member) {
 		t.Helper()
+		var commands []cache.CommandReceipt
+		for _, o := range m.Capture.Outputs {
+			commands = append(commands, cache.CommandReceipt{Command: o.Command, Source: cache.SourceStored, ObservedAt: o.RecordedAt, Digest: o.Digest(), Failure: o.Failure})
+		}
+		if len(commands) > 0 {
+			m.Receipt.Dimensions = []cache.DimensionReceipt{cache.SummarizeCommands("mac", commands)}
+		}
 		if err := db.Save(ctx, environment.Collection{ID: id, Module: "swtele", Started: at, Finished: at, Devices: []environment.Member{m}}); err != nil {
 			t.Fatal(err)
 		}

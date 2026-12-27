@@ -10,23 +10,23 @@ import (
 	"strings"
 	"time"
 
-	ncli "github.com/gatework/netops/cli"
+	ncli "github.com/gatework/netops/v2/cli"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/report"
-	"github.com/gatework/netops/report/render"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/report"
+	"github.com/gatework/netops/v2/report/render"
+	"github.com/gatework/netops/v2/term"
 )
 
 // outFlags are the output options every listing command takes.
 type outFlags struct {
 	command *cobra.Command
-	schema  string
 	format  string
 	sort    string
 	desc    bool
 	limit   int
+	offset  int
 }
 
 func addFormats(cmd *cobra.Command, target *string, defaultFormat string, formats ...string) {
@@ -60,6 +60,12 @@ func (o *outFlags) add(cmd *cobra.Command, limit int, extra ...string) {
 	cmd.Flags().StringVar(&o.sort, "sort", "", flagSort)
 	cmd.Flags().BoolVar(&o.desc, "desc-order", false, flagDescOrder)
 	cmd.Flags().IntVar(&o.limit, "limit", limit, flagLimit)
+	// A path and a catalog detail are single documents, not row lists.
+	switch cmd.Name() {
+	case "path", "access", "show":
+	default:
+		cmd.Flags().IntVar(&o.offset, "offset", 0, "排序后跳过的行数，从 0 开始")
+	}
 }
 
 var errFormat = fmt.Errorf("%w: 未知输出格式", ncli.ErrUsage)
@@ -80,7 +86,7 @@ func emitRows[T any](a *app, o *outFlags, title string, t *report.Table, rows []
 	if err != nil {
 		return err
 	}
-	return a.writeQuery(shown)
+	return a.writePage(o, len(rows), shown)
 }
 
 // emitProjected builds machine records only for rows the caller will receive.
@@ -96,31 +102,114 @@ func emitProjected[T, R any](a *app, o *outFlags, title string, t *report.Table,
 	for i, v := range selected {
 		result[i] = project(v)
 	}
-	return writeListResult(a, o, result)
+	return a.writePage(o, len(rows), result)
 }
 
 // emitSummaries renders lists whose table and API already use the same records.
 func emitSummaries[T any](a *app, o *outFlags, title string, table *report.Table, rows []T, notes ...string) error {
-	if a.outputFormat(o.format) != "json" {
-		return a.emit(o, title, table, nil, notes...)
-	}
-	shown, err := selectedRows(o, table, rows)
-	if err != nil {
-		return err
-	}
-	return writeListResult(a, o, shown)
+	return emitRows(a, o, title, table, rows, notes...)
 }
 
-// v2 list results contain one compact record per displayed row.
-func writeListResult(a *app, o *outFlags, result any) error {
-	schema := cmp.Or(o.schema, strings.ReplaceAll(o.command.CommandPath(), " ", ".")+".v2")
-	return ncli.WriteResult(o.command.OutOrStdout(), schema, result, a.freshness)
+// ResultVersions declares the versions accepted across CLI and linked calls.
+// Live, collect and export variants render the same underlying rows.
+func ResultVersions(operation string) []int {
+	switch resultOperation(operation) {
+	case "swtele.devices", "swtele.port", "swtele.errors", "swtele.optics", "swtele.route",
+		"swtele.endpoints", "swtele.topology", "swtele.topology.peers", "swtele.discover",
+		"swtele.assets.hardware", "swtele.assets.optics":
+		return []int{2}
+	case "swtele.assets.software", "swtele.risk", "swtele.health", "swtele.flap":
+		return []int{1, 2}
+	default:
+		return []int{1}
+	}
+}
+
+func resultOperation(operation string) string {
+	for _, suffix := range []string{".live", ".collect", ".export"} {
+		operation = strings.TrimSuffix(operation, suffix)
+	}
+	return operation
+}
+
+// ResultVersion selects the concrete version even if request validation
+// failed. A nil detail flag uses the command's default selection.
+func ResultVersion(operation string, detail *bool, rule bool) int {
+	versions := ResultVersions(operation)
+	if len(versions) == 1 {
+		return versions[0]
+	}
+	base := resultOperation(operation)
+	if detail != nil && *detail || detail == nil && (base == "swtele.health" || base == "swtele.flap" || base == "swtele.risk" && rule) {
+		return 1
+	}
+	return 2
+}
+
+func configureListResult(cmd *cobra.Command) {
+	if cmd == nil {
+		return
+	}
+	op := strings.ReplaceAll(cmd.CommandPath(), " ", ".")
+	var detail *bool
+	if cmd.Flags().Changed("detail") {
+		value, _ := cmd.Flags().GetBool("detail")
+		detail = &value
+	}
+	version := ResultVersion(op, detail, cmd.Flags().Changed("rule"))
+	if op == "swtele.assets.software" && version == 1 {
+		ncli.SetResultSchema(cmd, op+".detail.v1")
+	} else if version == 2 {
+		ncli.SetResultSchema(cmd, op+".v2")
+	}
+}
+
+type pageMetadata struct {
+	Offset     int `json:"offset"`
+	Limit      int `json:"limit"`
+	Total      int `json:"total"`
+	Returned   int `json:"returned"`
+	NextOffset int `json:"next_offset,omitempty"`
+}
+
+func (o *outFlags) paged() bool {
+	return o.command != nil && (o.command.Flags().Changed("offset") || o.command.Flags().Changed("limit"))
+}
+
+// Machine lists are unrestricted unless --limit was explicitly requested.
+// Clamp before adding the limit to avoid overflowing at MaxInt.
+func (o *outFlags) page(total int, machine bool) (int, int, pageMetadata) {
+	limit := o.limit
+	if machine && (o.command == nil || !o.command.Flags().Changed("limit")) {
+		limit = 0
+	}
+	start, end := min(max(o.offset, 0), total), total
+	if limit > 0 && limit < total-start {
+		end = start + limit
+	}
+	meta := pageMetadata{Offset: o.offset, Limit: limit, Total: total, Returned: end - start}
+	if end < total {
+		meta.NextOffset = end
+	}
+	return start, end, meta
+}
+
+func (a *app) writePage(o *outFlags, total int, result any) error {
+	if !o.paged() {
+		return a.writeQuery(result)
+	}
+	_, _, page := o.page(total, true)
+	return a.writeQueryEvidence(result, struct {
+		*queryFreshness
+		Page pageMetadata `json:"page"`
+	}{a.freshness, page})
 }
 
 func selectedRows[T any](o *outFlags, t *report.Table, rows []T) ([]T, error) {
 	if len(rows) != len(t.Rows) {
 		return nil, fmt.Errorf("输出行数不一致：%d/%d", len(t.Rows), len(rows))
 	}
+	start, end, _ := o.page(len(rows), true)
 	if o.sort != "" {
 		compare, err := rowCompare(t, o.sort, o.desc)
 		if err != nil {
@@ -131,16 +220,13 @@ func selectedRows[T any](o *outFlags, t *report.Table, rows []T) ([]T, error) {
 			order[i] = i
 		}
 		slices.SortStableFunc(order, func(i, j int) int { return compare(t.Rows[i], t.Rows[j]) })
-		ordered := make([]T, len(rows))
-		for i, n := range order {
+		ordered := make([]T, end-start)
+		for i, n := range order[start:end] {
 			ordered[i] = rows[n]
 		}
-		rows = ordered
+		return ordered, nil
 	}
-	if o.limit > 0 && o.command != nil && o.command.Flags().Changed("limit") {
-		rows = rows[:min(o.limit, len(rows))]
-	}
-	return rows, nil
+	return rows[start:end], nil
 }
 
 // emit renders t in the chosen format. data is what JSON prints (rows of
@@ -152,10 +238,8 @@ func (a *app) emit(o *outFlags, title string, t *report.Table, data any, notes .
 			return err
 		}
 	}
-	shown := t
-	if o.limit > 0 && len(t.Rows) > o.limit && format != "json" {
-		shown = &report.Table{Columns: t.Columns, Rows: t.Rows[:o.limit]}
-	}
+	start, end, _ := o.page(len(t.Rows), false)
+	shown := &report.Table{Columns: t.Columns, Rows: t.Rows[start:end]}
 	switch format {
 	case "json":
 		return a.writeQuery(data)
@@ -165,7 +249,7 @@ func (a *app) emit(o *outFlags, title string, t *report.Table, data any, notes .
 		doc := report.Document{Title: title, Sections: []report.Section{{Title: title, Table: shown, Text: notes}}}
 		return render.Markdown(a.out(), doc)
 	case "table", "text", "":
-		if len(t.Rows) == 0 {
+		if len(shown.Rows) == 0 {
 			fmt.Fprintln(a.out(), "没有符合条件的"+title)
 			for _, n := range notes {
 				fmt.Fprintln(a.out(), n)
@@ -179,8 +263,8 @@ func (a *app) emit(o *outFlags, title string, t *report.Table, data any, notes .
 		if _, err := tt.Render(a.out(), 0); err != nil {
 			return err
 		}
-		if len(shown.Rows) < len(t.Rows) {
-			fmt.Fprintf(a.out(), "……另有 %d 行未显示（--limit 0 显示全部）\n", len(t.Rows)-len(shown.Rows))
+		if end < len(t.Rows) {
+			fmt.Fprintf(a.out(), "……另有 %d 行未显示（--offset %d 继续，--limit 0 显示全部）\n", len(t.Rows)-end, end)
 		}
 		for _, n := range notes {
 			fmt.Fprintln(a.out(), n)

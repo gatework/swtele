@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/v2/assess"
 
 	"github.com/gatework/swtele"
 )
@@ -202,13 +202,10 @@ func linkLoss(in assess.Input[*Target]) []assess.Finding {
 		if local == nil || remote == nil || !local.Up() || !remote.Up() {
 			continue
 		}
-		if !singleLane(local.Optics) || !singleLane(remote.Optics) {
+		if !opticalSignal(local, remote) {
 			continue
 		}
 		rx, tx := local.Optics.Lanes[0].RxPower.Value, remote.Optics.Lanes[0].TxPower.Value
-		if !rx.OK || !tx.OK || rx.V <= swtele.NoLight || tx.V <= swtele.NoLight {
-			continue
-		}
 		budget := sm
 		if multimode(local, t.Device.Coverage.Status(swtele.DimOpticsInv).Complete()) ||
 			multimode(remote, link.B.Device.Coverage.Status(swtele.DimOpticsInv).Complete()) {
@@ -223,6 +220,14 @@ func linkLoss(in assess.Input[*Target]) []assess.Finding {
 		}
 	}
 	return out
+}
+
+func opticalSignal(local, remote *swtele.Interface) bool {
+	if !singleLane(local.Optics) || !singleLane(remote.Optics) {
+		return false
+	}
+	rx, tx := local.Optics.Lanes[0].RxPower.Value, remote.Optics.Lanes[0].TxPower.Value
+	return rx.OK && tx.OK && rx.V > swtele.NoLight && tx.V > swtele.NoLight
 }
 
 // A reciprocal neighbor identifies ports, not the physical mapping between

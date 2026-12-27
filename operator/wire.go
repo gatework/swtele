@@ -6,7 +6,7 @@ import (
 	"strings"
 	"sync"
 
-	op "github.com/gatework/netops/operator"
+	op "github.com/gatework/netops/v2/operator"
 )
 
 // The JSON contracts describe observable fields, including custom enum encoders,

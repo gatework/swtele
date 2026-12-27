@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 )
 
@@ -61,7 +62,14 @@ func Device(d *swtele.Device, o Options) Summary {
 	if o.HotPercent <= 0 {
 		o.HotPercent = 70
 	}
-	window := time.Duration(o.IdleDays) * 24 * time.Hour
+	// Compare whole days instead of overflowing a time.Duration for large
+	// values passed directly through the library API.
+	available := func(dim evidence.Dimension) bool {
+		s := d.Coverage.Status(dim)
+		return s.Complete() || s == evidence.StatusNotRequested
+	}
+	measured := available(swtele.DimInterfaces) && available(swtele.DimRates)
+	downtime := available(swtele.DimFlap)
 	s := Summary{Device: d.Name(), Mgmt: d.Identity.Mgmt.String()}
 	for _, i := range d.Interfaces.All() {
 		if i.Kind != swtele.KindPhysical {
@@ -74,7 +82,7 @@ func Device(d *swtele.Device, o Options) Summary {
 			s.Disabled++ // shut down on purpose: not a port to reclaim
 		case i.Up():
 			s.Up++
-			if load := i.Utilization(cfg).Peak(); load.OK && load.V >= o.HotPercent {
+			if load := i.Utilization(cfg).Peak(); measured && load.OK && load.V >= o.HotPercent {
 				s.Hot = append(s.Hot, Hot{Port: i.Name, Desc: i.Desc, Percent: load.V, Speed: i.Speed.V})
 			}
 		case i.Oper == swtele.StateDown:
@@ -83,13 +91,13 @@ func Device(d *swtele.Device, o Options) Summary {
 				continue
 			}
 			s.Spare++
-			if since, never, ok := i.DownFor(cfg, d.CollectedAt(swtele.DimFlap)); ok && (never || since >= window) {
+			if since, never, ok := i.DownFor(cfg, d.CollectedAt(swtele.DimFlap)); downtime && ok && (never || int(since/(24*time.Hour)) >= o.IdleDays) {
 				s.Idle = append(s.Idle, Idle{Port: i.Name, Desc: i.Desc, Since: since, Never: never})
 			}
 		default:
 			s.Other++
 		}
 	}
-	slices.SortFunc(s.Hot, func(a, b Hot) int { return cmp.Compare(b.Percent, a.Percent) })
+	slices.SortFunc(s.Hot, func(a, b Hot) int { return cmp.Or(cmp.Compare(b.Percent, a.Percent), cmp.Compare(a.Port, b.Port)) })
 	return s
 }

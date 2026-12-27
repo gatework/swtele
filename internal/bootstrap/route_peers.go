@@ -5,14 +5,16 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/vendors"
 )
 
@@ -46,20 +48,32 @@ func (p routePeerProbes) OptionalCommands(d device.Device) []string {
 
 // Only projected, inventory-scoped cache stores may supplement a route read.
 // LoadCommands reads the bodies of the requested protocols only.
-func (r *Resources) cachedRoutePeers(ctx context.Context, id device.Device, commands []string) []capture.Output {
+func (r *Resources) cachedRoutePeers(ctx context.Context, id device.Device, commands []string) ([]capture.Output, error) {
 	if len(commands) == 0 {
-		return nil
+		return nil, nil
 	}
 	store, ok := r.runtime.snapshots.(interface {
 		ValidateDevice(d device.Device) error
 		LoadCommands(ctx context.Context, host netip.Addr, commands []string) (capture.Capture, bool, error)
 	})
-	if !ok || store.ValidateDevice(id) != nil {
-		return nil
+	if !ok {
+		return nil, nil
+	}
+	if err := store.ValidateDevice(id); err != nil {
+		return nil, failure.Wrap(failure.CodeDrifted, "route peer inventory", err)
 	}
 	c, found, err := store.LoadCommands(ctx, id.Mgmt, commands)
-	if err != nil || !found || c.Host.Unmap() != id.Mgmt.Unmap() || c.DeviceKey != "" && c.DeviceKey != cache.DeviceKey(id, id.Labels["view"]) {
-		return nil
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	return slices.DeleteFunc(c.Outputs, func(o capture.Output) bool { return o.RecordedAt.IsZero() })
+	if err != nil {
+		return nil, failure.Wrap(failure.CodeStorage, "read route peer cache", err)
+	}
+	if !found {
+		return nil, nil
+	}
+	if c.Host.Unmap() != id.Mgmt.Unmap() || c.DeviceKey != "" && c.DeviceKey != cache.DeviceKey(id, id.Labels["view"]) || ledger.CaptureConflict(c) {
+		return nil, failure.New(failure.CodeDrifted, "route peer identity")
+	}
+	return slices.DeleteFunc(c.Outputs, func(o capture.Output) bool { return o.RecordedAt.IsZero() }), nil
 }

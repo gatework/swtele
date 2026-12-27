@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/facts"
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/facts"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -35,7 +35,8 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep("/info/l3/route/dump", decodeRoutes, swtele.DimForwarding),
 	clidoc.NewStep("/info/l3/ip", decodeIP, swtele.DimAddresses),
 	clidoc.NewStep("/stats/mp/cpu", decodeMPCPU, swtele.DimCPU),
-	clidoc.NewPrefixStep("/stats/sp", decodeSP, swtele.DimCPU, swtele.DimMemory),
+	clidoc.NewStep("/stats/sp/allcpu", decodeSP, swtele.DimCPU),
+	clidoc.NewStep("/stats/sp/allmem", decodeSP, swtele.DimMemory),
 	{Command: "/stats/port ", Prefix: true, Decode: decodePortStats, AcceptRejected: portStatsAnswer,
 		Dims: []evidence.Dimension{swtele.DimCounters, swtele.DimRates}},
 	clidoc.NewStep("/info/sys/temp", decodeTemp, swtele.DimEnvironment),

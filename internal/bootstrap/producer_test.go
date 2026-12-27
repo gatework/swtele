@@ -7,16 +7,17 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele/adapter/observations"
 	"github.com/gatework/swtele/ledger"
@@ -34,10 +35,10 @@ func saveSourceMember(ctx context.Context, t *testing.T, root string, d device.D
 	ignored := capture.Output{Command: "show an unrelated huge table", Raw: "discard", RecordedAt: at}
 	config := capture.Output{Command: "show running-config", Raw: "hostname leaf\n", RecordedAt: at}
 	c := capture.Capture{DeviceKey: cache.DeviceKey(d, d.Labels["view"]), Host: d.Mgmt, Outputs: []capture.Output{o, ignored, config}}
-	if err := snapshot.WriteDir(ctx, filepath.Join(root, d.Mgmt.String()), c); err != nil {
+	if err := snapshot.WriteExport(ctx, filepath.Join(root, d.Mgmt.String()), "default", d, c); err != nil {
 		t.Fatal(err)
 	}
-	receipt := cache.Receipt{Device: d, Source: cache.SourceCollected, Stored: true}
+	receipt := cache.Receipt{Device: d, Source: cache.SourceCollected}
 	dim := cache.DimensionReceipt{Dimension: "commands", Status: evidence.StatusComplete}
 	for _, v := range c.Outputs {
 		dim.Commands = append(dim.Commands, cache.CommandReceipt{Command: v.Command, Source: cache.SourceCollected, Digest: v.Digest(), ObservedAt: at})
@@ -119,7 +120,7 @@ func TestProducerKeepsVerifiedMembersAcrossPartialRun(t *testing.T) {
 	}
 	receipt := receipts[0].Dimensions[0].Commands[0]
 	c := capture.Capture{Host: native.Mgmt, DeviceKey: receipts[0].DeviceKey(), Outputs: []capture.Output{{Command: receipt.Command, RecordedAt: at.Add(time.Minute), Raw: raw.Outputs[0].Raw}}}
-	if err := snapshot.WriteDir(t.Context(), filepath.Join(dir, native.Mgmt.String()), c); err != nil {
+	if err := snapshot.WriteExport(t.Context(), filepath.Join(dir, native.Mgmt.String()), "default", native, c); err != nil {
 		t.Fatal(err)
 	}
 	changed, _, err := r.deviceInputs(t.Context(), native)
@@ -223,5 +224,68 @@ func TestFabricProjectionChecksConfiguredFeatures(t *testing.T) {
 		if !usable || complete != tc.ready {
 			t.Fatalf("conditional fabric coverage: usable=%t, complete=%t, want %t", usable, complete, tc.ready)
 		}
+	}
+}
+
+func TestProducerRequiresOneScopedV2Operation(t *testing.T) {
+	t.Parallel()
+	const valid = `{"schema":"gatework.operation.v2","operation":"fabric.collect","result_version":1,"request_id":"request","status":"ok","result":{"targets":[]},"evidence":[],"issues":[],"next_actions":[]}`
+	if doc, status, err := decodeProducer(strings.NewReader(valid), overlay.Fabric, true); err != nil || status != "ok" || doc.Targets == nil {
+		t.Fatalf("valid preview: %s %v", status, err)
+	}
+	for _, invalid := range []string{
+		`{"result":{"targets":[]}}`,
+		strings.Replace(valid, "fabric.collect", "wireless.collect", 1),
+		strings.Replace(valid, "operation.v2", "operation.v1", 1),
+		strings.Replace(valid, `"result_version":1`, `"result_version":2`, 1),
+		strings.Replace(valid, `"request"`, `""`, 1),
+		strings.Replace(valid, `"status":"ok"`, `"status":"failed"`, 1),
+		strings.Replace(valid, `"evidence":[]`, `"evidence":null`, 1),
+		strings.Replace(valid, `"operation":`, `"operation":"other","operation":`, 1),
+		valid + valid,
+	} {
+		if result, _, err := decodeProducer(strings.NewReader(invalid), overlay.Fabric, true); err == nil || result.Targets != nil {
+			t.Fatal("malformed preview admitted")
+		}
+	}
+	partial := strings.NewReplacer(`"ok"`, `"partial"`, `"targets":[]`, `"path":"/tmp/test"`).Replace(valid)
+	if doc, status, err := decodeProducer(strings.NewReader(partial), overlay.Fabric, false); err != nil || status != "partial" || doc.Path == "" {
+		t.Fatalf("valid partial: %s %v", status, err)
+	}
+}
+
+func TestStaticExportBoundToSelectedMemberAndEnvironment(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	d := sourceMember(7, "leaf")
+	saveSourceMember(t.Context(), t, root, d, time.Now().Add(-time.Minute))
+	src := ObservationSource{Name: "dc", Kind: overlay.Fabric, Path: root}
+	for _, tc := range []struct {
+		name  string
+		setup func(*Resources, *device.Device)
+	}{
+		{"different inventory ID", func(_ *Resources, d *device.Device) { d.ID = "another" }},
+		{"different platform", func(_ *Resources, d *device.Device) { d.Platform = "h3c" }},
+		{"different view", func(_ *Resources, d *device.Device) { d.Labels["view"] = "other" }},
+		{"different environment", func(r *Resources, _ *device.Device) {
+			r.boot.Environ = map[string]string{"GATEWORK_ENVIRONMENT": "other"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			member := d.Clone()
+			r := &Resources{}
+			tc.setup(r, &member)
+			sel := map[netip.Addr]device.Device{d.Mgmt: member}
+			round := r.NewCollectionRound(nil, nil)
+			rec := ledger.CollectionSource{Name: src.Name, Kind: string(src.Kind)}
+			round.readStatic(t.Context(), src, sel, false, &rec)
+			if rec.Status != "failed" || len(round.snapshots) != 0 {
+				t.Fatal("unverified export admitted in live collection")
+			}
+			if _, err := r.readConfiguredExport(t.Context(), src, sel); err == nil {
+				t.Fatal("unverified export admitted in offline build")
+			}
+		})
 	}
 }

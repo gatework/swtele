@@ -9,15 +9,17 @@ import (
 	"strings"
 	"time"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/cli/cachecmd"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/cli/cachecmd"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/batch"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/batch"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
@@ -71,6 +73,7 @@ type app struct {
 
 // Run executes args and returns the exit code.
 func Run(ctx context.Context, args []string, env Env) (exitCode int) {
+	ctx = term.WithRequest(ctx)
 	if env.Now == nil {
 		env.Now = time.Now
 	}
@@ -93,6 +96,10 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 	root.SetOut(env.Stdout)
 	root.SetErr(env.Stderr)
 	cmd, err := ncli.Execute(ctx, root)
+	// Flag and positional errors skip PersistentPreRunE.
+	if err != nil {
+		configureListResult(cmd)
+	}
 	// Linked clients do not receive terminal diagnostics. Preserve the exact
 	// historical scope even when the requested rows have expired.
 	if expired, ok := errors.AsType[*prunedBatchError](err); ok && a.env.existingInventory && a.json {
@@ -105,7 +112,18 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 			err = errors.Join(err, a.readErr)
 		}
 	}
+	err = publicError(err)
 	ncli.ConfigureFailure(output, cmd, args, err)
+	diagnose := func() {
+		if token, ok := output.FailureDiagnostic(ncli.ExitCode(err)); ok {
+			if env.Stderr != nil {
+				log, _ := nboot.Logger(env.Stderr, "error", true)
+				log.ErrorContext(ctx, "command failed", "module", bootstrap.App, "request_id", term.RequestID(ctx), "issue", token, "exit_code", ncli.ExitCode(err))
+			}
+			return
+		}
+		fmt.Fprintln(env.Stderr, errText(err))
+	}
 	switch {
 	case err == nil && a.thresholdHit:
 		return ExitFindings
@@ -113,13 +131,13 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 		return ncli.ExitCode(nil)
 	case errors.Is(err, context.Canceled):
 		if _, committed := errors.AsType[*workflow.BatchCommittedError](err); committed {
-			fmt.Fprintln(env.Stderr, output.Diagnostic(ncli.ExitCode(err), errText(err)))
+			diagnose()
 		}
 		return ncli.ExitCode(err)
 	case errors.Is(err, errFindings):
 		return ExitFindings
 	default:
-		fmt.Fprintln(env.Stderr, output.Diagnostic(ncli.ExitCode(err), errText(err)))
+		diagnose()
 		return ncli.ExitCode(err)
 	}
 }
@@ -132,6 +150,7 @@ func (a *app) root() *cobra.Command {
 	root.PersistentFlags().IntVar(&a.parallel, "parallel", 0, "在线采集并发设备数")
 	root.PersistentFlags().BoolVar(&a.offline, "offline", false, "只读取本地证据")
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		configureListResult(cmd)
 		if err := validateQuery(cmd, args); err != nil {
 			return err
 		}
@@ -241,6 +260,7 @@ func (a *app) openResources(ctx context.Context, opts bootstrap.Settings) (*boot
 		return a.res, nil
 	}
 	opts = a.bootSettings(opts)
+	opts.Logger = ncli.OperationLogger(ctx).With("module", bootstrap.App)
 	r, err := bootstrap.LoadSettings(ctx, nboot.Env{Environ: a.env.Environ, Home: a.env.Home}, opts)
 	if errors.Is(err, bootstrap.ErrNoDataDir) {
 		return nil, invalid("无法确定数据目录，请设置 HOME 或 data_dir")
@@ -253,13 +273,39 @@ func (a *app) openResources(ctx context.Context, opts bootstrap.Settings) (*boot
 	return r, nil
 }
 
+func publicError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, labeled := term.IssueOf(err); labeled {
+		return err
+	}
+	var code string
+	_, committed := errors.AsType[*workflow.BatchCommittedError](err)
+	switch {
+	case errors.Is(err, operator.ErrDenied):
+		code = "permission_denied"
+	case committed:
+		code = "batch_committed"
+	case errors.Is(err, ledger.ErrRebuildRequired):
+		code = "rebuild_required"
+	case errors.Is(err, ledger.ErrNoBatch):
+		code = "batch_unavailable"
+	case errors.Is(err, ledger.ErrNoDevice):
+		code = "device_unavailable"
+	default:
+		return err
+	}
+	return term.WithIssue(err, term.Issue{Code: code})
+}
+
 // friendly translates the errors an operator can act on.
 func friendly(err error) error {
 	switch {
 	case errors.Is(err, ledger.ErrNoBatch):
-		return errors.New("还没有台账批次，请先运行 bin/swtele collect；已有快照可用 swtele ledger build --snapshot ID 导入")
+		return fmt.Errorf("还没有台账批次，请先运行 bin/swtele collect；已有快照可用 swtele ledger build --snapshot ID 导入：%w", err)
 	case errors.Is(err, ledger.ErrNoDevice):
-		return fmt.Errorf("台账中找不到设备：%s", strings.TrimPrefix(err.Error(), "workflow: no such device: "))
+		return fmt.Errorf("台账中找不到设备：%w", err)
 	}
 	return err
 }

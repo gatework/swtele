@@ -1,6 +1,6 @@
 package operator
 
-import native "github.com/gatework/netops/operator"
+import native "github.com/gatework/netops/v2/operator"
 
 // managedAccess records the reviewed side effects and supported resource bounds.
 func managedAccess(ops []native.Operation) []native.Operation {

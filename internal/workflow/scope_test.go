@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"

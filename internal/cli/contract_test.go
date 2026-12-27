@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	nsnap "github.com/gatework/netops/store/snapshot"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	nsnap "github.com/gatework/netops/v2/store/snapshot"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
 	"github.com/gatework/swtele/delta"
@@ -282,7 +282,17 @@ func TestImportReportsBatchOnPostCommitError(t *testing.T) {
 	src := refreshInputs(t, time.Now()).source
 	cacheDir := t.TempDir()
 	inv, _ := device.New([]device.Device{{ID: "a", Platform: "h3c", Mgmt: netip.MustParseAddr("192.0.2.1")}, {ID: "b", Platform: "h3c", Mgmt: netip.MustParseAddr("192.0.2.2")}})
-	_, set, err := nsnap.ImportSet(t.Context(), cacheDir, "lab", inv, src.Name(), false)
+	export := t.TempDir()
+	for _, d := range inv.All() {
+		c, err := nsnap.ReadDir(t.Context(), filepath.Join(src.Name(), d.Mgmt.String()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := nsnap.WriteExport(t.Context(), filepath.Join(export, d.Mgmt.String()), "lab", d, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, set, err := nsnap.ImportSet(t.Context(), cacheDir, "lab", inv, export, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,11 +311,11 @@ func TestOfflineAndOnlineFailures(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	env := Env{Home: dir}
-	data := (nboot.Env{Home: dir, App: "swtele"}).ToolDir("")
+	data := (nboot.Env{Home: dir, App: "swtele"}).DataRoot()
 	if err := os.MkdirAll(data, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(data, "swtele.db"), []byte("damaged SQLite"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(data, "default.sqlite"), []byte("damaged SQLite"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	bad := filepath.Join(dir, "invalid.env")

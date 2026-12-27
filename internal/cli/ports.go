@@ -10,7 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/v2/report"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/query"
@@ -166,7 +166,7 @@ func (a *app) portCmd() *cobra.Command {
 			a.requirePreviousSample(f.growing && s.v.Prev == nil)
 			all := s.q.Ports(s.devs)
 			rows := query.Filter(all, pred)
-			if f.port != "" && len(rows) == 1 && a.human(&o) && o.sort == "" && !cmd.Flags().Changed("limit") {
+			if f.port != "" && len(rows) == 1 && a.human(&o) && o.sort == "" && !o.paged() {
 				return a.printPort(cmd, s, rows[0])
 			}
 			t := &report.Table{Columns: []string{"设备", "端口", "状态", "速率", "模式", "VLAN", "描述", "聚合", "角色", "邻居", "终端", "CRC"}}

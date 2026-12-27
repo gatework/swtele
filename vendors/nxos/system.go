@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/parse"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -67,18 +67,15 @@ func decodeResources(doc *clidoc.Doc, st *state) {
 		case blank(text), resLoad.MatchString(text), resCore.MatchString(text), resInfo.MatchString(text):
 		case resCPU.MatchString(text):
 			m := resCPU.FindStringSubmatch(text)
-			idle := clidoc.Float(m[3])
+			idle := doc.Percentage(swtele.DimCPU, &l, m[3])
 			if idle.OK {
 				st.dev.System.CPU = append(st.dev.System.CPU, swtele.CPULoad{Unit: swtele.Unit{Slot: 1}, Now: swtele.Some(100 - idle.V)})
 			}
 		case resMemory.MatchString(text):
 			m := resMemory.FindStringSubmatch(text)
-			kb := func(s string) swtele.Opt[uint64] {
-				v := clidoc.Uint(s)
-				v.V *= 1024
-				return v
-			}
-			st.dev.System.Memory = append(st.dev.System.Memory, swtele.MemoryUsage{Unit: swtele.Unit{Slot: 1}, Total: kb(m[1]), Used: kb(m[2]), Free: kb(m[3])})
+			st.dev.System.Memory = append(st.dev.System.Memory, swtele.MemoryUsage{
+				Unit: swtele.Unit{Slot: 1}, Total: doc.KiB(&l, m[1]), Used: doc.KiB(&l, m[2]), Free: doc.KiB(&l, m[3]),
+			})
 		default:
 			continue
 		}

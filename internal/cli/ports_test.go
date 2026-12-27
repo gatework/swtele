@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
@@ -108,19 +108,20 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 	readResult := func(target any, args ...string) error {
 		t.Helper()
 		var doc struct {
-			Schema string
-			Result json.RawMessage
+			Schema, Operation string
+			ResultVersion     int `json:"result_version"`
+			Result            json.RawMessage
 		}
 		if err := json.Unmarshal([]byte(run(args...)), &doc); err != nil {
 			return err
 		}
-		version := ".v1"
+		version := 1
 		switch args[0] {
 		case "port", "errors", "optics":
-			version = ".v2"
+			version = 2
 		}
-		if want := "swtele." + args[0] + version; doc.Schema != want {
-			t.Fatalf("schema = %q, want %q", doc.Schema, want)
+		if want := "swtele." + args[0]; doc.Schema != "gatework.operation.v2" || doc.Operation != want || doc.ResultVersion != version {
+			t.Fatalf("contract %s %s v%d, want %s v%d", doc.Schema, doc.Operation, doc.ResultVersion, want, version)
 		}
 		return json.Unmarshal(doc.Result, target)
 	}

@@ -13,14 +13,15 @@ import (
 	"testing"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
+	nboot "github.com/gatework/netops/v2/bootstrap"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/environment"
-	nsnap "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/store/environment"
+	nsnap "github.com/gatework/netops/v2/store/snapshot"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/history"
@@ -53,15 +54,28 @@ func runDocument(t *testing.T, home string, want int, args ...string) queryDocum
 	return doc
 }
 
-func versionSnapshot(t *testing.T, dir, address, release string, at time.Time) {
+func writeRuntimeFixture(t *testing.T, home, dir string, c capture.Capture) {
+	t.Helper()
+	inv, err := inventory.ReadFile(t.Context(), filepath.Join(home, ".gatework", "environments", "devices.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, ok := inv.ByAddr(c.Host)
+	if !ok {
+		t.Fatal("fixture outside test inventory")
+	}
+	if err := nsnap.WriteExport(t.Context(), filepath.Join(dir, c.Host.String()), "test", d, c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func versionSnapshot(t *testing.T, home, dir, address, release string, at time.Time) {
 	t.Helper()
 	c := capture.Capture{Host: netip.MustParseAddr(address), Prompt: "<leaf>", Outputs: []capture.Output{
 		{Command: "display version", Raw: "H3C Comware Software, Version 7, Release " + release + "\nH3C LAB uptime is 1 day 12 seconds", RecordedAt: at},
 		{Command: "display interface brief", Raw: "Brief information on interfaces in bridge mode:\n", RecordedAt: at},
 	}}
-	if err := nsnap.WriteDir(t.Context(), filepath.Join(dir, address), c); err != nil {
-		t.Fatal(err)
-	}
+	writeRuntimeFixture(t, home, dir, c)
 }
 
 func importSnapshot(t *testing.T, home, dir, missing string) string {
@@ -122,8 +136,8 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 	run(2, "ledger", "build", "--snapshot", absent, "--config-snapshot", "./backups")
 	run(1, "ledger", "build", "--snapshot", absent)
 	at := time.Now().UTC().Add(-time.Minute)
-	versionSnapshot(t, snapshots, "192.0.2.1", "CACHE", at)
-	versionSnapshot(t, snapshots, "192.0.2.2", "EXCLUDED", at)
+	versionSnapshot(t, home, snapshots, "192.0.2.1", "CACHE", at)
+	versionSnapshot(t, home, snapshots, "192.0.2.2", "EXCLUDED", at)
 	run(0, "cache", "import", snapshots, "--select", "site=lab", "--exclude", "id=b")
 	latest := filepath.Join((nboot.Env{Home: home, App: "swtele"}).ToolDir("test"), "ledger", "LATEST")
 	cold := run(1, "assets", "software", "--select", "id=a")
@@ -148,9 +162,9 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 
 	// The historical batch has different data and identity than today's inventory.
 	old := t.TempDir()
-	versionSnapshot(t, old, "192.0.2.1", "HISTORY", at.Add(-48*time.Hour))
+	versionSnapshot(t, home, old, "192.0.2.1", "HISTORY", at.Add(-48*time.Hour))
 	runtimeID := importSnapshot(t, home, old, "b")
-	versionSnapshot(t, old, "192.0.2.2", "NO-BACKUP", at.Add(-48*time.Hour))
+	versionSnapshot(t, home, old, "192.0.2.2", "NO-BACKUP", at.Add(-48*time.Hour))
 	allID := importSnapshot(t, home, old, "")
 	configs := t.TempDir()
 	if err := os.WriteFile(filepath.Join(configs, "leaf-a-192.0.2.1.txt"), []byte(" sysname recorded-leaf\n#\nreturn\n"), 0600); err != nil {
@@ -203,6 +217,13 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 		t.Fatal("ordinary read did not use the latest publication")
 	}
 	run(1, "assets", "software", "id=b", "--select", "id=a", "--live")
+	invalid := run(2, "assets", "software", "--select", "id=a", "--live")
+	if string(invalid.Result) != "null" || len(invalid.Freshness.Devices) != 1 || invalid.Freshness.Devices[0].Failure != failure.CodeInvalid {
+		t.Fatal("an explicitly missing environment file was classified as absent credentials")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "missing.env"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	live := run(1, "assets", "software", "--select", "id=a", "--live")
 	if string(live.Result) != "null" || len(live.Freshness.Devices) != 1 || live.Freshness.Devices[0].Failure != failure.CodeNoCreds {
 		t.Fatal("failed live read substituted a cache or a ledger row")
@@ -220,7 +241,7 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	frozen := frozenSet.RuntimeDir()
-	versionSnapshot(t, frozen, "192.0.2.1", "CHANGED", at)
+	versionSnapshot(t, home, frozen, "192.0.2.1", "CHANGED", at)
 	damaged := run(1, "ledger", "build", "--snapshot", runtimeID)
 	if !strings.Contains(string(damaged.Result), "192.0.2.1") || !strings.Contains(string(damaged.Result), runtimeID) || strings.Contains(string(damaged.Result), `"batch"`) {
 		t.Fatalf("lost failed member: %s", damaged.Result)
@@ -246,9 +267,7 @@ func TestUnsupportedConfigurationKeepsRuntime(t *testing.T) {
 	c := capture.Capture{Host: host, Prompt: "edge#", Outputs: []capture.Output{
 		{Command: "show version", Raw: "StoneOS software, Version 5.5\nUptime is 1 day", RecordedAt: time.Now().UTC()},
 	}}
-	if err := nsnap.WriteDir(t.Context(), filepath.Join(runtime, host.String()), c); err != nil {
-		t.Fatal(err)
-	}
+	writeRuntimeFixture(t, home, runtime, c)
 	if err := os.WriteFile(filepath.Join(backups, "edge-192.0.2.1.txt"), []byte("hostname edge\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +341,7 @@ func TestLedgerBuildFreezesForwarding(t *testing.T) {
 	home, source := t.TempDir(), t.TempDir()
 	writeEnvironment(t, home, "devices:\n  - {id: leaf, mgmt: 192.0.2.1, platform: h3c}\n")
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	versionSnapshot(t, source, "192.0.2.1", "R1", at)
+	versionSnapshot(t, home, source, "192.0.2.1", "R1", at)
 	id := importSnapshot(t, home, source, "")
 	routes := filepath.Join(source, "forwarding.json")
 	write := func(body string) {
@@ -411,7 +430,7 @@ func TestBackfillNeedsOnlyPublishedEvidence(t *testing.T) {
 	t.Parallel()
 	home, snapshots := t.TempDir(), t.TempDir()
 	dir := writeEnvironment(t, home, "devices:\n  - {id: leaf, platform: h3c, mgmt: 192.0.2.1}\n")
-	versionSnapshot(t, snapshots, "192.0.2.1", "SYNTHETIC", time.Now().UTC().Add(-time.Minute))
+	versionSnapshot(t, home, snapshots, "192.0.2.1", "SYNTHETIC", time.Now().UTC().Add(-time.Minute))
 	id := importSnapshot(t, home, snapshots, "")
 	runDocument(t, home, 0, "ledger", "build", "--snapshot", id, "--offline")
 	// The named environment also references an unavailable credential file.

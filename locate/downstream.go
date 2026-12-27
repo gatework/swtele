@@ -17,7 +17,7 @@ func (x *Locator) Downstream(start *swtele.Device, port string, mac swtele.MAC, 
 		return result
 	}
 	walk := forwardWalk{locator: x, mac: mac, vlan: vlan, skew: skew, visited: map[*swtele.Device]bool{}}
-	walk.follow(&result, x.l.ViewOf(start), port, observationWindow{first: at, last: at})
+	walk.follow(&result, x.l.ViewOf(start), port, observationWindow{First: at, Last: at})
 	classify(&result)
 	return result
 }
@@ -40,14 +40,14 @@ func (w *forwardWalk) follow(result *Location, d *swtele.Device, port string, wi
 	}
 	w.visited[d] = true
 	defer delete(w.visited, d)
-	hasStart := !window.first.IsZero()
-	window, aligned := window.add(d.CollectedAt(swtele.DimNeighbors), w.skew)
+	hasStart := !window.First.IsZero()
+	window, aligned := window.Add(d.CollectedAt(swtele.DimNeighbors), w.skew)
 	if !hasStart || !aligned || peer.Unobserved {
 		p.Reason = "相邻设备身份或邻接观测时间无法核实"
 		result.Candidates = append(result.Candidates, p)
 		return
 	}
-	if peer.Device == nil {
+	if peer.Device == nil && !peer.Ambiguous {
 		w.terminal(result, d, p, known, window)
 		return
 	}
@@ -56,7 +56,7 @@ func (w *forwardWalk) follow(result *Location, d *swtele.Device, port string, wi
 }
 
 func (w *forwardWalk) terminal(result *Location, d *swtele.Device, p Port, known bool, window observationWindow) {
-	window, aligned := window.add(d.CollectedAt(swtele.DimMAC), w.skew)
+	window, aligned := window.Add(d.CollectedAt(swtele.DimMAC), w.skew)
 	current := aligned && d.Coverage.Complete(swtele.DimMAC) && slices.ContainsFunc(w.locator.l.MACs(w.mac), func(f ledger.MACRef) bool {
 		return f.Device == d && f.Entry.VLAN == w.vlan && f.Entry.OnPort() && swtele.InterfaceKey(f.Entry.Port) == swtele.InterfaceKey(p.Interface)
 	})
@@ -67,7 +67,7 @@ func (w *forwardWalk) terminal(result *Location, d *swtele.Device, p Port, known
 	}
 	if p.Role == string(topology.RoleEdge) || known && p.Role == string(topology.RoleInfra) {
 		for _, sample := range portEvidence(d, p.Interface, known) {
-			if _, ok := window.add(sample, w.skew); ok {
+			if _, ok := window.Add(sample, w.skew); ok {
 				p.RoleObservedAt = sample
 				if !slices.ContainsFunc(result.Access, func(existing Port) bool {
 					return existing.Mgmt == p.Mgmt && swtele.InterfaceKey(existing.Interface) == swtele.InterfaceKey(p.Interface)
@@ -106,7 +106,7 @@ func (w *forwardWalk) followPeers(result *Location, d *swtele.Device, p Port, wi
 			uncertain = true
 			continue
 		}
-		nextWindow, ok := window.add(next.CollectedAt(swtele.DimMAC), w.skew)
+		nextWindow, ok := window.Add(next.CollectedAt(swtele.DimMAC), w.skew)
 		if !ok || !next.Coverage.Complete(swtele.DimMAC) {
 			p.Reason = "下游转发表覆盖或时间不满足关联要求"
 			result.Candidates = append(result.Candidates, p)

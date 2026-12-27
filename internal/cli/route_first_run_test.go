@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	nsnap "github.com/gatework/netops/store/snapshot"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	nsnap "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
@@ -110,7 +110,16 @@ func TestFirstRouteWithoutNamedEnvironment(t *testing.T) {
 		args := append([]string{"route", tc.ip, "--offline"}, tc.flags...)
 		rc := cli.Run(t.Context(), args, cli.Env{Home: home, Stdout: &out, Stderr: &diag})
 		if len(tc.flags) > 0 {
-			if rc != tc.code || !json.Valid(out.Bytes()) || strings.TrimSpace(diag.String()) != "operation_failed" {
+			var doc struct {
+				RequestID string `json:"request_id"`
+				Status    string `json:"status"`
+			}
+			var log struct {
+				RequestID string `json:"request_id"`
+				Issue     string `json:"issue"`
+			}
+			if rc != tc.code || json.Unmarshal(out.Bytes(), &doc) != nil || doc.Status != "partial" || doc.RequestID == "" ||
+				json.Unmarshal(diag.Bytes(), &log) != nil || log.Issue != "operation_failed" || log.RequestID != doc.RequestID {
 				t.Errorf("partial machine route: %d %s%s", rc, &out, &diag)
 			}
 			continue

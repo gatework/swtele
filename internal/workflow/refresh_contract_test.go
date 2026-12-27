@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 )
@@ -175,5 +175,74 @@ func TestLiveRejectsContradictoryResponses(t *testing.T) {
 				t.Fatalf("unverified response used by live query: %v", err)
 			}
 		})
+	}
+}
+
+func TestQueryRefreshLimitPrecedesDeviceSessions(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(1700000000, 0).UTC()
+	var devices []*swtele.Device
+	for i := range MaxQueryRefresh + 1 {
+		devices = append(devices, swtele.New(device.Device{Mgmt: netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)})}, at))
+	}
+	app := App{Now: func() time.Time { return at }, Refresher: scriptedRefresh{cancel: func() { t.Fatal("unexpected device session") }}}
+	v := &View{Ledger: ledger.New("parent", at, devices)}
+	req := RefreshRequest{Devices: devices, Dims: []evidence.Dimension{swtele.DimCPU}, Inventory: true}
+	if res, got, err := app.Refresh(t.Context(), v, req); !errors.Is(err, ErrRefreshLimit) || res.Batch != "" || got != v {
+		t.Fatalf("refresh: %+v %v", res, err)
+	}
+	if _, err := app.Live(t.Context(), devices, req.Dims); !errors.Is(err, ErrRefreshLimit) {
+		t.Fatalf("live: %v", err)
+	}
+}
+
+func TestReceiptConflictAtCommandOverridesMatchingSummary(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(1700000000, 0).UTC()
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+	d.Observe(swtele.DimCPU, evidence.StatusComplete)
+	d.Collect(swtele.DimCPU, at)
+	rc := cache.Receipt{Device: d.Identity, Source: cache.SourceCollected, Identity: cache.IdentityMatched, Dimensions: []cache.DimensionReceipt{{
+		Dimension: swtele.DimCPU, Status: evidence.StatusComplete, Source: cache.SourceCollected, ObservedAt: at,
+		Commands: []cache.CommandReceipt{{Command: "display cpu-usage", Source: cache.SourceCollected, ObservedAt: at}},
+	}}}
+	h := d.Identity.Mgmt.String()
+	m := ledger.Manifest{Devices: []string{h}, Receipts: []cache.Receipt{rc}}
+	if !m.Round().Status(d, swtele.DimCPU).Complete() {
+		t.Fatal("valid ledger data depends on snapshot or environment commit")
+	}
+	rc.Dimensions[0].Commands[0].Identity = cache.IdentityMismatch
+	m.Receipts[0].Stored, m.Receipts[0].BatchStored = true, true
+	if m.Round().HostGap(h) != "identity_mismatch" || admitsCapture(&rc, d) {
+		t.Fatal("mismatched observation admitted")
+	}
+	f := cache.Freshness{Receipt: &rc}
+	if accepted, complete := AcceptRuntime(&f, d, cache.ModeLive, at); accepted || complete || f.Failure != failure.CodeDrifted {
+		t.Fatalf("live: %+v", f)
+	}
+}
+
+type failedParentInput struct {
+	Source
+	err error
+}
+
+func (s failedParentInput) Load(context.Context, netip.Addr) (capture.Capture, error) {
+	return capture.Capture{}, s.err
+}
+
+func TestUnreadableParentIsNotACacheMiss(t *testing.T) {
+	t.Parallel()
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, time.Now())
+	if _, ok, err := (&App{}).parentInput(t.Context(), d, evidence.DigestString("input"), []Source{failedParentInput{err: ledger.ErrNoInput}}); ok || err != nil {
+		t.Fatalf("cache miss: %v", err)
+	}
+	cause := errors.New("cache I/O error")
+	app := App{OpenSource: func(string) (Source, error) { return nil, cause }}
+	if _, err := app.parentSources("archive", &cancelingSource{}); !errors.Is(err, cause) || failure.Primary(err) != failure.CodeStorage {
+		t.Fatalf("source open failure: %v", err)
+	}
+	if _, ok, err := app.parentInput(t.Context(), d, evidence.DigestString("input"), []Source{failedParentInput{err: cause}}); ok || !errors.Is(err, cause) || failure.Primary(err) != failure.CodeStorage {
+		t.Fatalf("source read failure: %v", err)
 	}
 }

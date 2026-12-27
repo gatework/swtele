@@ -11,19 +11,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/secret"
-	"github.com/gatework/netops/store/recording"
-	nsnap "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/assess"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/secret"
+	"github.com/gatework/netops/v2/store/recording"
+	nsnap "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
@@ -64,9 +66,11 @@ func (f *fakeDialer) Open(ctx context.Context, d device.Device, fn func(context.
 	return fn(ctx, fakeSession{f}), nil
 }
 
-func (f *fakeDialer) CanConnect(context.Context, device.Device) bool { return true }
+func (f *fakeDialer) CheckCredentials(ctx context.Context, _ device.Device) error { return ctx.Err() }
 
-func (s fakeSession) Collect(_ context.Context, cmds []string) (capture.Capture, error) {
+func (s fakeSession) Identity() cache.IdentityStatus { return cache.IdentityMatched }
+
+func (s fakeSession) Collect(_ context.Context, cmds []string, _ *budget.Budget) (capture.Capture, error) {
 	c := capture.Capture{Prompt: "<sw1>"}
 	for _, cmd := range cmds {
 		s.d.asked = append(s.d.asked, cmd)
@@ -359,5 +363,64 @@ func TestOfflineLoadsInventoryWithoutCredentials(t *testing.T) {
 	}
 	if r.App.Collector != nil || r.App.Refresher != nil {
 		t.Fatal("offline mode installed network collector")
+	}
+}
+
+func TestCredentialFailureCauses(t *testing.T) {
+	t.Parallel()
+	d := device.Device{ID: "leaf", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}
+	c := &collector{inv: fixtureInventory(t, d), creds: credentialSource(func() (map[string]string, error) { return nil, nboot.ErrConfig })}
+	denied := (operator.Operation{}).WithDeviceAuthorization(t.Context(), func(string, device.Device) bool { return false })
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		ctx   context.Context
+		cause error
+		code  failure.Code
+	}{
+		{denied, operator.ErrDenied, failure.CodeRejected},
+		{cancelled, context.Canceled, failure.CodeCancelled},
+		{t.Context(), nboot.ErrConfig, failure.CodeInvalid},
+	} {
+		if err := c.CheckCredentials(tc.ctx, d); !errors.Is(err, tc.cause) || failure.Primary(err) != tc.code {
+			t.Fatalf("preflight %s: %v", tc.code, err)
+		}
+		if err, _ := c.Open(tc.ctx, d, nil); !errors.Is(err, tc.cause) {
+			t.Fatalf("open %s: %v", tc.code, err)
+		}
+		out, err := c.full(tc.ctx, []device.Device{d}, workflow.CollectionEvents{})
+		if !errors.Is(err, tc.cause) || errors.Is(err, ErrNoCredentials) || len(out.Receipts) != 1 || out.Receipts[0].Failure != tc.code {
+			t.Fatalf("receipt %s: %v", tc.code, err)
+		}
+	}
+}
+
+func TestCacheMembersIncludeSharedEnvironmentOverrides(t *testing.T) {
+	t.Parallel()
+	env := nboot.Env{App: App, Home: t.TempDir()}
+	dir := filepath.Join(env.ConfigDir(), "environments")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"lab.yml": "inventory: devices.yml\n", "devices.yml": "devices:\n- {id: leaf, mgmt: 192.0.2.9, platform: h3c, site: original}\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := Settings{Environment: "lab", Offline: true}
+	r, err := LoadSettings(t.Context(), env, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := netip.MustParseAddr("192.0.2.9")
+	if err := r.EditDevice(t.Context(), "update", addr, []string{"site"}, func(d *device.Device) { d.Site = "edited" }); err != nil {
+		t.Fatal(err)
+	}
+	profile, members, err := CacheMembers(t.Context(), env, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, ok := members.ByAddr(addr); !ok || d.Site != "edited" || profile.Name != "lab" {
+		t.Fatal("cache lookup ignored environment inventory override")
 	}
 }

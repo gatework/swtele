@@ -6,9 +6,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/lifecycle"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/lifecycle"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/check"

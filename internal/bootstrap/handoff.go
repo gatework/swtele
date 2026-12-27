@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/environment"
 
 	"github.com/gatework/swtele/adapter/observations"
 	"github.com/gatework/swtele/internal/workflow"
@@ -98,7 +98,10 @@ func (round *CollectionRound) readHandoff(ctx context.Context, snap *overlay.Sna
 		return false, "invalid_producer_receipt"
 	}
 	r := &m.Receipt
-	if !r.Stored || r.Source == cache.SourceUnavailable {
+	if ledger.IdentityConflict(*r) || ledger.CaptureConflict(m.Capture) {
+		return false, "identity_mismatch"
+	}
+	if !r.BatchStored || r.Source == cache.SourceUnavailable {
 		if r.Failure != "" {
 			return false, "producer_" + string(r.Failure)
 		}

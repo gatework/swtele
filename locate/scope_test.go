@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 
 	"github.com/gatework/swtele/ledger"
@@ -263,5 +263,26 @@ func TestDownstreamRetainsEachAggregateBranch(t *testing.T) {
 	peer.Collect(swtele.DimNeighbors, l.At)
 	if got := follow(); got.Confidence != locate.Candidate || len(got.Candidates) != 2 {
 		t.Fatalf("stale branch competes with current branch: %+v", got)
+	}
+}
+
+func TestMACOnOnePortInMultipleVLANs(t *testing.T) {
+	t.Parallel()
+	base := fleet()
+	edge := base.Device("access")
+	client := mac("0200-0000-0088")
+	for _, vlan := range []int{10, 20, 20} {
+		edge.L2.MACs = append(edge.L2.MACs, swtele.MACEntry{MAC: client, VLAN: vlan, Port: "GE1/0/7", Kind: swtele.MACDynamic})
+	}
+	l := ledger.New("multi", base.At, base.Devices())
+	g := topology.Build(l)
+	locateClient := func(vlan int) locate.Location {
+		return locate.New(l, g, locate.Options{VLAN: vlan}).Locate(client.String())
+	}
+	if got := locateClient(0); got.Confidence != locate.Ambiguous || len(got.Access) != 2 {
+		t.Fatalf("cross-VLAN evidence collapsed: %+v", got)
+	}
+	if got := locateClient(20); len(got.Access) != 1 || got.Access[0].VLAN != 20 {
+		t.Fatalf("selected VLAN lost: %+v", got)
 	}
 }

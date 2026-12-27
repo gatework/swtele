@@ -10,10 +10,10 @@ import (
 	"time"
 
 	"github.com/gatework/net-connector/profiles"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/parse"
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/parse"
+	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -28,7 +28,7 @@ func Overlay(ctx context.Context, dev *swtele.Device, text string, at time.Time)
 		return fmt.Errorf("comware: config: %w", err)
 	}
 	c := &swtele.DeviceConfig{At: at.UTC(), Source: "backup", Ports: map[string]*swtele.PortConfig{}, IRFPriority: map[int]int{}}
-	for _, n := range doc.Root().Children {
+	for n := range doc.Root().Children() {
 		globalLine(c, n)
 	}
 	dev.Config = c
@@ -37,7 +37,7 @@ func Overlay(ctx context.Context, dev *swtele.Device, text string, at time.Time)
 }
 
 func globalLine(c *swtele.DeviceConfig, n *parse.Node) {
-	f := strings.Fields(n.Text)
+	f := strings.Fields(n.Text())
 	if len(f) == 0 {
 		return
 	}
@@ -52,23 +52,23 @@ func globalLine(c *swtele.DeviceConfig, n *parse.Node) {
 		if id := clidoc.Int(f[1]); id.OK {
 			v := swtele.VLAN{ID: id.V}
 			for _, ch := range n.ChildrenWithPrefix("name") {
-				v.Name = strings.TrimSpace(strings.TrimPrefix(ch.Text, "name"))
+				v.Name = strings.TrimSpace(strings.TrimPrefix(ch.Text(), "name"))
 			}
 			c.VLANs = append(c.VLANs, v)
 		}
-	case n.Text == "stp global enable":
+	case n.Text() == "stp global enable":
 		c.STPEnabled = swtele.Some(true)
-	case n.Text == "undo stp global enable":
+	case n.Text() == "undo stp global enable":
 		c.STPEnabled = swtele.Some(false)
 	case len(f) == 3 && f[0] == "stp" && f[1] == "mode":
 		c.STPMode = f[2]
-	case n.Text == "stp bpdu-protection":
+	case n.Text() == "stp bpdu-protection":
 		c.BPDUProtection = swtele.Some(true)
 	case f[0] == "stp" && len(f) >= 3 && f[len(f)-2] == "priority" && (len(f) == 3 || f[1] == "instance" && f[2] == "0"):
 		c.STPPriority = clidoc.Int(f[len(f)-1])
-	case n.Text == "lldp global enable":
+	case n.Text() == "lldp global enable":
 		c.LLDP = swtele.Some(true)
-	case n.Text == "undo lldp global enable":
+	case n.Text() == "undo lldp global enable":
 		c.LLDP = swtele.Some(false)
 	case len(f) == 5 && f[0] == "irf" && f[1] == "member" && f[3] == "priority":
 		if id, p := clidoc.Int(f[2]), clidoc.Int(f[4]); id.OK && p.OK {
@@ -128,8 +128,8 @@ func prefix(addr, mask string) (netip.Prefix, bool) {
 func portConfig(c *swtele.DeviceConfig, name string, n *parse.Node) *swtele.PortConfig {
 	p := &swtele.PortConfig{}
 	ps := &portState{trunk: set.New[int](set.Range[int]{Min: 1, Max: 1})} // Comware trunks permit VLAN 1 by default
-	for _, ch := range n.Children {
-		portLine(c, name, p, ps, ch.Text)
+	for ch := range n.Children() {
+		portLine(c, name, p, ps, ch.Text())
 	}
 	finishPort(name, p, ps)
 	return p

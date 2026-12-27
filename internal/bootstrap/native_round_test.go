@@ -9,13 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/environment"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
@@ -43,8 +43,16 @@ func TestFullCollectionBindsGuardedConfigAndUsesObservedFeatures(t *testing.T) {
 		t.Fatalf("guarded config metadata %+v; batch %s", b, ir.Manifest.Batch)
 	}
 	for _, want := range []string{"display bgp peer ipv4 unicast", "display ip routing-table all-routes", "display ipv6 routing-table"} {
-		if !slices.Contains(f.dial.asked, want) {
-			t.Errorf("missing feature read %q", want)
+		o, ok := received.Output(want)
+		if !slices.Contains(f.dial.asked, want) || !ok || o.CollectionID == "" || o.CollectionID == received.Outputs[0].CollectionID || o.Identity != cache.IdentityMatched {
+			t.Errorf("missing feature evidence %q", want)
+		}
+		for _, dim := range vendors.CommandDimensions(d.Platform, want) {
+			if !slices.ContainsFunc(model.Acquisition[dim].Commands, func(proof cache.CommandReceipt) bool {
+				return proof.Command == want && proof.Digest == o.Digest() && matchesCollection(o, proof)
+			}) {
+				t.Errorf("missing ledger proof for %q in %s", want, dim)
+			}
 		}
 	}
 	raw, err := snapshot.ReadDir(t.Context(), filepath.Join(filepath.Dir(f.c.raw.Root()), "configurations", "procedures", string(b.Procedure), d.Mgmt.String()))
@@ -89,12 +97,12 @@ func TestFullCollectionReusesOnlySignedCurrentCommands(t *testing.T) {
 	ver := "display version"
 	cfg := "display current-configuration"
 	makeOutput := func(cmd, body string) capture.Output {
-		return capture.Output{Command: cmd, Raw: cmd + "\n" + body + "\n<sw1>", Prompt: "<sw1>", RecordedAt: at}
+		return capture.Output{Command: cmd, Raw: cmd + "\n" + body + "\n<sw1>", Prompt: "<sw1>", RecordedAt: at, CollectionID: "producer", Identity: cache.IdentityUnavailable}
 	}
 	raw.Outputs = []capture.Output{makeOutput(ver, answers[ver]), makeOutput(cfg, "sysname shared\nreturn"), makeOutput("display cpu-usage", "corrupt")}
 	var rec []cache.CommandReceipt
 	for _, o := range raw.Outputs {
-		rec = append(rec, cache.CommandReceipt{Command: o.Command, Source: cache.SourceCollected, ObservedAt: o.RecordedAt, Digest: o.Digest()})
+		rec = append(rec, cache.CommandReceipt{Command: o.Command, Source: cache.SourceCollected, ObservedAt: o.RecordedAt, Digest: o.Digest(), CollectionID: o.CollectionID, Identity: o.Identity})
 	}
 	rec[2].Digest = evidence.DigestString("different")
 	prepared := false
@@ -114,7 +122,7 @@ func TestFullCollectionReusesOnlySignedCurrentCommands(t *testing.T) {
 	}
 	for _, dim := range []evidence.Dimension{swtele.DimConfigBackup, swtele.DimVersion} {
 		obs := got.Acquisition[dim]
-		if len(obs.Commands) != 1 || obs.Commands[0].Source != cache.SourceReused || !obs.ObservedAt.Equal(at) {
+		if len(obs.Commands) != 1 || obs.Commands[0].Source != cache.SourceReused || obs.Commands[0].CollectionID != "producer" || obs.Commands[0].Identity != cache.IdentityUnavailable || !obs.ObservedAt.Equal(at) {
 			t.Errorf("wrong reused source or time for %s", dim)
 		}
 	}
@@ -131,6 +139,13 @@ func TestFullCollectionReusesOnlySignedCurrentCommands(t *testing.T) {
 		{"future read", func(c *capture.Capture, rs []cache.CommandReceipt) {
 			c.Outputs[0].RecordedAt = time.Now().Add(time.Hour)
 			rs[0].ObservedAt = c.Outputs[0].RecordedAt
+		}},
+		{"changed collection", func(_ *capture.Capture, rs []cache.CommandReceipt) { rs[0].CollectionID = "foreign" }},
+		{"unbound identity", func(c *capture.Capture, rs []cache.CommandReceipt) {
+			c.Outputs[0].Identity = cache.IdentityMatched
+			c.Outputs[0].CollectionID = ""
+			rs[0].CollectionID = ""
+			rs[0].Identity = cache.IdentityMatched
 		}},
 		{"unproven body", func(c *capture.Capture, _ []cache.CommandReceipt) { c.Outputs[0].Raw += "x" }},
 	} {
@@ -242,12 +257,18 @@ func TestNativeTransportTimeoutContinuesOnOneNewSession(t *testing.T) {
 	d := f.c.inv.all[0]
 	sel, _ := device.ParseSelector(d.Mgmt.String())
 	f.dial.stopAt = "display link-aggregation verbose"
-	cr, _, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{})
+	var observed capture.Capture
+	cr, _, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{Observe: func(raw capture.Capture) error { observed = raw; return nil }})
 	if err != nil || len(f.dial.opened) != 2 || f.dial.configReads != 1 || !slices.Equal(f.dial.asked, f.c.Plan(d, nil).Commands) {
 		t.Fatalf("interrupted read: sessions=%d backup=%d remaining=%d err=%v", len(f.dial.opened), f.dial.configReads, len(f.dial.asked), err)
 	}
 	if !slices.Contains(cr.Partial, d.Mgmt.String()) || cr.Receipts[0].Failure != failure.CodeTimeout {
 		t.Fatal("lost first terminal failure")
+	}
+	first, ok := observed.Output(f.dial.stopAt)
+	last := observed.Outputs[len(observed.Outputs)-1]
+	if !ok || first.CollectionID == "" || first.CollectionID == last.CollectionID || last.CollectionID == "" {
+		t.Fatal("continuation lost physical exchange identity")
 	}
 	radware := f.c.Plan(device.Device{Platform: "radware"}, nil)
 	if radware.Commands[len(radware.Commands)-1] != "/info/l3/ip" {
@@ -293,5 +314,39 @@ func TestConfigReuseRejectsDeviceErrorInSuccessfulReceipt(t *testing.T) {
 		if (s.configText != "") != tc.valid || s.configRaw.Empty() == tc.valid {
 			t.Errorf("unexpected config reuse for %q", tc.raw)
 		}
+	}
+}
+
+func TestConfigProcedureRetainsEveryGuardAndOldestTime(t *testing.T) {
+	t.Parallel()
+	at := time.Now().UTC().Add(-time.Minute)
+	d := device.Device{ID: "fw", Mgmt: netip.MustParseAddr("192.0.2.8"), Platform: "palo_alto"}
+	state := &nativeDevice{profile: &platformPlan{config: []string{"guard", "read", "guard"}}}
+	raw := capture.Capture{DeviceKey: cache.DeviceKey(d, ""), Host: d.Mgmt}
+	for i, cmd := range state.profile.config {
+		raw.Outputs = append(raw.Outputs, capture.Output{Command: cmd, Raw: "verified", CollectionID: "one-exchange", Identity: cache.IdentityMatched, RecordedAt: at.Add(time.Duration(i) * time.Second)})
+	}
+	a, err := openNativeConfigArchive(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.save(t.Context(), state, "config", raw, nil, cache.SourceCollected); err != nil {
+		t.Fatal(err)
+	}
+	dim := state.configReceipt()
+	if !dim.ObservedAt.Equal(at) || !state.backup.Backup.At.Equal(at.Add(2*time.Second)) || len(dim.Commands) != 3 || dim.Identity != cache.IdentityMatched {
+		t.Fatalf("multi-step configuration summary: %+v", dim)
+	}
+	rc := cache.Receipt{Device: d, Source: cache.SourceCollected, Identity: dim.Identity, Dimensions: []cache.DimensionReceipt{dim}}
+	if _, err := environment.AttestedMember(rc, raw); err != nil {
+		t.Fatal(err)
+	}
+	digest := procedureDigest(raw)
+	raw.Outputs[2].CollectionID = "different"
+	if procedureDigest(raw) == digest {
+		t.Fatal("procedure ignored a substituted guard")
+	}
+	if _, err := environment.AttestedMember(rc, raw); err == nil {
+		t.Fatal("accepted mismatched guard proof")
 	}
 }

@@ -12,10 +12,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/lifecycle"
-	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/report"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/check"
@@ -28,47 +27,16 @@ func (s *session) assess(ctx context.Context) ([]workflow.DeviceAssessment, erro
 	for _, d := range s.devs {
 		in[d] = true
 	}
-	res, err := s.v.Assess(ctx, s.r.Policy, func(d *swtele.Device) bool { return in[d] })
+	res, err := s.v.AssessWith(ctx, s.r.Policy, func(d *swtele.Device) bool { return in[d] }, workflow.AssessmentOptions{
+		Lifecycle: s.r.Lifecycle, Logger: s.r.Logger,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("风险评估失败：%w", err)
-	}
-	if s.r.Lifecycle != nil {
-		verdicts := s.v.Lifecycle(*s.r.Lifecycle, s.devs)
-		for n := range res {
-			v := verdicts[res[n].Device]
-			res[n].Lifecycle = v.Status
-			if !v.Compliant() {
-				f := lifecycleFinding(v)
-				res[n].Assessment.Findings = append(res[n].Assessment.Findings, f)
-				res[n].Assessment.Counts[f.Severity]++
-			}
-		}
 	}
 	return res, nil
 }
 
-var lifecycleText = map[lifecycle.Status]string{
-	lifecycle.StatusBlocked: "运行禁用版本", lifecycle.StatusEndOfSupport: "软件已停止支持",
-	lifecycle.StatusBelowMinimum: "版本低于最低要求", lifecycle.StatusEndOfSupportSoon: "软件即将停止支持",
-	lifecycle.StatusNotTarget: "版本不是标准版本", lifecycle.StatusEndOfSale: "已停售",
-	lifecycle.StatusUnknown: "版本未知", lifecycle.StatusUnmanaged: "无适用的版本规则", lifecycle.StatusCompliant: "合规",
-}
-
-// lifecycleFinding renders a verdict as a finding about the device.
-func lifecycleFinding(v lifecycle.Verdict) assess.Finding {
-	f := v.Finding()
-	f.Fields = append(f.Fields, evidence.Field{Key: "mgmt", Value: v.Device.Mgmt.String()})
-	f.Subject = assess.NewSubject("device", v.Device.Name)
-	f.Title = lifecycleText[v.Status]
-	f.Detail = fmt.Sprintf("当前 %s", dash(v.Version))
-	if v.Target != "" {
-		f.Detail += "，标准版本 " + v.Target
-	}
-	if v.Rule != "" {
-		f.Detail += "（规则 " + v.Rule + "）"
-	}
-	return f
-}
+var lifecycleText = workflow.LifecycleLabels()
 
 // filter returns the findings at or above floor whose rule starts with
 // rule, most severe first.
@@ -138,15 +106,55 @@ func (a *app) assessmentCoverage(cmd *cobra.Command, res []workflow.DeviceAssess
 	if err != nil {
 		return err
 	}
+	coverage := f.coverage(cat, res)
+	if coverage.Devices == 0 {
+		return nil
+	}
+	if a.freshness != nil {
+		a.freshness.Assessment = &coverage
+	}
+	if !a.quiet && !a.json {
+		fmt.Fprintf(cmd.ErrOrStderr(), "%d 台设备共 %d 项规则未能评估，失败 %d 项，跳过 %d 项", coverage.Devices, coverage.Failed+coverage.Skipped, coverage.Failed, coverage.Skipped)
+		if len(coverage.Missing) > 0 {
+			fmt.Fprintf(cmd.ErrOrStderr(), "，缺少完整观测：%s", strings.Join(coverage.Missing, "、"))
+		}
+		fmt.Fprintln(cmd.ErrOrStderr())
+		for _, r := range coverage.Reasons {
+			if r.State == assess.RuleFailed || len(f.rules) > 0 {
+				fmt.Fprintf(cmd.ErrOrStderr(), "  %s %s × %d\n", r.Rule, r.Reason, r.Count)
+			}
+		}
+	}
+	// A catalog-wide inspection includes rules not applicable to every platform.
+	// An explicitly requested rule, by contrast, must be evaluated.
+	if coverage.Failed > 0 || cmd.Flags().Changed("rule") {
+		a.readErr = errors.Join(a.readErr, errors.New("所选风险规则未完成评估"))
+	}
+	return nil
+}
+
+func (f *riskFilters) coverage(cat *assess.Catalog[*check.Target], res []workflow.DeviceAssessment) ruleCoverage {
 	missing := map[string]bool{}
-	devices, skipped := 0, 0
+	var coverage ruleCoverage
+	type key struct {
+		rule   assess.RuleID
+		state  assess.RuleState
+		reason assess.Reason
+	}
+	counts := map[key]int{}
 	for _, da := range res {
-		before := skipped
+		affected := false
 		for _, o := range da.Assessment.Rules {
 			if !f.missingRule(cat, da.Device, o) {
 				continue
 			}
-			skipped++
+			affected = true
+			counts[key{o.Rule, o.State, o.Reason}]++
+			if o.State == assess.RuleFailed {
+				coverage.Failed++
+			} else {
+				coverage.Skipped++
+			}
 			for _, dim := range o.Missing {
 				if dim == check.DimRoutingPeers {
 					missing[string(swtele.DimBGP)], missing[string(swtele.DimOSPF)] = true, true
@@ -155,20 +163,18 @@ func (a *app) assessmentCoverage(cmd *cobra.Command, res []workflow.DeviceAssess
 				missing[string(dim)] = true
 			}
 		}
-		if skipped != before {
-			devices++
+		if affected {
+			coverage.Devices++
 		}
 	}
-	if skipped > 0 {
-		coverage := ruleCoverage{devices, skipped, slices.Sorted(maps.Keys(missing))}
-		if a.freshness != nil {
-			a.freshness.Assessment = &coverage
-		}
-		if !a.quiet && !a.json {
-			fmt.Fprintf(cmd.ErrOrStderr(), "%d 台设备共 %d 项规则未能评估，缺少完整观测：%s\n", devices, skipped, strings.Join(coverage.Missing, "、"))
-		}
+	coverage.Missing = slices.Sorted(maps.Keys(missing))
+	for k, n := range counts {
+		coverage.Reasons = append(coverage.Reasons, ruleReason{Rule: k.rule, State: k.state, Reason: k.reason, Count: n})
 	}
-	return nil
+	slices.SortFunc(coverage.Reasons, func(x, y ruleReason) int {
+		return cmp.Or(cmp.Compare(x.Rule, y.Rule), cmp.Compare(x.State, y.State), cmp.Compare(x.Reason, y.Reason))
+	})
+	return coverage
 }
 
 func (f *riskFilters) missingRule(cat *assess.Catalog[*check.Target], d *swtele.Device, o assess.RuleOutcome) bool {
@@ -179,16 +185,25 @@ func (f *riskFilters) missingRule(cat *assess.Catalog[*check.Target], d *swtele.
 	if !ok || f.category != "" && string(r.Meta().Category) != f.category {
 		return false
 	}
-	if strings.HasPrefix(string(o.Rule), "stack.mad_") && d.Coverage.Complete(swtele.DimStack) && (d.Stack == nil || d.Stack.Kind != swtele.StackIRF || len(d.Stack.Members) == 1) {
+	if o.State == assess.RuleSkipped && strings.HasPrefix(string(o.Rule), "stack.mad_") && d.Coverage.Complete(swtele.DimStack) && (d.Stack == nil || d.Stack.Kind != swtele.StackIRF || len(d.Stack.Members) == 1) {
 		return false
 	}
 	return true
 }
 
+type ruleReason struct {
+	Rule   assess.RuleID    `json:"rule"`
+	State  assess.RuleState `json:"state"`
+	Reason assess.Reason    `json:"reason"`
+	Count  int              `json:"count"`
+}
+
 type ruleCoverage struct {
-	Devices int      `json:"devices"`
-	Skipped int      `json:"skipped"`
-	Missing []string `json:"missing_dimensions,omitempty"`
+	Failed  int          `json:"failed"`
+	Reasons []ruleReason `json:"reasons"`
+	Devices int          `json:"devices"`
+	Skipped int          `json:"skipped"`
+	Missing []string     `json:"missing_dimensions,omitempty"`
 }
 
 // select applies the filters; with --new or --resolved it compares with

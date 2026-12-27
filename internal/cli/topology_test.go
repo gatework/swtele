@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	nboot "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
@@ -70,23 +70,25 @@ func TestTopologyAndDiscoverySelectedEvidence(t *testing.T) {
 		return out.String()
 	}
 	var peers struct {
-		Schema string
-		Result []query.RoutingPeer
+		Schema, Operation string
+		ResultVersion     int `json:"result_version"`
+		Result            []query.RoutingPeer
 	}
 	if err := json.Unmarshal([]byte(run("topology", "peers", "leaf", "--protocol", "ospf", "--vrf", "default", "--json")), &peers); err != nil ||
-		peers.Schema != "swtele.topology.peers.v2" || len(peers.Result) != 1 || len(peers.Result[0].Links) != 1 ||
+		peers.Schema != "gatework.operation.v2" || peers.Operation != "swtele.topology.peers" || peers.ResultVersion != 2 || len(peers.Result) != 1 || len(peers.Result[0].Links) != 1 ||
 		peers.Result[0].Links[0].Device != "agg" || !peers.Result[0].Established || peers.Result[0].Coverage != evidence.StatusComplete {
 		t.Fatalf("unexpected routing peers: %+v (%v)", peers, err)
 	}
 	for hops, want := range map[string]int{"1": 1, "2": 2} {
 		var doc struct {
-			Schema string
-			Result []struct {
+			Schema, Operation string
+			ResultVersion     int `json:"result_version"`
+			Result            []struct {
 				From, To struct{ Device, Port, Mgmt string }
 				State    string
 			}
 		}
-		if err := json.Unmarshal([]byte(run("topology", "leaf", "--hops", hops, "--state", "confirmed", "--json")), &doc); err != nil || doc.Schema != "swtele.topology.v2" || len(doc.Result) != want {
+		if err := json.Unmarshal([]byte(run("topology", "leaf", "--hops", hops, "--state", "confirmed", "--json")), &doc); err != nil || doc.Schema != "gatework.operation.v2" || doc.Operation != "swtele.topology" || doc.ResultVersion != 2 || len(doc.Result) != want {
 			t.Fatalf("hops %s: %d rows, %v", hops, len(doc.Result), err)
 		}
 		for _, r := range doc.Result {
@@ -96,13 +98,14 @@ func TestTopologyAndDiscoverySelectedEvidence(t *testing.T) {
 		}
 	}
 	var found struct {
-		Schema string
-		Result []struct {
+		Schema, Operation string
+		ResultVersion     int `json:"result_version"`
+		Result            []struct {
 			topology.Candidate
 			Observers []struct{ Device, Port string } `json:"seen_by"`
 		}
 	}
-	if err := json.Unmarshal([]byte(run("discover", "leaf", "--json")), &found); err != nil || found.Schema != "swtele.discover.v2" || len(found.Result) != 1 ||
+	if err := json.Unmarshal([]byte(run("discover", "leaf", "--json")), &found); err != nil || found.Schema != "gatework.operation.v2" || found.Operation != "swtele.discover" || found.ResultVersion != 2 || len(found.Result) != 1 ||
 		found.Result[0].Mgmt.String() != "192.0.2.9" || len(found.Result[0].Observers) != 1 || found.Result[0].Observers[0].Device != "leaf" {
 		t.Fatalf("unexpected discovery evidence: %+v (%v)", found, err)
 	}

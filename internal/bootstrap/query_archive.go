@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/history"
@@ -131,6 +131,11 @@ func (a ArchiveReader) DeviceTable(ctx context.Context, id, device string, dim e
 // Risks returns the recorded assessments without running current rules.
 func (a ArchiveReader) Risks(ctx context.Context, from, to time.Time) ([]history.Risk, error) {
 	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) ([]history.Risk, error) { return h.Risks(ctx, from, to) })
+}
+
+// Gaps reports the unavailable side of each archived comparison.
+func (a ArchiveReader) Gaps(ctx context.Context, from, to time.Time) ([]history.ComparisonGap, error) {
+	return archiveRead(ctx, a.r.database(), func(h *sqlite.History) ([]history.ComparisonGap, error) { return h.Gaps(ctx, from, to) })
 }
 
 // Changes returns the differences saved at publication or backfill.

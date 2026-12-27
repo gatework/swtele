@@ -1,37 +1,23 @@
 package path
 
 import (
-	"time"
-
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/locate"
+	"github.com/gatework/swtele/topology"
 )
 
-type sampleWindow struct{ first, last time.Time }
-
-func (w sampleWindow) add(at time.Time) sampleWindow {
-	if at.IsZero() {
-		return w
-	}
-	if w.first.IsZero() || at.Before(w.first) {
-		w.first = at
-	}
-	if w.last.IsZero() || at.After(w.last) {
-		w.last = at
-	}
-	return w
-}
+type sampleWindow = topology.Window
 
 func accessWindow(win sampleWindow, end locate.Location, gw locate.Gateway) sampleWindow {
 	for _, b := range end.Bindings {
 		if b.Mgmt == gw.Mgmt && routingVRF(b.VRF) == routingVRF(gw.VRF) {
-			win = win.add(b.ObservedAt)
+			win = win.With(b.ObservedAt)
 		}
 	}
 	for _, p := range end.Access {
 		if len(end.Access) == 1 || p.Mgmt == gw.Mgmt {
-			win = win.add(p.ObservedAt).add(p.RoleObservedAt)
+			win = win.With(p.ObservedAt).With(p.RoleObservedAt)
 		}
 	}
 	return win
@@ -55,7 +41,7 @@ func includeLinks(w *sampleWindow, hops []Hop) bool {
 			if at.IsZero() || !h.Device.Coverage.Complete(dim) {
 				return false
 			}
-			*w = w.add(at)
+			*w = w.With(at)
 		}
 	}
 	return true
@@ -87,10 +73,10 @@ func (t *Tracer) pathContemporaneous(r *Result) bool {
 			if step.ObservedAt.IsZero() {
 				return false
 			}
-			win = win.add(step.ObservedAt)
+			win = win.With(step.ObservedAt)
 		}
 	}
-	return win.last.Sub(win.first) <= t.x.ObservationSkew()
+	return win.Within(t.x.ObservationSkew())
 }
 
 func (t *Tracer) endpointWindow(win sampleWindow, end locate.Location) (sampleWindow, bool) {
@@ -100,17 +86,17 @@ func (t *Tracer) endpointWindow(win sampleWindow, end locate.Location) (sampleWi
 		if at.IsZero() {
 			return win, false
 		}
-		win = win.add(at)
+		win = win.With(at)
 		return win, true
 	}
 	for _, p := range end.Access {
 		if p.ObservedAt.IsZero() || p.RoleObservedAt.IsZero() {
 			return win, false
 		}
-		win = win.add(p.ObservedAt).add(p.RoleObservedAt)
+		win = win.With(p.ObservedAt).With(p.RoleObservedAt)
 	}
 	for _, b := range end.Bindings {
-		win = win.add(b.ObservedAt)
+		win = win.With(b.ObservedAt)
 	}
 	return win, true
 }

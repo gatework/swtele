@@ -1,8 +1,10 @@
 package overlay
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"time"
@@ -61,30 +63,22 @@ func EndpointObservations(ctx context.Context, l *ledger.Ledger, g *topology.Gra
 	sources := endpointSources(snaps)
 	skew := opts.MaxSkew
 	attachAPs := APAttachments(l, g, skew)
-	wired := map[netip.Addr]int{}
-	for _, s := range rows {
-		wired[s.IP]++
+	wired := map[netip.Addr][]int{}
+	for i, s := range rows {
+		wired[s.IP.Unmap()] = append(wired[s.IP.Unmap()], i)
 	}
-	for i := range rows {
+	addresses := map[netip.Addr]bool{}
+	for _, src := range sources {
+		for ip := range src.ips {
+			addresses[ip] = true
+		}
+	}
+	for _, ip := range slices.SortedFunc(maps.Keys(addresses), netip.Addr.Compare) {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("overlay: resolve endpoint: %w", err)
 		}
-		s := &rows[i]
-		if wired[s.IP] != 1 {
-			continue
-		}
-		if subset := matchingSources(sources, s.IP); len(subset) > 0 {
-			found := Locate(subset, s.IP, Scope{}, skew)
-			attachAPs(&found)
-			enrichObservation(l, g, s, found, opts, skew)
-		}
-	}
-	for _, ip := range unboundAddresses(sources, wired) {
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("overlay: resolve external endpoint: %w", err)
-		}
 		subset := matchingSources(sources, ip)
-		found := Locate(subset, ip, Scope{}, skew)
+		found := Locate(subset, ip, Scope{VRF: opts.VRF, VLAN: opts.VLAN}, skew)
 		for _, group := range found.EndpointGroups() {
 			m := group.Matches[0]
 			mac, err := swtele.ParseMAC(m.MAC)
@@ -92,29 +86,55 @@ func EndpointObservations(ctx context.Context, l *ledger.Ledger, g *topology.Gra
 				continue
 			}
 			attachAPs(&group)
+			if s := wiredObservation(rows, wired[ip], mac, &group); s != nil {
+				enrichObservation(l, g, s, group, opts, skew)
+				continue
+			}
+			if opts.Site != "" {
+				continue
+			}
 			row := locate.Sighting{IP: ip, MAC: mac, VRF: m.VRF, VLAN: m.VLAN, Confidence: locate.Unknown}
 			enrichObservation(l, g, &row, group, opts, skew)
-			if group.Ambiguous {
-				row.Confidence = locate.Ambiguous
-			}
 			rows = append(rows, row)
 		}
 	}
 	return rows, nil
 }
 
-func unboundAddresses(sources []endpointSource, wired map[netip.Addr]int) []netip.Addr {
-	var extra []netip.Addr
-	for _, src := range sources {
-		for ip := range src.ips {
-			if wired[ip] == 0 {
-				wired[ip]++
-				extra = append(extra, ip)
-			}
+// Resolve a site-less observation only within one matching wired network.
+// Conflicting ARP rows in that network keep separate keys. A matching MAC
+// gains the controller evidence but never loses its ambiguity.
+func wiredObservation(rows []locate.Sighting, indexes []int, mac swtele.MAC, group *Result) *locate.Sighting {
+	b := group.Matches[0].Binding
+	var candidates []*locate.Sighting
+	for _, idx := range indexes {
+		s := &rows[idx]
+		if !sameNetwork(s.VRF, s.VLAN, b) {
+			continue
 		}
+		if len(candidates) > 0 && (s.Site != candidates[0].Site || s.VLAN != candidates[0].VLAN) {
+			group.Ambiguous = true
+			return nil
+		}
+		candidates = append(candidates, s)
 	}
-	slices.SortFunc(extra, netip.Addr.Compare)
-	return extra
+	var matched *locate.Sighting
+	for _, s := range candidates {
+		if s.MAC != mac {
+			s.Confidence, s.Level = locate.Ambiguous, string(locate.Ambiguous)
+			group.Ambiguous = true
+			continue
+		}
+		group.Ambiguous = group.Ambiguous || s.Confidence == locate.Ambiguous || len(s.Associations) > 0
+		matched = s
+	}
+	return matched
+}
+
+// Wireless controllers can omit the VLAN. Such a row can corroborate
+// a unique wired binding in its routing domain but cannot select a site.
+func sameNetwork(vrf string, vlan int, b Binding) bool {
+	return cmp.Or(vrf, "default") == cmp.Or(b.VRF, "default") && (vlan == 0 || b.VLAN == 0 || vlan == b.VLAN)
 }
 
 func enrichObservation(l *ledger.Ledger, g *topology.Graph, s *locate.Sighting, o Result, opts locate.Options, skew time.Duration) {
@@ -124,6 +144,9 @@ func enrichObservation(l *ledger.Ledger, g *topology.Graph, s *locate.Sighting, 
 	wired := s.Location()
 	d := Downstream(o, l, g, opts, skew)
 	s.Level, _ = AttachmentLevel(&wired, &o, d, skew)
+	if s.Level == string(locate.Ambiguous) {
+		s.Confidence = locate.Ambiguous
+	}
 	for _, m := range o.Matches {
 		if m.MAC != s.MAC.String() {
 			continue

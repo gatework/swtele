@@ -14,6 +14,7 @@ func TestInvalidQueryBeforeAcquisition(t *testing.T) {
 		name string
 		args []string
 	}{
+		{name: "negative offset", args: []string{"devices", "--offset=-1"}},
 		{name: "empty speed", args: []string{"optics", "--speed="}},
 		{name: "invalid category", args: []string{"risk", "--category", "typo"}},
 		{name: "empty severity", args: []string{"health", "--severity="}},

@@ -10,7 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/report"
 	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/locate"
@@ -111,8 +112,8 @@ func attachmentPeers(peers []locate.Peer, associations []locate.Association, lev
 	return dash(strings.Join(names, "、"))
 }
 
-// archiveTrend selects against identities recorded at sampling rather than
-// the current fleet, so retired devices remain queryable during retention.
+// archiveTrend uses the identities recorded at sampling so retired devices
+// remain queryable during retention.
 func (a *app) archiveTrend(cmd *cobra.Command, args []string, m metrics.Metric, port, resolution string, w dateRange, sustained bool, o *outFlags) error {
 	if resolution != "raw" && resolution != "day" {
 		return invalid("无效的 --resolution，可选 raw 或 day")
@@ -136,21 +137,9 @@ func (a *app) archiveTrend(cmd *cobra.Command, args []string, m metrics.Metric, 
 	if err != nil {
 		return err
 	}
-	filter := history.MetricFilter{Positional: sel.positional, Flags: sel.flags, Port: port}
-	// A single IP selector also permits an indexed host lookup. Other
-	// selector expressions are evaluated against each recorded identity.
-	selectors, err := cmd.Flags().GetStringArray("select")
+	filter, err := archiveMetricFilter(cmd, sel, args, port)
 	if err != nil {
 		return err
-	}
-	if len(selectors) == 0 {
-		selectors = args
-	}
-	if len(selectors) == 1 {
-		host, err := netip.ParseAddr(strings.TrimPrefix(strings.TrimSpace(selectors[0]), "ip="))
-		if err == nil {
-			filter.Host = host
-		}
 	}
 
 	if resolution == "day" {
@@ -175,11 +164,38 @@ func (a *app) archiveTrend(cmd *cobra.Command, args []string, m metrics.Metric, 
 	if err != nil {
 		return err
 	}
+	if needsTrendBaseline(data, m, sustained) {
+		a.freshness = &queryFreshness{Mode: "ledger", Devices: []cache.Freshness{}}
+		if r.Environment != nil {
+			a.freshness.Environment = r.Environment.Name
+		}
+		a.requirePreviousSample(true)
+	}
 	data = slices.DeleteFunc(data, func(x metrics.Series) bool { return sustained && !x.Sustained() })
 	if len(data) == 1 && a.outputFormat(o.format) != "json" {
 		return a.emit(o, "指标序列", seriesTable(&session{clk: clock{loc: r.Location}}, data[0]), data)
 	}
 	return emitRows(a, o, metricText[m]+"历史趋势", summaryTable(data, m), data)
+}
+
+func archiveMetricFilter(cmd *cobra.Command, sel selection, args []string, port string) (history.MetricFilter, error) {
+	filter := history.MetricFilter{Positional: sel.positional, Flags: sel.flags, Port: port}
+	// A single IP selector also permits an indexed host lookup. Other
+	// selector expressions are evaluated against each recorded identity.
+	selectors, err := cmd.Flags().GetStringArray("select")
+	if err != nil {
+		return history.MetricFilter{}, err
+	}
+	if len(selectors) == 0 {
+		selectors = args
+	}
+	if len(selectors) == 1 {
+		host, err := netip.ParseAddr(strings.TrimPrefix(strings.TrimSpace(selectors[0]), "ip="))
+		if err == nil {
+			filter.Host = host
+		}
+	}
+	return filter, nil
 }
 
 func dailyRate(rate *float64) string {

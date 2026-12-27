@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 )
@@ -33,5 +33,14 @@ func TestAssetHistoryUsesOnlyObservedDimensions(t *testing.T) {
 	m.Refreshed.Hosts = nil
 	if got := rows(); len(got) != 0 {
 		t.Fatalf("inherited observation counted twice: %+v", got)
+	}
+}
+
+func TestAssetRowsHandlesFailedWithoutReceipt(t *testing.T) {
+	t.Parallel()
+	m := ledger.Manifest{Failed: []string{"192.0.2.1"}, Unsupported: []string{"192.0.2.2"}}
+	got := ledger.AssetRows(m, nil, device.Selector{})
+	if len(got) != 2 || got[0].Device.Mgmt.String() != m.Failed[0] || got[0].Status != "failed" || got[1].Device.Mgmt.String() != m.Unsupported[0] || got[1].Status != "unsupported" {
+		t.Fatalf("missing failed members: %+v", got)
 	}
 }

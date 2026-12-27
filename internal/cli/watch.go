@@ -6,21 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"path/filepath"
 	"slices"
 	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/assess"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/job"
-	"github.com/gatework/netops/store/runs"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/assess"
+	nboot "github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/job"
+	"github.com/gatework/netops/v2/store/runs"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
@@ -61,7 +61,7 @@ func (a *app) runWatch(cmd *cobra.Command, args []string, every string, once boo
 		return err
 	}
 	expr := cmp.Or(every, r.Config.Schedule, "@every 4h")
-	spec, err := job.ParseSpec(expr, time.Local)
+	spec, err := r.Config.WatchSchedule(expr)
 	if err != nil {
 		return invalid("无效的计划 %q：%w", expr, err)
 	}
@@ -72,7 +72,7 @@ func (a *app) runWatch(cmd *cobra.Command, args []string, every string, once boo
 	if err != nil {
 		return err
 	}
-	hist, err := runs.Open(filepath.Join(r.Data, "runs"), 200)
+	hist, err := runs.Open(filepath.Join(r.Data, "runs"), watchReceiptLimit)
 	if err != nil {
 		return err
 	}
@@ -103,7 +103,11 @@ func (w watchLog) Write(p []byte) (int, error) {
 func (a *app) scheduleWatch(parent context.Context, j job.Job, opts job.Options, diag *ncli.OutputWriter, once bool, rounds int) error {
 	ctx, stop := context.WithCancel(parent)
 	defer stop()
-	opts.Logger = slog.New(slog.NewTextHandler(watchLog{diag, stop}, nil))
+	logger, err := nboot.Logger(watchLog{diag, stop}, "warn", a.json)
+	if err != nil {
+		return err
+	}
+	opts.Logger = logger
 	history := &watchHistory{History: opts.History}
 	if opts.History != nil {
 		opts.History = history
@@ -116,7 +120,11 @@ func (a *app) scheduleWatch(parent context.Context, j job.Job, opts job.Options,
 		lastSummary, cause = run(ctx)
 		cause = collectionDiagnostic(cause)
 		if !once && rounds == 0 {
-			logWatch(diag, lastSummary, cause)
+			if a.json {
+				logger.WarnContext(ctx, "watch round", "module", bootstrap.App, "request_id", term.RequestID(ctx), "summary", lastSummary, "reason", watchReason(cause))
+			} else {
+				logWatch(diag, lastSummary, cause)
+			}
 		}
 		if diag.Err() != nil {
 			stop()
@@ -140,9 +148,8 @@ func (a *app) scheduleWatch(parent context.Context, j job.Job, opts job.Options,
 	} else {
 		out := ncli.CheckedWriter(a.out())
 		if a.json {
-			out = diag
-		}
-		if _, err := fmt.Fprintf(out, "按计划 %s 定时采集与评估，Ctrl-C 结束\n", term.SingleLine(j.Spec.String())); err != nil {
+			logger.WarnContext(ctx, "watch started", "module", bootstrap.App, "request_id", term.RequestID(ctx), "schedule", j.Spec.String())
+		} else if _, err := fmt.Fprintf(out, "按计划 %s 定时采集与评估，Ctrl-C 结束\n", term.SingleLine(j.Spec.String())); err != nil {
 			return fmt.Errorf("输出巡检计划：%w", err)
 		}
 		err = s.Run(ctx)
@@ -293,7 +300,11 @@ func (a *app) scheduledCollection(ctx context.Context, r *bootstrap.Resources, d
 		return "", err
 	}
 	if warning != nil {
-		fmt.Fprintln(diag, "清单同步失败，使用已有清单："+failure.Primary(warning).String())
+		if a.json {
+			ncli.OperationLogger(ctx).WarnContext(ctx, "using saved inventory", "module", bootstrap.App, "reason", failure.Primary(warning).String())
+		} else {
+			fmt.Fprintln(diag, "清单同步失败，使用已有清单："+failure.Primary(warning).String())
+		}
 	}
 	selectors, err := r.CollectionSelector(ctx, sel.positional, sel.flags)
 	if err != nil {

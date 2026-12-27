@@ -68,6 +68,9 @@ const (
 // Copying raw points needs no ORDER BY. Sorting here could allocate a large
 // temporary B-tree on the source's read-only, in-memory VFS.
 func (h *History) copyMetrics(ctx context.Context, tx *sql.Tx, w MetricWindow) error {
+	if err := h.copyInterruptions(ctx, tx, w); err != nil {
+		return err
+	}
 	if !w.Daily {
 		query, args := metricQuery(sampleRows, "", w.Metric, w.From, w.To, w.Filter)
 		if err := h.copyMetricRows(ctx, tx, query, args, insertSample); err != nil {
@@ -87,6 +90,32 @@ func (h *History) copyMetrics(ctx context.Context, tx *sql.Tx, w MetricWindow) e
 		AND p.day>d.day AND p.day<?3)`
 	query, args = metricQuery(predecessor, "", w.Metric, time.Time{}, from, w.Filter)
 	return h.copyMetricRows(ctx, tx, query, args, insertDay)
+}
+
+func (h *History) copyInterruptions(ctx context.Context, tx *sql.Tx, w MetricWindow) error {
+	f := w.Filter
+	f.Port = "" // A failure applies to the device dimension, independently of port.
+	from := w.From
+	if w.Daily {
+		from = time.Time{}
+	}
+	query, args := metricQuery("SELECT host,generation,at FROM hist_metric_gap WHERE metric=? AND at>=? AND at<?", "", w.Metric, from, w.To, f)
+	rows, err := h.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return storageError("read metric gaps", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var host, generation string
+		var at int64
+		if err := rows.Scan(&host, &generation, &at); err != nil {
+			return storageError("read metric gap", err)
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO hist_metric_gap VALUES(?,?,?,?)", w.Metric, host, generation, at); err != nil {
+			return storageError("copy metric gap", err)
+		}
+	}
+	return storageError("read metric gaps", rows.Err())
 }
 
 // A daily query needs raw rows only when a pending observation can change

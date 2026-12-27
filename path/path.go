@@ -163,6 +163,11 @@ func carries(d *swtele.Device, port string, vlan int) (ok, known bool) {
 	}
 	up := i.Up()
 	if i.Aggregate != "" {
+		_, selected, observed := memberStatus(d, i)
+		if observed && !selected {
+			return false, true
+		}
+		up = up && observed
 		agg := d.Interfaces.Get(i.Aggregate)
 		if agg == nil {
 			return true, false

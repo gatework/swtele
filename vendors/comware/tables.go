@@ -5,8 +5,9 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -48,7 +49,9 @@ func briefRouteRow(st *state, row string) bool {
 		return false
 	}
 	i := port(st, f[0])
-	setLink(i, f[1])
+	if !setLink(i, f[1]) || upDown(f[2]) == swtele.StateUnknown && !clidoc.Null(f[2]) {
+		return false
+	}
 	if i.Protocol == swtele.StateUnknown {
 		i.Protocol = upDown(f[2])
 	}
@@ -64,9 +67,14 @@ func briefBridgeRow(st *state, row string) bool {
 		return false
 	}
 	i := port(st, f[0])
-	setLink(i, f[1])
+	vlan, speed := clidoc.Int(f[5]), clidoc.Speed(f[2])
+	invalidVLAN := !clidoc.Null(f[5]) && (!vlan.OK || vlan.V < 1 || vlan.V > 4094)
+	invalidSpeed := !speed.OK && !clidoc.Null(f[2]) && !strings.EqualFold(f[2], "auto")
+	if invalidVLAN || invalidSpeed || !setLink(i, f[1]) {
+		return false
+	}
 	if !i.Speed.OK {
-		i.Speed = clidoc.Speed(f[2])
+		i.Speed = speed
 	}
 	if !i.AutoSpeed.OK && !clidoc.Null(f[2]) {
 		i.AutoSpeed = swtele.Some(strings.Contains(f[2], "(a)") || strings.EqualFold(f[2], "auto"))
@@ -91,7 +99,7 @@ func briefBridgeRow(st *state, row string) bool {
 		}
 	}
 	if !sw.PVID.OK {
-		sw.PVID = clidoc.Int(f[5])
+		sw.PVID = vlan
 	}
 	if len(f) > 6 && i.Desc == "" {
 		i.Desc = f[6]
@@ -99,9 +107,9 @@ func briefBridgeRow(st *state, row string) bool {
 	return true
 }
 
-func setLink(i *swtele.Interface, link string) {
+func setLink(i *swtele.Interface, link string) bool {
 	if i.Oper != swtele.StateUnknown {
-		return
+		return upDown(link) != swtele.StateUnknown
 	}
 	switch strings.ToUpper(link) {
 	case "UP":
@@ -112,7 +120,10 @@ func setLink(i *swtele.Interface, link string) {
 		i.Admin, i.Oper, i.DownCause = swtele.StateDown, swtele.StateDown, swtele.CauseAdmin
 	case "STBY":
 		i.Oper = swtele.StateStandby
+	default:
+		return false
 	}
+	return true
 }
 
 func decodeBriefDown(doc *clidoc.Doc, st *state) {
@@ -130,7 +141,9 @@ func decodeBriefDown(doc *clidoc.Doc, st *state) {
 				continue
 			}
 			i := port(st, f[0])
-			setLink(i, f[1])
+			if !setLink(i, f[1]) {
+				continue
+			}
 			cause := ""
 			if len(f) == 3 {
 				cause = strings.ToLower(f[2])
@@ -321,20 +334,16 @@ func decodeARP(doc *clidoc.Doc, st *state) {
 		if len(f) < 6 {
 			continue
 		}
-		ip, err := netip.ParseAddr(f[0])
-		if err != nil {
+		vlan := f[2]
+		if strings.ContainsFunc(vlan, unicode.IsLetter) {
+			// This column may contain a VSI name rather than a VLAN number.
+			vlan = ""
+		}
+		e, ok := (clidoc.ARPCells{IP: f[0], MAC: f[1], VLAN: vlan, Age: f[4], AgeUnit: time.Minute}).Entry()
+		if !ok {
 			continue
 		}
-		e := swtele.ARPEntry{IP: ip, Interface: longName(f[3]), Kind: f[len(f)-1]}
-		if mac, err := swtele.ParseMAC(f[1]); err == nil {
-			e.MAC = mac
-		} else {
-			e.Incomplete = true
-		}
-		e.VLAN = clidoc.Int(f[2]).Or(0)
-		if age := clidoc.Int(f[4]); age.OK {
-			e.Age = swtele.Some(time.Duration(age.V) * time.Minute)
-		}
+		e.Interface, e.Kind = longName(f[3]), f[len(f)-1]
 		st.dev.L3.ARP = append(st.dev.L3.ARP, e)
 		doc.Mark(l)
 	}

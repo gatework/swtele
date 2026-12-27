@@ -6,7 +6,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // Routing is the layer-3 state of a device.

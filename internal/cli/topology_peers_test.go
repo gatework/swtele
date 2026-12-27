@@ -3,13 +3,11 @@ package cli_test
 import (
 	"encoding/json"
 	"net/netip"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	nsnap "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
 )
 
 func TestRuntimePortAndTopologyPeerEvidence(t *testing.T) {
@@ -27,9 +25,7 @@ func TestRuntimePortAndTopologyPeerEvidence(t *testing.T) {
 			{Command: "display lldp neighbor-information list", Raw: "Local Interface Chassis ID      Port ID\nGE1/0/1         peer            GE1/0/1\n", RecordedAt: at},
 			{Command: "display lldp neighbor-information verbose", Raw: "LLDP neighbor-information of port 1[GE1/0/1]:\nLLDP agent nearest-bridge:\n LLDP neighbor index : 1\n System name : " + other + "\n Port ID : GE1/0/1\n", RecordedAt: at},
 		}}
-		if err := nsnap.WriteDir(t.Context(), filepath.Join(dir, addr), c); err != nil {
-			t.Fatal(err)
-		}
+		writeRuntimeFixture(t, home, dir, c)
 	}
 	check := func(state string, receipts int, args ...string) {
 		t.Helper()
@@ -47,6 +43,8 @@ func TestRuntimePortAndTopologyPeerEvidence(t *testing.T) {
 		}
 	}
 	add("192.0.2.1", "leaf", "core")
+	// The incomplete set itself must not update the active cache.
+	runDocument(t, home, 0, "cache", "import", dir, "--select", "id=a")
 	importSnapshot(t, home, dir, "b")
 	check("unobserved", 2)
 	add("192.0.2.2", "core", "leaf")

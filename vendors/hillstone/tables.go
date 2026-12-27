@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/facts"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/facts"
+	"github.com/gatework/netops/v2/parse"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -106,7 +106,7 @@ func decodeCPU(doc *clidoc.Doc, st *state) {
 		if m == nil {
 			continue
 		}
-		v := clidoc.Float(m[2])
+		v := doc.Percentage(swtele.DimCPU, &l, m[2])
 		switch m[1] {
 		case "Current cpu utilization":
 			c.Now = v
@@ -124,15 +124,14 @@ func decodeMemory(doc *clidoc.Doc, st *state) {
 	m := swtele.MemoryUsage{Unit: swtele.Unit{Slot: 1}}
 	for _, l := range doc.Lines {
 		switch text := l.Text; {
-		case blank(text), memCols.MatchString(text), memHist.MatchString(text), memPct.MatchString(text):
+		case blank(text), memCols.MatchString(text), memHist.MatchString(text):
+		case memPct.MatchString(text):
+			if usage := doc.Percentage(swtele.DimMemory, &l, memPct.FindStringSubmatch(text)[1]); usage.OK {
+				m.FreeRatio = swtele.Some(100 - usage.V)
+			}
 		case memRow.MatchString(text):
 			r := memRow.FindStringSubmatch(text)
-			kb := func(s string) swtele.Opt[uint64] {
-				v := clidoc.Uint(s)
-				v.V *= 1024
-				return v
-			}
-			m.Total, m.Used, m.Free = kb(r[1]), kb(r[2]), kb(r[3])
+			m.Total, m.Used, m.Free = doc.KiB(&l, r[1]), doc.KiB(&l, r[2]), doc.KiB(&l, r[3])
 		default:
 			continue
 		}
@@ -218,19 +217,11 @@ func decodeARP(doc *clidoc.Doc, st *state) {
 		case blank(l.Text), clidoc.Rule(l.Text), arpInfo.MatchString(l.Text):
 		case arpRow.MatchString(l.Text):
 			m := arpRow.FindStringSubmatch(l.Text)
-			ip, err := netip.ParseAddr(m[1])
-			if err != nil {
+			e, ok := (clidoc.ARPCells{IP: m[1], MAC: m[3], Age: m[2], AgeUnit: time.Second}).Entry()
+			if !ok {
 				continue
 			}
-			e := swtele.ARPEntry{IP: ip, Interface: m[4]}
-			if mac, err := swtele.ParseMAC(m[3]); err == nil {
-				e.MAC = mac
-			} else {
-				e.Incomplete = true
-			}
-			if age := clidoc.Int(m[2]); age.OK {
-				e.Age = swtele.Some(time.Duration(age.V) * time.Second)
-			}
+			e.Interface = m[4]
 			st.dev.L3.ARP = append(st.dev.L3.ARP, e)
 		default:
 			continue

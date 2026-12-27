@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/metrics"
@@ -72,31 +72,18 @@ func (w measurementWriter) write(ctx context.Context, tx *sql.Tx, p history.Proj
 		}
 		s.Devices = selectedDevices
 	}
-	identities := make(map[string]json.RawMessage, len(s.Devices))
-	for _, d := range p.Ledger.Devices() {
-		host := d.Identity.Mgmt.String()
-		metric, needed := s.Devices[host]
-		if !needed {
-			continue
-		}
-		id := d.SelectionIdentity(d.Identity).Normalize()
-		if metric.ID != id.ID || metric.DeviceKey != swtele.ObservationKey(id) {
-			return fmt.Errorf("%w: metric identity %s in %s", ErrBatchConflict, host, s.Batch)
-		}
-		b, err := json.Marshal(id)
-		if err != nil {
-			return storageError("register sampling identity", err)
-		}
-		key := string(evidence.DigestOf(b))
-		identities[host] = b
-		if _, err := tx.ExecContext(ctx, "INSERT INTO hist_identity(id,device_id,identity) VALUES(?,?,?) ON CONFLICT DO NOTHING", key, id.ID, b); err != nil {
-			return storageError("register sampling identity", err)
-		}
-	}
-	if len(identities) != len(s.Devices) {
-		return fmt.Errorf("%w: unknown metric host in %s", ErrBatchConflict, s.Batch)
+	identities, err := registerMetricIdentities(ctx, tx, p, s)
+	if err != nil {
+		return err
 	}
 	for _, metric := range w.selected {
+		for host, d := range s.Devices {
+			if metric.Interrupted(d) {
+				if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO hist_metric_gap VALUES(?,?,?,?)", metric, host, d.DeviceKey, s.At.UnixNano()); err != nil {
+					return storageError("record metric gap", err)
+				}
+			}
+		}
 		for _, series := range metrics.Trend([]metrics.Snapshot{s}, metric, nil, w.port) {
 			for _, p := range series.Points {
 				x := sample{
@@ -111,6 +98,34 @@ func (w measurementWriter) write(ctx context.Context, tx *sql.Tx, p history.Proj
 		}
 	}
 	return nil
+}
+
+func registerMetricIdentities(ctx context.Context, tx *sql.Tx, p history.Projection, s metrics.Snapshot) (map[string]json.RawMessage, error) {
+	identities := make(map[string]json.RawMessage, len(s.Devices))
+	for _, d := range p.Ledger.Devices() {
+		host := d.Identity.Mgmt.String()
+		metric, needed := s.Devices[host]
+		if !needed {
+			continue
+		}
+		id := d.SelectionIdentity(d.Identity).Normalize()
+		if metric.ID != id.ID || metric.DeviceKey != swtele.ObservationKey(id) {
+			return nil, fmt.Errorf("%w: metric identity %s in %s", ErrBatchConflict, host, s.Batch)
+		}
+		b, err := json.Marshal(id)
+		if err != nil {
+			return nil, storageError("register sampling identity", err)
+		}
+		key := string(evidence.DigestOf(b))
+		identities[host] = b
+		if _, err := tx.ExecContext(ctx, "INSERT INTO hist_identity(id,device_id,identity) VALUES(?,?,?) ON CONFLICT DO NOTHING", key, id.ID, b); err != nil {
+			return nil, storageError("register sampling identity", err)
+		}
+	}
+	if len(identities) != len(s.Devices) {
+		return nil, fmt.Errorf("%w: unknown metric host in %s", ErrBatchConflict, s.Batch)
+	}
+	return identities, nil
 }
 
 func writeSample(ctx context.Context, tx *sql.Tx, s sample) error {

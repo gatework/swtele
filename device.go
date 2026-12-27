@@ -8,13 +8,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // Schema is the storage version for device observations and their batch index.
-const Schema = 4
+const Schema = 5
 
 // Dimensions a device is observed in. Coverage records each one's status
 // so that analyses skip what was not observed instead of reporting a
@@ -284,7 +284,7 @@ func (d *Device) Aggregate(name string) *Aggregate {
 }
 
 // MarshalJSON encodes the table as a list in device order.
-func (t *Interfaces) MarshalJSON() ([]byte, error) {
+func (t Interfaces) MarshalJSON() ([]byte, error) {
 	list := t.list
 	if list == nil {
 		list = []*Interface{}
@@ -303,11 +303,13 @@ func (t *Interfaces) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("swtele: decode interfaces: %w", err)
 	}
 	var next Interfaces
-	for _, i := range list {
-		if i == nil {
-			return fmt.Errorf("swtele: null interface in stored device")
+	for n, i := range list {
+		if i == nil || i.Key() == "" {
+			return fmt.Errorf("swtele: missing interface name at index %d", n)
 		}
-		next.Add(i)
+		if next.Add(i) != i {
+			return fmt.Errorf("swtele: duplicate interface key at index %d", n)
+		}
 	}
 	*t = next
 	return nil

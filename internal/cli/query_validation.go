@@ -8,7 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/v2/assess"
 
 	"github.com/gatework/swtele"
 )
@@ -73,7 +73,7 @@ func validateQuery(cmd *cobra.Command, args []string) error {
 		}
 	}
 	if err := checkBounds(cmd, cmd.Flags().GetInt, []numericRange[int]{
-		{"score-below", 0, 100}, {"limit", 0, math.MaxInt}, {"hops", 0, math.MaxInt},
+		{"score-below", 0, 100}, {"limit", 0, math.MaxInt}, {"offset", 0, math.MaxInt}, {"hops", 0, math.MaxInt},
 		{"free-below", 0, math.MaxInt}, {"idle-days", 1, int(math.MaxInt64 / int64(24*time.Hour))},
 		{"batches", 1, math.MaxInt}, {"macs-above", 0, math.MaxInt}, {"moves-above", 0, math.MaxInt},
 		{"vlan", 0, 4094}, {"vni", 0, 16777215},

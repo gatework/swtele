@@ -4,7 +4,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/parse"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -55,7 +55,7 @@ func decodeCPU(doc *clidoc.Doc, st *state) {
 		if m == nil || cur == nil {
 			continue
 		}
-		v := clidoc.Float(m[1])
+		v := doc.Percentage(swtele.DimCPU, &l, m[1])
 		switch m[2] {
 		case "5 seconds":
 			cur.Now = v
@@ -65,9 +65,6 @@ func decodeCPU(doc *clidoc.Doc, st *state) {
 			cur.Min5 = v
 		}
 		doc.Mark(l)
-	}
-	if cur == nil || !(cur.Now.OK || cur.Min1.OK || cur.Min5.OK) {
-		doc.Issue(clidoc.IssueValue, nil)
 	}
 }
 
@@ -82,13 +79,9 @@ func decodeMemory(doc *clidoc.Doc, st *state) {
 			unit = swtele.Unit{Chassis: unitNumber(m[1]), Slot: unitNumber(m[2]), CPU: unitNumber(m[3])}
 		case memRow.MatchString(text):
 			m := memRow.FindStringSubmatch(text)
-			kb := func(s string) swtele.Opt[uint64] {
-				v := clidoc.Uint(s)
-				v.V *= 1024
-				return v
-			}
 			st.dev.System.Memory = append(st.dev.System.Memory, swtele.MemoryUsage{
-				Unit: unit, Total: kb(m[1]), Used: kb(m[2]), Free: kb(m[3]), FreeRatio: clidoc.Float(m[4]),
+				Unit: unit, Total: doc.KiB(&l, m[1]), Used: doc.KiB(&l, m[2]), Free: doc.KiB(&l, m[3]),
+				FreeRatio: doc.Percentage(swtele.DimMemory, &l, m[4]),
 			})
 		default:
 			continue

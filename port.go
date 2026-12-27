@@ -1,9 +1,12 @@
 package swtele
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // CounterChange describes two samples of the same cumulative counter.
@@ -77,10 +80,14 @@ func (i *Interface) Utilization(config *PortConfig) Load {
 		return Load{}
 	}
 	percent := func(rate Opt[float64]) Opt[float64] {
-		if !rate.OK {
+		if !rate.OK || rate.V < 0 {
 			return Opt[float64]{}
 		}
-		return Some(rate.V * 100 / float64(i.Speed.V))
+		load := rate.V / float64(i.Speed.V) * 100
+		if math.IsNaN(load) || math.IsInf(load, 0) {
+			return Opt[float64]{}
+		}
+		return Some(load)
 	}
 	return Load{In: percent(i.Rates.InBps), Out: percent(i.Rates.OutBps)}
 }
@@ -93,8 +100,14 @@ func (i *Interface) Disabled(config *PortConfig) bool {
 // SparePort reports an enabled, down physical port with no known fault or
 // aggregation membership. A spare can have unknown or short downtime.
 func (d *Device) SparePort(i *Interface, config *PortConfig) bool {
-	if i.Kind != KindPhysical || i.Oper != StateDown || i.Disabled(config) || i.Aggregate != "" || config != nil && config.Aggregate != "" {
+	if i.Kind != KindPhysical || i.Oper != StateDown || i.Admin != StateUp || i.Disabled(config) || i.Aggregate != "" || config != nil && config.Aggregate != "" {
 		return false
+	}
+	// A failed or incomplete exclusion check can hide a reservation or fault.
+	for _, dim := range [...]evidence.Dimension{DimInterfaces, DimAggregates, DimSTP, DimConfig} {
+		if status := d.Coverage.Status(dim); status != evidence.StatusNotRequested && !status.Complete() {
+			return false
+		}
 	}
 	switch i.DownCause {
 	case CauseAdmin, CauseErrDisabled, CauseSTP, CauseSuspended, CauseAggregate:

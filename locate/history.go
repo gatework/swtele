@@ -10,7 +10,7 @@ import (
 
 // EndpointRevision identifies the evidence rules used to project attachment
 // history. Both the journal and the SQLite projection must agree on it.
-const EndpointRevision = 6
+const EndpointRevision = 7
 
 // Place is where an endpoint was attached.
 type Place struct {

@@ -3,8 +3,8 @@ package clidoc
 import (
 	"strings"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // RejectedOutput checks only the first two substantive body lines, matching

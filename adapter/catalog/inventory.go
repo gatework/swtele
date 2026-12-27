@@ -13,7 +13,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 	domain "github.com/gatework/swtele/catalog"
 )
 

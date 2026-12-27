@@ -8,10 +8,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/check"
@@ -47,10 +47,6 @@ func (a *app) requirements(policy assess.Policy) []requirement {
 		for _, m := range rules.Metas() {
 			set := policy.Rules[m.ID].Enabled
 			if set != nil && !*set || set == nil && policy.OnlyEnabled {
-				continue
-			}
-			if slices.Contains(m.Requires, check.DimRoutingPeers) {
-				risk = append(risk, swtele.DimBGP, swtele.DimOSPF)
 				continue
 			}
 			risk = append(risk, m.Requires...)
@@ -121,6 +117,24 @@ func (p devicePreparation) comparable(dim evidence.Dimension) bool {
 	return cache.DeviceKey(a, a.Labels["view"]) == cache.DeviceKey(b, b.Labels["view"]) && p.current.SampleInterval(p.previous, dim) > 0
 }
 
+func (p devicePreparation) dimension(dim evidence.Dimension) (evidence.Status, bool) {
+	st, exists := p.status[dim]
+	if dim == check.DimRoutingPeers {
+		ospf, bgp := p.status[swtele.DimOSPF], p.status[swtele.DimBGP]
+		switch {
+		case ospf.Complete() || bgp.Complete():
+			st, exists = evidence.StatusComplete, true
+		case ospf.Usable() || bgp.Usable():
+			st, exists = evidence.StatusPartial, true
+		case ospf != "" && ospf != evidence.StatusUnsupported:
+			st, exists = ospf, true
+		default:
+			st, exists = bgp, bgp != ""
+		}
+	}
+	return st, exists
+}
+
 func (q *queryPreparation) count(p devicePreparation, g requirement) {
 	if p.hostGap != "" {
 		q.Unavailable++
@@ -139,7 +153,7 @@ func (q *queryPreparation) count(p devicePreparation, g requirement) {
 	}
 	usable, missing := 0, 0
 	for _, dim := range dims {
-		st, exists := p.status[dim]
+		st, exists := p.dimension(dim)
 		if !exists || st == evidence.StatusUnsupported {
 			continue
 		}

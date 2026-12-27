@@ -11,8 +11,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/gatework/netops/capture"
-	nsnap "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	nsnap "github.com/gatework/netops/v2/store/snapshot"
+	"github.com/gatework/swtele/ledger"
 )
 
 // Dir is a snapshot directory.
@@ -66,6 +67,9 @@ func (d *Dir) load(ctx context.Context, host netip.Addr, keep func(string) bool)
 	// The netops reader verifies receipts and restores response order. Check
 	// the directory identity as imports are outside the private store lock.
 	before, err := os.Stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return capture.Capture{}, fmt.Errorf("snapshot: %w: %w", ledger.ErrNoInput, err)
+	}
 	if err != nil {
 		return capture.Capture{}, fmt.Errorf("inspect source before reading: %w", err)
 	}

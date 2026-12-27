@@ -15,19 +15,19 @@ import (
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport/ssh"
-	nbootstrap "github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/store/recording"
+	nbootstrap "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/store/recording"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/ops"
-	nsnap "github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/ops"
+	nsnap "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/snapshot"
@@ -37,7 +37,7 @@ import (
 )
 
 // ErrNoCredentials reports collection without device credentials.
-var ErrNoCredentials = errors.New("bootstrap: no device credentials")
+var ErrNoCredentials = failure.Wrap(failure.CodeNoCreds, "device credentials", credential.ErrNotFound)
 
 // ErrCollect reports online collection that cannot start.
 var ErrCollect = errors.New("bootstrap: online collection")
@@ -77,9 +77,15 @@ var (
 type credentialSource func() (map[string]string, error)
 
 func (load credentialSource) Lookup(ctx context.Context, d device.Device) (credential.Credentials, error) {
+	if err := ctx.Err(); err != nil {
+		return credential.Credentials{}, err
+	}
 	env, err := load()
 	if err != nil {
-		return credential.Credentials{}, failure.Wrap(failure.CodeNoCreds, "credentials", err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return credential.Credentials{}, err
+		}
+		return credential.Credentials{}, failure.Wrap(failure.CodeInvalid, "credential settings", err)
 	}
 	return (credential.Env{Environ: env}).Lookup(ctx, d)
 }
@@ -119,19 +125,47 @@ func newCollector(cfg Config, credentials credentialSource, devices *device.Inve
 		timeout: duration(cfg.DeviceTimeout, 15*time.Minute), extra: cfg.ExtraCommands}, nil
 }
 
-// CanConnect is consulted by ops only for a device with stale evidence.
-func (c *collector) CanConnect(ctx context.Context, d device.Device) bool {
-	if allow := operator.DeviceAuthorization(ctx); allow != nil && !allow("swtele", d.Clone()) {
-		return false
+func authorizeDevice(ctx context.Context, d device.Device) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	cr, err := c.creds.Lookup(ctx, d)
-	return err == nil && cr.Valid()
+	if allow := operator.DeviceAuthorization(ctx); allow != nil && !allow("swtele", d.Clone()) {
+		return failure.Wrap(failure.CodeRejected, "device authorization", operator.ErrDenied).Because("outside_authorized_scope")
+	}
+	return nil
 }
 
-// Open also guards live reads, which skip the auto policy's CanConnect check.
+// CheckCredentials preserves authorization, cancellation and provider errors
+// so an automatic refresh can distinguish refusal from absent credentials.
+func (c *collector) CheckCredentials(ctx context.Context, d device.Device) error {
+	if err := authorizeDevice(ctx, d); err != nil {
+		return err
+	}
+	cr, err := c.creds.Lookup(ctx, d.Clone())
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	if !cr.Valid() {
+		return credential.ErrNotFound
+	}
+	return nil
+}
+
+// Keep the legacy diagnostic only when every selected member lacks credentials.
+func credentialsError(errs []error) error {
+	if len(errs) > 0 && !slices.ContainsFunc(errs, func(err error) bool { return failure.Primary(err) != failure.CodeNoCreds }) {
+		return ErrNoCredentials
+	}
+	return errors.Join(errs...)
+}
+
+// Open also guards live reads, which skip automatic credential checks.
 func (c *collector) Open(ctx context.Context, d device.Device, fn func(context.Context, ops.Session) error) (error, error) {
-	if !c.CanConnect(ctx, d) {
-		return credential.ErrNotFound, nil
+	if err := c.CheckCredentials(ctx, d); err != nil {
+		return err, nil
 	}
 	dialer, err := c.liveDialer()
 	if err != nil {
@@ -195,6 +229,9 @@ func (c *collector) Targets(selection device.Selector, parent *ledger.Ledger) ([
 	return out, nil
 }
 
+// RefreshWidth keeps parent and fresh raw inputs bounded by the configured workers.
+func (c *collector) RefreshWidth() int { return c.workers }
+
 // Refresh collects, from hosts, the profile commands feeding dims only;
 // each returned capture contains only replies from this invocation.
 // Hosts the inventory does not name cannot be dialed and are reported
@@ -242,20 +279,22 @@ func (c *collector) Source() workflow.Source {
 func (c *collector) collect(ctx context.Context, targets []device.Device, dims []evidence.Dimension, events workflow.CollectionEvents) (workflow.CollectResult, error) {
 	res := workflow.CollectResult{Devices: len(targets)}
 	var ready []device.Device
+	var blocked []error
 	for _, d := range targets {
-		if c.CanConnect(ctx, d) {
+		if err := c.CheckCredentials(ctx, d); err == nil {
 			ready = append(ready, d)
 		} else {
+			blocked = append(blocked, err)
 			res.Failed = append(res.Failed, d.Mgmt.String())
 			requested := dims
 			if len(requested) == 0 {
 				requested = c.Dimensions(d.Platform)
 			}
-			res.Receipts = append(res.Receipts, ops.Receipt(d, c, requested, capture.Capture{}, cache.SourceUnavailable, failure.New(failure.CodeNoCreds, "credentials")))
+			res.Receipts = append(res.Receipts, ops.Receipt(d, c, requested, capture.Capture{}, cache.SourceUnavailable, err))
 		}
 	}
 	if len(ready) == 0 {
-		return res, ErrNoCredentials
+		return res, credentialsError(blocked)
 	}
 	if len(dims) == 0 {
 		for _, d := range ready {
@@ -273,8 +312,6 @@ func (c *collector) collect(ctx context.Context, targets []device.Device, dims [
 	rep, err := ops.Collect(ctx, ops.CollectRequest{
 		Devices: ready, Dimensions: dims, Probes: probes, Dialer: c, RequireIdentity: true, Events: collectionEvents(events, len(ready)),
 		OnReceipt: func(rc cache.Receipt) {
-			// The rolling cache was updated; the ledger has its own commit point.
-			rc.Stored = false
 			res.Receipts = append(res.Receipts, rc)
 		},
 		Snapshots: c.snapshots, Workers: c.workers, Timeout: c.timeout,
