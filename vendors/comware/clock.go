@@ -83,35 +83,21 @@ func ntpStatusField(key, value string, loc *time.Location) bool {
 	}
 }
 
+var clockOffset = regexp.MustCompile(`^([-+]?\d+(?:\.\d+)?) ms$`)
+
 func decodeNTP(doc *clidoc.Doc, st *state) {
 	n := &st.dev.System.NTP
 	for _, l := range doc.Lines {
-		s := strings.TrimSpace(l.Text)
-		key, val, ok := clidoc.Label(s)
+		key, val, ok := clidoc.Label(strings.TrimSpace(l.Text))
 		if !ok {
 			continue
 		}
 		switch key {
-		case "Clock status":
-			switch val {
-			case "synchronized":
-				n.State = swtele.NTPSynchronized
-			case "unsynchronized", "not synchronized":
-				n.State = swtele.NTPUnsynchronized
-			default:
-				continue
+		case "Clock status", "Clock stratum", "System peer", "Clock offset":
+			if !readStatus(n, key, val) {
+				doc.RejectNTP(n, &l)
+				return
 			}
-		case "Clock stratum":
-			v := clidoc.Stratum(val)
-			if !v.OK {
-				continue
-			}
-			n.Stratum = v
-		case "System peer":
-			if _, err := netip.ParseAddr(val); err != nil {
-				continue
-			}
-			n.Reference = val
 		default:
 			if !ntpStatusField(key, val, st.loc) {
 				continue
@@ -122,6 +108,45 @@ func decodeNTP(doc *clidoc.Doc, st *state) {
 	if n.State == "" {
 		doc.Issue(clidoc.IssueValue, nil)
 	}
+	doc.CheckNTP(n)
+}
+
+func readStatus(n *swtele.NTPStatus, key, val string) bool {
+	switch key {
+	case "Clock status":
+		if n.State != "" {
+			return false
+		}
+		switch val {
+		case "synchronized":
+			n.State = swtele.NTPSynchronized
+		case "unsynchronized", "not synchronized":
+			n.State = swtele.NTPUnsynchronized
+		default:
+			return false
+		}
+	case "Clock stratum":
+		if n.Stratum.OK {
+			return false
+		}
+		n.Stratum = clidoc.Stratum(val)
+		return n.Stratum.OK
+	case "System peer":
+		if _, err := netip.ParseAddr(val); err != nil || n.Reference != "" {
+			return false
+		}
+		n.Reference = val
+	case "Clock offset":
+		m := clockOffset.FindStringSubmatch(val)
+		if m == nil || n.OffsetMS.OK {
+			return false
+		}
+		n.OffsetMS = clidoc.Float(m[1])
+		return n.OffsetMS.OK
+	default:
+		return false
+	}
+	return true
 }
 
 var sessionSource = regexp.MustCompile(`^(?:\[([1-5]+)\])?([0-9a-fA-F.:]+)$`)
@@ -137,9 +162,17 @@ func decodeNTPSessions(doc *clidoc.Doc, st *state) {
 		f := strings.Fields(s)
 		switch {
 		case strings.Join(f, " ") == "source reference stra reach poll now offset delay disper":
+			if header {
+				doc.RejectNTP(n, &l)
+				return
+			}
 			header = true
 		case len(s) > 0 && strings.Trim(s, "*") == "", s == "Notes: 1 source(master), 2 source(peer), 3 selected, 4 candidate, 5 configured.":
 		case strings.HasPrefix(s, "Total sessions:"):
+			if total {
+				doc.RejectNTP(n, &l)
+				return
+			}
 			total = true
 			continue
 		case header && len(f) == 9:
@@ -158,6 +191,7 @@ func decodeNTPSessions(doc *clidoc.Doc, st *state) {
 	if !header || !total {
 		doc.Issue(clidoc.IssueValue, nil)
 	}
+	doc.CheckNTP(n)
 }
 
 func sessionPeer(fields []string) (swtele.NTPPeer, bool) {
@@ -165,6 +199,11 @@ func sessionPeer(fields []string) (swtele.NTPPeer, bool) {
 	m := sessionSource.FindStringSubmatch(fields[0])
 	if m == nil {
 		return p, false
+	}
+	for i := 1; i < len(m[1]); i++ {
+		if m[1][i] <= m[1][i-1] {
+			return p, false
+		}
 	}
 	if _, err := netip.ParseAddr(m[2]); err != nil {
 		return p, false

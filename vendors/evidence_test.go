@@ -115,7 +115,7 @@ func TestDetailPrecedesDownSummary(t *testing.T) {
 			summary := out("sw#", tc.summaryCommand, tc.summary)
 			detail := out("sw#", tc.command, tc.detail)
 			for _, outputs := range [][]capture.Output{{summary, detail}, {detail, summary}} {
-				d := decode(t, tc.platform, "sw#", outputs...)
+				d := decodeLinkConflict(t, tc.platform, tc.summaryCommand, outputs...)
 				if i := d.Interfaces.Get(tc.name); i == nil || !i.Up() || i.DownCause != swtele.CauseNone {
 					t.Errorf("stale summary overrode detail: %+v", i)
 				}

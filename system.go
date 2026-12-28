@@ -47,7 +47,7 @@ type System struct {
 }
 
 // NTPStatus distinguishes the reported sync verdict from client configuration
-// and peer selection. An empty State means the device gave no explicit verdict.
+// and peer selection. State is empty without an unambiguous verdict.
 type NTPStatus struct {
 	LastUpdate       Opt[time.Time] `json:"last_update,omitzero"`
 	LastUpdateSource string         `json:"last_update_source,omitempty"`
@@ -56,6 +56,9 @@ type NTPStatus struct {
 	Stratum          Opt[int]       `json:"stratum,omitzero"`
 	Reference        string         `json:"reference,omitempty"`
 	Peers            []NTPPeer      `json:"peers,omitempty"`
+	// OffsetMS is the signed system clock offset in milliseconds.
+	// Peer offsets and path delay are separate measurements.
+	OffsetMS Opt[float64] `json:"offset_ms,omitzero"`
 }
 
 // NTPState is the device's explicit synchronization verdict.

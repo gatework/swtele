@@ -25,6 +25,8 @@ type state struct {
 
 var steps = []clidoc.Step[*state]{
 	clidoc.NewVersionStep("show version", decodeVersion),
+	// Offline replay only. The live telemetry plan does not request endpoint data.
+	clidoc.NewStep("show authentication sessions", decodeAccess, swtele.DimAccessSessions),
 	clidoc.NewStep("show interfaces", decodeInterfaces, swtele.DimInterfaces, swtele.DimCounters, swtele.DimRates, swtele.DimAddresses),
 	clidoc.NewStep("show interfaces description", decodeDescription, swtele.DimInterfaces),
 	clidoc.NewStep("show interfaces status", decodeStatus, swtele.DimInterfaces),
@@ -177,7 +179,7 @@ func kindOf(name string) swtele.Kind {
 		return swtele.KindTunnel
 	case strings.HasPrefix(n, "null"):
 		return swtele.KindNull
-	case strings.Contains(n, "ethernet") && strings.HasPrefix(n, "gigabitethernet0/0"):
+	case n == "gigabitethernet0/0":
 		return swtele.KindMgmt
 	case strings.Contains(n, "gig") || strings.Contains(n, "ethernet"):
 		return swtele.KindPhysical
@@ -236,7 +238,7 @@ var (
 			i.Counters.Out.Bcast, i.Counters.Out.Multicst = clidoc.Uint(m[1]), clidoc.Uint(m[2])
 		}},
 	}
-	ifIgnored = regexp.MustCompile(`^(?:Fec is |reliability |Encapsulation |Keepalive |input flow-control|output flow-control|ARP type|Last input|Last clearing|Queueing strategy|Output queue|Members in this channel|No. of active members|Member \d+ :|Interface is unnumbered|Internet address will|MTU |Auto-duplex|Down Reason|L2 Switched|L3 in Switched|L3 out Switched|Encapsulation 802|Carrier delay|Tunnel |Time since|Last state change|.*VLAN Id|Media-type configured|Hardware is |Full-duplex|Half-duplex|Auto-speed|Port-channel|Keepalive not|Interface .* is in|Timeout|Total|Unknown|Down)`)
+	ifIgnored = regexp.MustCompile(`^(?:Fec is |reliability |Encapsulation |Keepalive |input flow-control|output flow-control|ARP type|Last input|Queueing strategy|Output queue|Members in this channel|No. of active members|Member \d+ :|Interface is unnumbered|Internet address will|MTU |Auto-duplex|Down Reason|L2 Switched|L3 in Switched|L3 out Switched|Encapsulation 802|Carrier delay|Tunnel |Time since|Last state change|.*VLAN Id|Media-type configured|Hardware is |Full-duplex|Half-duplex|Auto-speed|Port-channel|Keepalive not|Interface .* is in|Timeout|Total|Unknown|Down)`)
 )
 
 func decodeInterfaces(doc *clidoc.Doc, st *state) {
@@ -244,6 +246,7 @@ func decodeInterfaces(doc *clidoc.Doc, st *state) {
 	for _, block := range blocks {
 		m := ifHeader.FindStringSubmatch(block[0].Text)
 		i := port(st, m[1])
+		doc.InterfaceBlock(i, block[0], m[2] != "deleted")
 		i.Admin, i.Oper, i.Protocol = swtele.StateUp, swtele.StateDown, swtele.StateDown
 		switch m[2] {
 		case "up":
@@ -259,7 +262,7 @@ func decodeInterfaces(doc *clidoc.Doc, st *state) {
 		}
 		doc.Mark(block[0])
 		for _, l := range block[1:] {
-			if doc.CiscoRate(l, &i.Rates) || ifLine(strings.TrimSpace(l.Text), i) {
+			if doc.CounterClear(l, &i.Counters) || doc.CiscoRate(l, &i.Rates) || ifLine(strings.TrimSpace(l.Text), i) {
 				doc.Mark(l)
 			}
 		}

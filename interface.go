@@ -151,6 +151,11 @@ type Direction struct {
 
 // Counters are cumulative interface counters since the last clear.
 type Counters struct {
+	// SinceClear and NeverCleared are mutually exclusive. If neither is
+	// present the device did not supply a counter discontinuity marker.
+	SinceClear   Opt[time.Duration] `json:"since_clear_ns,omitzero"`
+	NeverCleared bool               `json:"never_cleared,omitempty"`
+
 	In  Direction `json:"in,omitzero"`
 	Out Direction `json:"out,omitzero"`
 

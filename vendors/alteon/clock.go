@@ -3,6 +3,7 @@ package alteon
 import (
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -41,44 +42,39 @@ func decodeNTP(doc *clidoc.Doc, st *state) {
 		loc = st.loc
 	}
 	header := false
+	roles := make(map[string]bool, 2)
 	var peer *swtele.NTPPeer
 	for _, l := range doc.Lines {
 		s := strings.TrimSpace(l.Text)
 		k, v, _ := clidoc.Label(s)
 		switch {
 		case s == "NTP server statistics:":
+			if header {
+				doc.RejectNTP(n, &l)
+				return
+			}
 			header = true
 		case header && (s == "Primary Server:" || s == "Secondary Server:"):
-			n.Peers = append(n.Peers, swtele.NTPPeer{Role: strings.ToLower(strings.Fields(s)[0])})
+			role := strings.ToLower(strings.Fields(s)[0])
+			if roles[role] {
+				doc.RejectNTP(n, &l)
+				return
+			}
+			roles[role] = true
+			n.Peers = append(n.Peers, swtele.NTPPeer{Role: role})
 			peer = &n.Peers[len(n.Peers)-1]
 		case clidoc.Rule(s):
 		case s == "Last update based on response from primary server.", s == "Last update based on response from secondary server.":
+			if n.LastUpdateSource != "" {
+				doc.RejectNTP(n, &l)
+				return
+			}
 			n.LastUpdateSource = strings.Fields(s)[6]
-		case k == "Last update time" || k == "Current system time":
-			t := clidoc.ClockTime("15:04:05 Mon Jan 2, 2006", v, loc)
-			if !t.OK {
-				continue
-			}
-			if k == "Last update time" {
-				n.LastUpdate = t
-			}
-		case peer != nil:
-			value := clidoc.Uint(v)
-			if !value.OK {
-				continue
-			}
-			switch k {
-			case "Requests Sent":
-				peer.Requests = value
-			case "Responses Received":
-				peer.Responses = value
-			case "Updates":
-				peer.Updates = value
-			default:
-				continue
-			}
 		default:
-			continue
+			if !readNTPStat(n, peer, k, v, loc) {
+				doc.RejectNTP(n, &l)
+				return
+			}
 		}
 		doc.Mark(l)
 	}
@@ -90,4 +86,37 @@ func decodeNTP(doc *clidoc.Doc, st *state) {
 			doc.Issue(clidoc.IssueValue, nil)
 		}
 	}
+}
+
+func readNTPStat(n *swtele.NTPStatus, peer *swtele.NTPPeer, key, value string, loc *time.Location) bool {
+	if key == "Last update time" || key == "Current system time" {
+		t := clidoc.ClockTime("15:04:05 Mon Jan 2, 2006", value, loc)
+		if !t.OK || key == "Last update time" && n.LastUpdate.OK {
+			return false
+		}
+		if key == "Last update time" {
+			n.LastUpdate = t
+		}
+		return true
+	}
+
+	if peer == nil {
+		return false
+	}
+	var counter *swtele.Opt[uint64]
+	switch key {
+	case "Requests Sent":
+		counter = &peer.Requests
+	case "Responses Received":
+		counter = &peer.Responses
+	case "Updates":
+		counter = &peer.Updates
+	default:
+		return false
+	}
+	if counter.OK {
+		return false
+	}
+	*counter = clidoc.Uint(value)
+	return counter.OK
 }

@@ -9,6 +9,8 @@ import (
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/parse"
+
+	"github.com/gatework/swtele"
 )
 
 // Issue codes.
@@ -46,7 +48,10 @@ type Doc struct {
 	failed  string
 	failure failure.Code
 	// Local errors limit only the named dimension of a multi-purpose command.
-	partial map[evidence.Dimension][]evidence.Issue
+	partial        map[evidence.Dimension][]evidence.Issue
+	seenInterfaces map[*swtele.Interface]bool
+	beforeSummary  map[*swtele.Interface]linkState
+	invalidLinks   []*swtele.Interface
 }
 
 // open prepares output o of device. A transport failure, or a body the CLI
@@ -167,6 +172,48 @@ func (d *Doc) Degrade(dim evidence.Dimension, code string, l *parse.Line) {
 	d.partial[dim] = append(d.partial[dim], evidence.Issue{
 		Code: code, Source: &source, Fields: []evidence.Field{{Key: "dimension", Value: string(dim)}},
 	})
+}
+
+// InterfaceBlock records a detailed interface header in this output only.
+// Interfaces.Ensure already maps alternative spellings to the same pointer.
+func (d *Doc) InterfaceBlock(port *swtele.Interface, header parse.Line, valid bool) {
+	if d.seenInterfaces == nil {
+		d.seenInterfaces = make(map[*swtele.Interface]bool)
+	}
+	if !valid || d.seenInterfaces[port] {
+		d.Degrade(swtele.DimInterfaces, IssueValue, &header)
+		d.invalidLinks = append(d.invalidLinks, port)
+	}
+	d.seenInterfaces[port] = true
+}
+
+type linkState struct {
+	admin, oper, protocol swtele.State
+	cause                 swtele.DownCause
+}
+
+// InterfaceSummary allows a summary to fill gaps in a more authoritative
+// observation. Duplicate rows must not pick a winner by their display order.
+// Restore only the link fields, leaving measurements from other columns intact.
+func (d *Doc) InterfaceSummary(p *swtele.Interface, line parse.Line, admin, oper swtele.State) bool {
+	if d.beforeSummary == nil {
+		d.beforeSummary = make(map[*swtele.Interface]linkState)
+	}
+	if original, duplicate := d.beforeSummary[p]; duplicate {
+		p.Admin, p.Oper, p.Protocol, p.DownCause = original.admin, original.oper, original.protocol, original.cause
+		d.Degrade(swtele.DimInterfaces, IssueValue, &line)
+		return false
+	}
+	d.beforeSummary[p] = linkState{admin: p.Admin, oper: p.Oper, protocol: p.Protocol, cause: p.DownCause}
+	if stateConflict(p.Admin, admin) || stateConflict(p.Oper, oper) {
+		d.Degrade(swtele.DimInterfaces, IssueValue, &line)
+		return false
+	}
+	return true
+}
+
+func stateConflict(a, b swtele.State) bool {
+	return a != swtele.StateUnknown && b != swtele.StateUnknown && a != b
 }
 
 // CheckCount consumes a labelled total and compares it with decoded records.
