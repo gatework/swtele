@@ -2,12 +2,12 @@ package nxos
 
 import (
 	"context"
-	"fmt"
 	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/parse"
 	nxparse "github.com/gatework/netparse/nxos"
 
@@ -227,7 +227,7 @@ func columnSections(doc *clidoc.Doc, cell func(col, port, value string)) {
 func decodePortChannel(ctx context.Context, doc *clidoc.Doc, st *state) error {
 	summary, err := nxparse.DecodePortChannels(ctx, slices.Values(doc.Lines), parse.Limits{})
 	if err != nil {
-		return fmt.Errorf("port-channel summary: %w", err)
+		return capture.ParseError("port-channel summary", err)
 	}
 	invalid := make(map[int]bool, len(summary.IssueLines))
 	for _, line := range summary.IssueLines {

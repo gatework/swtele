@@ -1,11 +1,13 @@
 package operator
 
 import (
+	"cmp"
 	"context"
 	"regexp"
 	"slices"
 
 	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/evidence"
 	op "github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/operator/replay"
@@ -117,7 +119,7 @@ func decodeModel(ctx context.Context, req replay.Request) (replay.Page[modelRow]
 		accepted[r.Index] = r.Status.Usable()
 	}})
 	if err != nil {
-		page.Gaps = append(page.Gaps, "decode_failed")
+		page.Gaps = append(page.Gaps, cmp.Or(string(capture.ParseFailure(err)), "decode_failed"))
 		return page, ctx.Err()
 	}
 	for dim := range dims {

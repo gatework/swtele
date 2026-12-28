@@ -123,7 +123,7 @@ func newCollector(cfg Config, credentials credentialSource, devices *device.Inve
 		}
 		return d.Port(), nil
 	})
-	return &collector{creds: credentials, inv: collectible(devices), raw: raw, configurations: configurations, snapshots: snapshots, liveDialer: liveDialer, workers: or(cfg.Parallel, 16),
+	return &collector{creds: credentials, inv: collectible(devices), raw: raw, configurations: configurations, snapshots: snapshots, liveDialer: liveDialer, workers: or(cfg.Parallel, defaultParallel),
 		timeout: duration(cfg.DeviceTimeout, 15*time.Minute), extra: cfg.ExtraCommands}, nil
 }
 

@@ -188,6 +188,7 @@ func (a *app) collectCmd() *cobra.Command {
 	cmd.Flags().StringArray("dimension", nil, "只采集指定运行维度及依赖，可重复，例如 cpu、memory、optics")
 	cmd.Flags().BoolVar(&nativeOnly, "native-only", false, "只采集本模块设备，跳过 Fabric 和 Wireless 外部来源")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "预览设备、配置命令及外部来源范围")
+	ncli.SetPreviewSchema(cmd, "swtele.collect.preview.v1")
 	ncli.CollectionFlags(cmd.Flags(), nil, &maxAge)
 	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
 	return cmd
@@ -360,6 +361,9 @@ func (a *app) collectDimensions(cmd *cobra.Command, r *bootstrap.Resources, sel 
 		return err
 	}
 	plan, targets, err := r.DimensionPlan(ctx, base, dims, age, sel.positional, sel.flags)
+	if dry && errors.Is(err, bootstrap.ErrNoTargets) && ctx.Err() == nil {
+		return a.showCollectionPlan(plan)
+	}
 	if err != nil {
 		return err
 	}

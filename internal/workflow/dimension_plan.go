@@ -12,10 +12,33 @@ import (
 	"github.com/gatework/swtele"
 )
 
-// PendingDimensions schedules a device only for the dimensions whose clocks
-// or proofs are no longer usable. A shared command must be sampled just once.
-func (a *App) PendingDimensions(v *View, targets []*swtele.Device, dims []evidence.Dimension, age time.Duration) map[netip.Addr][]evidence.Dimension {
-	return a.pendingDimensions(v, RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, ExplicitDimensions: true})
+// PendingDimensions previews an explicit collection. Partial reuse needs
+// the same immutable parent input as execution. Verify one device at a time
+// and never retain its raw evidence in the public plan.
+func (a *App) PendingDimensions(ctx context.Context, v *View, targets []*swtele.Device, dims []evidence.Dimension, age time.Duration, raw Source) (map[netip.Addr][]evidence.Dimension, error) {
+	pending := a.pendingDimensions(v, RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, ExplicitDimensions: true})
+	var sources []Source
+	for _, d := range targets {
+		host := d.Identity.Mgmt
+		if n := len(pending[host]); n == 0 || n == len(dims) {
+			continue
+		}
+		if sources == nil {
+			var err error
+			sources, err = a.parentSources(v.Manifest.Source, raw)
+			if err != nil {
+				return nil, err
+			}
+		}
+		_, bases, _, err := a.refreshInputs(ctx, v, []*swtele.Device{d}, true, sources)
+		if err != nil {
+			return nil, err
+		}
+		if bases[host].Empty() {
+			pending[host] = dims
+		}
+	}
+	return pending, ctx.Err()
 }
 
 func (a *App) pendingDimensions(v *View, req RefreshRequest) map[netip.Addr][]evidence.Dimension {

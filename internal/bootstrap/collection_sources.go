@@ -388,9 +388,12 @@ func (round *CollectionRound) readProducerMember(ctx context.Context, snap *over
 
 // CollectionPlan is the read-only projection of the selectors and producer inventories.
 type CollectionPlan struct {
-	Dimensions []evidence.Dimension      `json:"dimensions,omitempty"`
-	Devices    []PlannedDevice           `json:"devices"`
-	Sources    []ledger.CollectionSource `json:"sources"`
+	// InventorySize counts the frozen inventory before selection, including
+	// unsupported members, exactly as the runtime scope check does.
+	InventorySize int                       `json:"inventory_size"`
+	Dimensions    []evidence.Dimension      `json:"dimensions,omitempty"`
+	Devices       []PlannedDevice           `json:"devices"`
+	Sources       []ledger.CollectionSource `json:"sources"`
 }
 
 // PlannedDevice includes the exact base commands and conditional probes for one device.
@@ -402,6 +405,9 @@ type PlannedDevice struct {
 	Device      device.Device        `json:"device"`
 	Status      string               `json:"status"`
 }
+
+// ErrNoTargets distinguishes an empty selection from an unavailable inventory.
+var ErrNoTargets = errors.New("清单中没有匹配的设备")
 
 // CollectionSelector intersects positional arguments and flags against the current inventory.
 // A single selector can be evaluated directly by the collector against its publication parent.
@@ -458,14 +464,14 @@ func (r *Resources) collectionTargets(
 		}
 	}
 	if len(targets) == 0 {
-		return nil, "", errors.New("清单中没有匹配的设备")
+		return nil, "", ErrNoTargets
 	}
 	return targets, m.Batch, ctx.Err()
 }
 
 // PlanCollection resolves native reads and configured source memberships without opening a device.
 func (r *Resources) PlanCollection(ctx context.Context, selectors ...device.Selector) (CollectionPlan, error) {
-	plan := CollectionPlan{Devices: []PlannedDevice{}, Sources: []ledger.CollectionSource{}}
+	plan := CollectionPlan{InventorySize: r.Inventory.Len(), Devices: []PlannedDevice{}, Sources: []ledger.CollectionSource{}}
 	if r.syncsInventory() && (r.runtime == nil || len(r.runtime.inv.all) == 0) {
 		plan.Sources = append(plan.Sources, ledger.CollectionSource{Name: "netdisco", Kind: "inventory", Status: "planned", Reason: "inventory_sync"})
 		sources := r.producerSources()
@@ -476,6 +482,9 @@ func (r *Resources) PlanCollection(ctx context.Context, selectors ...device.Sele
 		return plan, ctx.Err()
 	}
 	targets, batch, err := r.collectionTargets(ctx, selectors...)
+	if errors.Is(err, ErrNoTargets) {
+		return plan, ctx.Err()
+	}
 	if err != nil {
 		return plan, err
 	}

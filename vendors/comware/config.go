@@ -2,7 +2,6 @@ package comware
 
 import (
 	"context"
-	"fmt"
 	"math/bits"
 	"net/netip"
 	"strconv"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gatework/net-connector/profiles"
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/parse"
@@ -25,7 +25,7 @@ import (
 func Overlay(ctx context.Context, dev *swtele.Device, text string, at time.Time) error {
 	doc, err := config.Parse(ctx, text, profiles.Comware(), parse.Limits{})
 	if err != nil {
-		return fmt.Errorf("comware: config: %w", err)
+		return capture.ParseError("comware: config", err)
 	}
 	c := &swtele.DeviceConfig{At: at.UTC(), Source: "backup", Ports: map[string]*swtele.PortConfig{}, IRFPriority: map[int]int{}}
 	for n := range doc.Root().Children() {

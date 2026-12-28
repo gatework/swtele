@@ -1,6 +1,6 @@
 # swtele 开发说明
 
-遵循 [gatework Go 工程规范（go-standards/STANDARD.md）](https://github.com/gatework/go-standards/blob/v1.3.0/STANDARD.md)；提交前运行 `make check`。
+遵循 [gatework Go 工程规范（go-standards/STANDARD.md）](https://github.com/gatework/go-standards/blob/v1.4.0/STANDARD.md)；提交前运行 `make check`。
 
 本模块面向网络运维管理，做两件事：
 

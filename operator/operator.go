@@ -14,7 +14,11 @@ import (
 	"github.com/gatework/netops/v2/operator/replay"
 	"github.com/gatework/swtele/internal/bootstrap"
 	domain "github.com/gatework/swtele/internal/cli"
+	"github.com/gatework/swtele/internal/workflow"
 )
+
+// MaxQueryRefresh bounds the number of devices in a scoped supplemental read.
+const MaxQueryRefresh = workflow.MaxQueryRefresh
 
 // HumanOnly reports direct operations unavailable to AI clients even
 // when a client may request a scoped supplemental collection.

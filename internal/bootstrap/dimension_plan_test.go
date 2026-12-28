@@ -14,6 +14,7 @@ import (
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/store/environment"
+	nsnap "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
@@ -136,5 +137,46 @@ func TestEndpointRetentionPrecedence(t *testing.T) {
 	cfg.HistoryRetention.EndpointDays = 7
 	if got := cfg.retention().EndpointDays; got != 7 {
 		t.Fatal(got)
+	}
+}
+
+func TestPreviewWidensPendingWhenParentRawMissing(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	ctx := t.Context()
+	d := f.parent.Ledger.Devices()[0]
+	at := time.Now().UTC().Add(-time.Minute)
+	f.dial.at = at
+	_, base, err := f.app.Refresh(ctx, f.parent, workflow.RefreshRequest{Devices: []*swtele.Device{d}, Dims: []evidence.Dimension{swtele.DimCPU}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.dial.at = at.Add(time.Second * 30)
+	f.dial.asked = nil
+	f.dial.own = map[string]string{"display memory": "Mem: 1000 200 800 0 0 0 80%\n"}
+	f.c.raw, err = nsnap.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Resources{App: f.app, runtime: f.c, Inventory: f.c.inv.Inventory}
+	sel, err := device.ParseSelector(d.Identity.Mgmt.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dims := []evidence.Dimension{swtele.DimCPU, swtele.DimMemory}
+	plan, targets, err := r.DimensionPlan(ctx, base, dims, time.Hour, sel, device.Selector{})
+	if err != nil || len(plan.Devices) != 1 {
+		t.Fatal(err)
+	}
+	if row := plan.Devices[0]; len(row.Reused) != 0 || !slices.Equal(row.Pending, dims) || len(row.Commands) != 2 || len(f.dial.asked) != 0 {
+		t.Fatalf("unverified or active preview: %+v", row)
+	}
+	req := workflow.RefreshRequest{Devices: targets, Dims: dims, MaxAge: time.Hour, Inventory: true, ExplicitDimensions: true}
+	_, _, err = f.app.Refresh(ctx, base, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(plan.Devices[0].Commands, f.dial.asked) {
+		t.Fatal("preview and actual command list differ")
 	}
 }

@@ -2,7 +2,6 @@ package clidoc
 
 import (
 	"context"
-	"fmt"
 	"regexp"
 	"strings"
 
@@ -59,13 +58,13 @@ func open(ctx context.Context, device string, o capture.Output, acceptRejected f
 	}
 	content, err := parse.New(ctx, text, parse.Limits{})
 	if err != nil {
-		return nil, fmt.Errorf("clidoc: index %q: %w", o.Command, err)
+		return nil, capture.ParseError("clidoc: index", err)
 	}
 	src := o.Ref(device)
 	d := &Doc{Command: o.Command, Source: src, cursor: content.Cursor(), scan: parse.NewScanner(src)}
 	body, err := o.Body(ctx, isPrompt)
 	if err != nil {
-		return nil, fmt.Errorf("clidoc: body of %q: %w", o.Command, err)
+		return nil, capture.ParseError("clidoc: body", err)
 	}
 	if n := content.Len(); n > 0 {
 		_ = d.cursor.Mark(1, n) // everything outside the body is parsed

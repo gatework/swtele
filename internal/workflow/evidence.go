@@ -100,13 +100,11 @@ func sharedObservation(full *swtele.Device, plan ops.CommandSet, dim evidence.Di
 }
 
 func verifiableDimension(dr cache.DimensionReceipt) bool {
-	if ledger.DimensionConflict(dr) || !dr.Status.Complete() || !dr.Source.Available() || dr.Source == cache.SourceFallback {
+	if ledger.DimensionConflict(dr) || !dr.Status.Complete() || !dr.Source.Available() || dr.HasFallback() {
 		return false
 	}
 	proof := cache.SummarizeCommands(dr.Dimension, dr.Commands)
-	return proof.Status.Complete() && proof.ObservedAt.Equal(dr.ObservedAt) && !slices.ContainsFunc(dr.Commands, func(cmd cache.CommandReceipt) bool {
-		return cmd.Source == cache.SourceFallback
-	})
+	return proof.Status.Complete() && proof.ObservedAt.Equal(dr.ObservedAt)
 }
 
 // SameObservation requires the same ordered command witnesses. A stored
