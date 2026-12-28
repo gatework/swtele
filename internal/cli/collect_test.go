@@ -365,8 +365,8 @@ func TestCollectionScopeMatchesPreview(t *testing.T) {
 				if err == nil {
 					t.Fatal("empty intersection must not expand to the entire inventory")
 				}
-				if _, err := r.PlanCollection(t.Context(), parsed.positional, parsed.flags); err == nil {
-					t.Fatal("empty preview must fail")
+				if plan, err := r.PlanCollection(t.Context(), parsed.positional, parsed.flags); err != nil || plan.Devices == nil || len(plan.Devices) != 0 {
+					t.Fatalf("empty preview: %+v, %v", plan, err)
 				}
 				return
 			}

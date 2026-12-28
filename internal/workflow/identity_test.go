@@ -97,7 +97,8 @@ func TestImportedModelIsNotCommandEvidence(t *testing.T) {
 		t.Fatal("imported model cannot be reused for an analysis query")
 	}
 	req.ExplicitDimensions = true
-	if len(app.pendingDimensions(v, req)[host]) != 1 || len(app.PendingDimensions(v, req.Devices, req.Dims, req.MaxAge)[host]) != 1 {
+	pending, err := app.PendingDimensions(t.Context(), v, req.Devices, req.Dims, req.MaxAge, nil)
+	if err != nil || len(app.pendingDimensions(v, req)[host]) != 1 || len(pending[host]) != 1 {
 		t.Fatal("explicit collection or preview reused a model without command witnesses")
 	}
 }

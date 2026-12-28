@@ -2,12 +2,12 @@ package nxos
 
 import (
 	"context"
-	"fmt"
 	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/gatework/net-connector/profiles"
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/parse"
@@ -21,7 +21,7 @@ import (
 func Overlay(ctx context.Context, dev *swtele.Device, text string, at time.Time) error {
 	doc, err := config.Parse(ctx, text, profiles.Cisco(), parse.Limits{})
 	if err != nil {
-		return fmt.Errorf("nxos: config: %w", err)
+		return capture.ParseError("nxos: config", err)
 	}
 	c := &swtele.DeviceConfig{At: at.UTC(), Source: "backup", Ports: map[string]*swtele.PortConfig{}}
 	for n := range doc.Root().Children() {

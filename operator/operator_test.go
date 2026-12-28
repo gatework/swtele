@@ -135,7 +135,7 @@ func TestCollectionReceiptSchemas(t *testing.T) {
 		{"collect", map[string]any{"collect": map[string]int{"collected": 1}, "import": map[string]int{"decoded": 1}, "readiness": ready, "sources": nil}},
 		{"collect", map[string]any{"collect": map[string]int{"collected": 0}, "import": map[string]int{"decoded": 0}, "readiness": nil, "sources": nil}},
 		{"collect", map[string]any{"reused": true, "path": "snapshots", "batch": "2026-12-03_00-00-00", "readiness": ready, "sources": []any{}}},
-		{"collect.preview", map[string]any{"devices": []any{}, "sources": []any{}}},
+		{"collect.preview", map[string]any{"inventory_size": 0, "devices": []any{}, "sources": []any{}}},
 		{"watch", map[string]any{"rounds": 1, "failed": 0, "receipts": []map[string]any{receipt}}},
 	} {
 		task := find(t, ops, tc.id)

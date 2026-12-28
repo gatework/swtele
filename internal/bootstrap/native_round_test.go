@@ -1,7 +1,9 @@
 package bootstrap
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"path/filepath"
@@ -9,8 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+
+	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/cli/cachecmd"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/failure"
@@ -126,6 +132,25 @@ func TestFullCollectionReusesOnlySignedCurrentCommands(t *testing.T) {
 			t.Errorf("wrong reused source or time for %s", dim)
 		}
 	}
+	st, ok, err := f.c.snapshots.Status(t.Context(), d.Mgmt)
+	if err != nil || !ok || st.Receipt == nil || st.Receipt.Source != cache.SourceCollected ||
+		!st.LastAttempt.After(at) || !st.LastAttempt.Equal(cr.Receipts[0].LastAttempt) || !st.LastSuccess.Equal(st.LastAttempt) {
+		t.Fatalf("mixed plan lost its live attempt: %v", err)
+	}
+	var reused, fresh bool
+	for _, dim := range st.Receipt.Dimensions {
+		for _, cmd := range dim.Commands {
+			switch cmd.Command {
+			case ver:
+				reused = cmd.Source == cache.SourceReused && cmd.CollectionID == "producer" && cmd.ObservedAt.Equal(at) && dim.Source == cache.SourceReused
+			case "display cpu-usage":
+				fresh = cmd.Source == cache.SourceCollected && cmd.CollectionID != "producer" && cmd.ObservedAt.After(at)
+			}
+		}
+	}
+	if !reused || !fresh {
+		t.Fatalf("mixed plan cache sources: reused=%t fresh=%t", reused, fresh)
+	}
 	for _, tc := range []struct {
 		name   string
 		mutate func(*capture.Capture, []cache.CommandReceipt)
@@ -199,29 +224,154 @@ func TestPrepareFailureStopsNativeDial(t *testing.T) {
 	}
 }
 
-func TestCompletelyCoveredDeviceUsesNoSession(t *testing.T) {
-	t.Parallel()
-	f := newOnlineFixture(t)
-	d := f.c.inv.all[0]
-	sel, _ := device.ParseSelector(d.Mgmt.String())
-	at := time.Now().UTC().Add(-time.Second)
+func coveredRoundInputs(f onlineFixture, d device.Device, at time.Time, withConfig bool) workflow.CollectionEvents {
 	p := f.c.Plan(d, nil)
 	raw := capture.Capture{Host: d.Mgmt, DeviceKey: cache.DeviceKey(d, "")}
 	var receipts []cache.CommandReceipt
 	for _, cmd := range slices.Concat(p.Commands, p.ConfigCommands) {
 		body := answers[cmd]
 		if cmd == p.ConfigCommands[0] {
+			if !withConfig {
+				continue
+			}
 			body = "sysname reused\nreturn"
 		}
 		o := capture.Output{Command: cmd, Raw: cmd + "\n" + body + "\n<sw1>", Prompt: "<sw1>", RecordedAt: at}
 		raw.Outputs = append(raw.Outputs, o)
 		receipts = append(receipts, cache.CommandReceipt{Command: cmd, Source: cache.SourceCollected, ObservedAt: at, Digest: o.Digest()})
 	}
-	got, _, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{StartedAt: at.Add(-time.Second), RoundInputs: func(context.Context, device.Device) (capture.Capture, []cache.CommandReceipt, error) {
+	return workflow.CollectionEvents{StartedAt: at.Add(-time.Second), RoundInputs: func(context.Context, device.Device) (capture.Capture, []cache.CommandReceipt, error) {
 		return raw, receipts, nil
-	}})
-	if err != nil || len(f.dial.opened) != 0 || got.Collected != 1 || got.Receipts[0].Source != cache.SourceReused || !got.Receipts[0].Stored {
-		t.Fatalf("precollected device opened %d sessions or could not publish: %v", len(f.dial.opened), err)
+	}}
+}
+
+func TestCompletelyCoveredDeviceUsesNoSession(t *testing.T) {
+	t.Parallel()
+	at := time.Now().UTC().Add(-time.Second)
+	for _, tc := range []struct {
+		name  string
+		prior cache.Status
+	}{
+		{"no history", cache.Status{}},
+		{"failed after success", cache.Status{LastSuccess: at.Add(-time.Hour), LastAttempt: at.Add(-time.Minute), Failure: failure.CodeAuth}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newOnlineFixture(t)
+			root := t.TempDir()
+			f.c.snapshots = snapshot.NewFleet(root, f.c.inv.Inventory)
+			d := f.c.inv.all[0]
+			sel, _ := device.ParseSelector(d.Mgmt.String())
+			if !tc.prior.LastAttempt.IsZero() {
+				previous := tc.prior
+				previous.Receipt = &cache.Receipt{Device: d, Source: cache.SourceUnavailable, Failure: previous.Failure, LastAttempt: previous.LastAttempt}
+				if err := f.c.snapshots.SetStatus(t.Context(), d.Mgmt, previous); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, _, err := f.app.Collect(t.Context(), sel, nil, coveredRoundInputs(f, d, at, true))
+			if err != nil || len(f.dial.opened) != 0 || got.Collected != 1 || got.Receipts[0].Source != cache.SourceReused || !got.Receipts[0].Stored {
+				t.Fatalf("precollected device opened %d sessions or could not publish: %v", len(f.dial.opened), err)
+			}
+			scope := cachecmd.Scope{Profile: nboot.Environment{Name: "lab", CacheDir: root}, Members: f.c.inv.Inventory}
+			st := runtimeStatusJSON(t, scope, d.ID)
+			if st.Receipt == nil || st.Receipt.Source != cache.SourceReused || st.Receipt.Failure != "" ||
+				!st.Receipt.LastAttempt.Equal(tc.prior.LastAttempt) || !got.Receipts[0].LastAttempt.Equal(tc.prior.LastAttempt) ||
+				!st.LastSuccess.Equal(tc.prior.LastSuccess) || !st.LastAttempt.Equal(tc.prior.LastAttempt) || st.Failure != tc.prior.Failure {
+				t.Fatalf("reusing evidence changed the device attempt: %+v", st)
+			}
+			count := 0
+			for _, dim := range st.Receipt.Dimensions {
+				for _, cmd := range dim.Commands {
+					count++
+					if cmd.Source != cache.SourceReused || !cmd.ObservedAt.Equal(at) {
+						t.Fatal("reused command lost its source or observation time")
+					}
+				}
+			}
+			if count == 0 {
+				t.Fatal("missing runtime evidence")
+			}
+		})
+	}
+}
+
+func runtimeStatusJSON(t *testing.T, scope cachecmd.Scope, id string) cache.Status {
+	t.Helper()
+	cmd := &cobra.Command{Use: "status"}
+	cmd.Flags().Bool("json", true, "")
+	cmd.SetContext(t.Context())
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := scope.Status(cmd); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Result struct {
+			Devices []struct {
+				Device  string
+				Attempt *cache.Status
+			}
+		}
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range doc.Result.Devices {
+		if row.Device == id && row.Attempt != nil {
+			return *row.Attempt
+		}
+	}
+	t.Fatal("missing device status")
+	return cache.Status{}
+}
+
+func TestLiveConfigurationStillCountsAsAnAttempt(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	d := f.c.inv.all[0]
+	sel, _ := device.ParseSelector(d.Mgmt.String())
+	at := time.Now().UTC().Add(-time.Second)
+	got, _, err := f.app.Collect(t.Context(), sel, nil, coveredRoundInputs(f, d, at, false))
+	if err != nil || len(f.dial.opened) != 1 || f.dial.configReads != 1 || len(f.dial.asked) != 0 || got.Receipts[0].Source != cache.SourceCollected {
+		t.Fatalf("expected only a live configuration read: %v", err)
+	}
+	st, ok, err := f.c.snapshots.Status(t.Context(), d.Mgmt)
+	if err != nil || !ok || st.Receipt == nil || !st.LastAttempt.After(at) || !st.LastSuccess.Equal(st.LastAttempt) {
+		t.Fatalf("configuration-only attempt not recorded: %v", err)
+	}
+	for _, dim := range st.Receipt.Dimensions {
+		if len(dim.Commands) > 0 && dim.Source != cache.SourceReused {
+			t.Fatal("configuration read relabelled a runtime command")
+		}
+	}
+}
+
+func TestInactiveBGPDoesNotLowerNativeIdentity(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	d := f.c.inv.all[0]
+	sel, _ := device.ParseSelector(d.Mgmt.String())
+	f.app.Decoder = completeFixtureDecoder{decoder{loc: time.UTC}}
+	got, _, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := got.Receipts[0]
+	var inactiveBGP, matched bool
+	for _, dim := range rc.Dimensions {
+		if dim.Dimension == swtele.DimBGP {
+			inactiveBGP = len(dim.Commands) == 0 && dim.Status == evidence.StatusNotRequested
+		}
+		for _, cmd := range dim.Commands {
+			if cmd.Identity != cache.IdentityMatched {
+				t.Fatal("fixture returned an unverified command")
+			}
+			matched = true
+		}
+	}
+	if !inactiveBGP || !matched || rc.Identity != cache.IdentityMatched || rc.Failure != "" {
+		t.Fatalf("inactive BGP lowered verified identity: inactive=%t identity=%s failure=%s", inactiveBGP, rc.Identity, rc.Failure)
 	}
 }
 

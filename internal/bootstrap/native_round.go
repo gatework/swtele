@@ -28,6 +28,7 @@ type nativeDevice struct {
 	backup         workflow.NativeBackup
 	configCommands []cache.CommandReceipt
 	reused         map[string]bool
+	reuseOnly      bool
 }
 
 type nativeRound struct {
@@ -35,6 +36,13 @@ type nativeRound struct {
 	devices map[netip.Addr]*nativeDevice
 	archive *nativeConfigArchive
 	events  workflow.CollectionEvents
+}
+
+// ReusedCommands identifies verified runtime observations before the shared
+// cache records this device's outcome. Configuration reads run separately.
+func (r *nativeRound) ReusedCommands(d device.Device) (commands map[string]bool, noAttempt bool) {
+	member := r.devices[d.Mgmt]
+	return maps.Clone(member.reused), member.reuseOnly
 }
 
 func (r *nativeRound) ProbeCommands(d device.Device, dims []evidence.Dimension) []string {
@@ -93,6 +101,7 @@ func (r *nativeRound) Open(ctx context.Context, d device.Device, fn func(context
 	if s.configText != "" && len(missingCommands(s.state.profile.runtime, s.available)) == 0 {
 		extra, err := vendors.DependentCommands(ctx, d, s.configText, s.fromAvailable(s.state.profile.runtime), s.state.profile.runtime)
 		if err == nil && len(missingCommands(extra, s.available)) == 0 {
+			s.state.reuseOnly = true
 			return fn(ctx, s), nil
 		}
 	}
@@ -355,18 +364,9 @@ func (s *nativeDevice) reconcile(rc *cache.Receipt) {
 			if cmd.Source == cache.SourceUnavailable && cmd.ObservedAt.IsZero() && cmd.Digest == "" && (cmd.Failure == failure.CodeTimeout || cmd.Failure == failure.CodeClosed) {
 				cmd.Failure = failure.CodeIncomplete
 			}
-			if s.reused[cmd.Command] && cmd.Failure == "" {
-				cmd.Source = cache.SourceReused
-			}
-		}
-		if len(dim.Commands) > 0 {
-			*dim = cache.SummarizeCommands(dim.Dimension, dim.Commands)
 		}
 	}
 	rc.Identity = cache.ObservationIdentity(rc.Dimensions)
-	if s.backup.Backup != nil && rc.Failure == "" && !slices.ContainsFunc(rc.Dimensions, func(d cache.DimensionReceipt) bool { return len(d.Commands) > 0 && d.Source != cache.SourceReused }) {
-		rc.Source = cache.SourceReused
-	}
 }
 
 func (c *collector) full(ctx context.Context, targets []device.Device, events workflow.CollectionEvents) (workflow.CollectResult, error) {

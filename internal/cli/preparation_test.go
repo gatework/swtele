@@ -12,6 +12,7 @@ import (
 	"time"
 
 	nboot "github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/collection"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
 
@@ -44,8 +45,11 @@ func TestCollectionPreviewDoesNotRequireCredentialsOrStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := doc.Result.Devices
-	if len(rows) != 2 || !slices.Contains(rows[0].Commands, "show version") || len(rows[0].ConfigCommands) == 0 || rows[1].Status != "unsupported" {
+	if doc.Result.InventorySize != 2 || len(rows) != 2 || !slices.Contains(rows[0].Commands, "show version") || len(rows[0].ConfigCommands) == 0 || rows[1].Status != "unsupported" {
 		t.Fatalf("bad device plan: %+v", rows)
+	}
+	if _, err := collection.DecodePreview(map[string]any{"result": doc.Result, "status": "ok"}); err == nil {
+		t.Fatal("unsupported member admitted for synchronous refresh")
 	}
 	t.Cleanup(func() {
 		if _, err := os.Stat((nboot.Env{Home: home, App: "swtele"}).ToolDir("")); !errors.Is(err, os.ErrNotExist) {
@@ -126,6 +130,8 @@ func TestDimensionPreviewIsOfflineAndScoped(t *testing.T) {
 		{"negative only", []string{"collect", "--exclude=id=b"}, ExitUsage},
 		{"conflicting all", []string{"collect", "--all", "id=a"}, ExitUsage},
 		{"unknown dimension", []string{"collect", "--dry-run", "--dimension=bogus"}, ExitUsage},
+		{"empty preview", []string{"collect", "--dry-run", "--dimension=cpu", "--select=id=absent"}, ExitOK},
+		{"empty default preview", []string{"collect", "--dry-run", "--select=id=absent"}, ExitOK},
 		{"selected", []string{"collect", "--offline", "--dry-run", "--dimension=cpu", "--dimension=cpu", "--select=id=a"}, ExitOK},
 		{"exclude", []string{"collect", "--offline", "--dry-run", "--all", "--dimension=cpu", "--exclude=id=b"}, ExitOK},
 	} {
@@ -136,13 +142,25 @@ func TestDimensionPreviewIsOfflineAndScoped(t *testing.T) {
 			if code != tc.want || !json.Valid(out.Bytes()) {
 				t.Fatalf("code=%d result=%s diagnostics=%s", code, &out, &diag)
 			}
-			if code == ExitOK {
-				var doc struct{ Result bootstrap.CollectionPlan }
-				if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
-					t.Fatal(err)
+			if slices.Contains(tc.args, "--dry-run") {
+				var doc struct {
+					Operation string
+					Result    bootstrap.CollectionPlan
+				}
+				if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Operation != "swtele.collect.preview" {
+					t.Fatalf("wrong preview operation: %s %v", &out, err)
+				}
+				if code != ExitOK {
+					return
 				}
 				rows := doc.Result.Devices
-				if len(rows) != 1 || rows[0].Device.ID != "a" || len(rows[0].ConfigCommands) != 0 || !slices.Equal(rows[0].Commands, []string{"display cpu-usage"}) || len(doc.Result.Sources) != 0 {
+				if slices.Contains(tc.args, "--select=id=absent") {
+					if rows == nil || len(rows) != 0 || doc.Result.InventorySize != 2 {
+						t.Fatalf("empty selection: %s", &out)
+					}
+					return
+				}
+				if doc.Result.InventorySize != 2 || len(rows) != 1 || rows[0].Device.ID != "a" || len(rows[0].ConfigCommands) != 0 || !slices.Equal(rows[0].Commands, []string{"display cpu-usage"}) || len(doc.Result.Sources) != 0 {
 					t.Fatalf("unexpected preview: %s", &out)
 				}
 			}

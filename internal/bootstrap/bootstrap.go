@@ -22,6 +22,7 @@ import (
 	"github.com/gatework/netops/v2/inventory"
 	"github.com/gatework/netops/v2/lifecycle"
 	"github.com/gatework/netops/v2/notify"
+	"github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/secret"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/backup"
@@ -295,6 +296,8 @@ func CacheEnvironment(ctx context.Context, env nboot.Env, opts Settings) (*nboot
 	return profile, err
 }
 
+const defaultParallel = 16
+
 func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document nboot.SettingsFile) (Config, *nboot.Environment, error) {
 	path := document.Path
 	var cfg Config
@@ -309,7 +312,6 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 		}
 		cfg.SSH.KnownHosts = nboot.ResolvePath(cfg.SSH.KnownHosts, filepath.Dir(path), env.Home)
 	}
-	cfg.Parallel = cmp.Or(opts.Parallel, cfg.Parallel)
 	var profile *nboot.Environment
 	if !opts.BoundEnvironment || opts.Environment != "" {
 		var err error
@@ -330,9 +332,12 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 			cfg.SSH.CommandTimeout = ssh.CommandTimeout.String()
 		}
 	}
+	configured := cfg.Parallel
+	cfg.Parallel = cmp.Or(opts.Parallel, configured, defaultParallel)
 	if err := validateSettings(&cfg); err != nil {
 		return Config{}, nil, fmt.Errorf("bootstrap: %s: %w", path, err)
 	}
+	cfg.Parallel = operator.LimitParallel(ctx, cfg.Parallel, configured)
 	knownHosts, err := env.ManagedKnownHosts(cfg.SSH.KnownHosts)
 	if err != nil {
 		return Config{}, nil, err
