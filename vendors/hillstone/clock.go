@@ -41,6 +41,10 @@ func decodeNTP(doc *clidoc.Doc, st *state) {
 		s := strings.TrimSpace(l.Text)
 		switch {
 		case ntpClient.MatchString(s):
+			if n.ClientEnabled.OK {
+				doc.RejectNTP(n, &l)
+				return
+			}
 			enabled := ntpClient.FindStringSubmatch(s)[1] == "enabled"
 			n.ClientEnabled = swtele.Some(enabled)
 			if !enabled {
@@ -58,4 +62,5 @@ func decodeNTP(doc *clidoc.Doc, st *state) {
 	if !n.ClientEnabled.OK {
 		doc.Issue(clidoc.IssueValue, nil)
 	}
+	doc.CheckNTP(n)
 }

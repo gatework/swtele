@@ -42,7 +42,7 @@ func TestCiscoStatusOnly(t *testing.T) {
 		// A stale summary cannot disable a port whose detailed response shows it up.
 		disabled := row("Port", "Name", "Status", "Vlan", "Duplex", "Speed", "Type") +
 			row("Eth1/2", "stale", "disabled", "10", "auto", "auto", "copper")
-		d = decode(t, platform, "sw#", out("sw#", cmd, disabled),
+		d = decodeLinkConflict(t, platform, cmd, out("sw#", cmd, disabled),
 			out("sw#", strings.TrimSuffix(cmd, " status"), "Eth1/2 is up, line protocol is up\n  Description: live\n"))
 		if i := d.Interfaces.Get("Eth1/2"); !i.Up() || i.Disabled(nil) || i.Desc != "live" || i.DownCause != swtele.CauseNone {
 			t.Errorf("%s detail and summary disagree: %+v", platform, i)

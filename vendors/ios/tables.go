@@ -44,7 +44,7 @@ func decodeStatus(doc *clidoc.Doc, st *state) {
 				s := sw(i)
 				s.Mode, s.PVID = swtele.ModeAccess, clidoc.Int(v)
 			}
-			if !clidoc.CiscoPortStatus(i, c[2]) {
+			if !doc.CiscoPortStatus(i, l, c[2]) {
 				continue
 			}
 		default:
@@ -91,7 +91,7 @@ func decodeErrDisabled(doc *clidoc.Doc, st *state) {
 		case blank(l.Text), strings.HasPrefix(l.Text, "Port "):
 		case errRow.MatchString(l.Text):
 			i := port(st, errRow.FindStringSubmatch(l.Text)[1])
-			clidoc.CiscoPortStatus(i, "err-disabled")
+			doc.CiscoPortStatus(i, l, "err-disabled")
 		default:
 			continue
 		}
@@ -188,40 +188,119 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 }
 
 var (
-	ecRow    = regexp.MustCompile(`^(\d+)\s+(Po\d+)\((\w+)\)\s+(\S+)\s*(.*)$`)
-	ecMember = regexp.MustCompile(`(\S+?)\((\w+)\)`)
-	ecInfo   = regexp.MustCompile(`^(?:Flags:|\s+[A-Za-z] - |Number of (?:channel-groups|aggregators)|Group\s+Port-channel|-+\+)`)
+	ecHeader = regexp.MustCompile(`^Group\s+Port-channel\s+Protocol\s+Ports$`)
+	ecRow    = regexp.MustCompile(`^([1-9]\d*)\s+Po([1-9]\d*)\(([SR][UDM])\)\s+(LACP|PAgP|-)(?:\s+(.*))?$`)
+	ecMember = regexp.MustCompile(`^((?:Et|Eth|Ethernet|Fa|FastEthernet|Gi|GigabitEthernet|Te|TenGigabitEthernet|Twe|TwentyFiveGigE|Fo|FortyGigabitEthernet|Hu|HundredGigE)\d+(?:/\d+){1,3})\(([PDIsHfuwd])\)$`)
+	ecInfo   = regexp.MustCompile(`^(?:Flags:|[A-Za-z]\s+-\s+|Number of aggregators\s*:\s*\d+$)`)
+	ecCount  = regexp.MustCompile(`^Number of channel-groups in use\s*:\s*(\d+)$`)
 )
 
+// Stage the summary until every group and wrapped member has been verified.
+// A parsed prefix cannot prove that a port is absent or the set is unchanged.
+type etherchannelTable struct {
+	header  bool
+	count   swtele.Opt[int]
+	groups  []swtele.Aggregate
+	numbers map[int]bool
+	members map[string]bool
+	current *swtele.Aggregate
+	up      bool
+}
+
 func decodeEtherchannel(doc *clidoc.Doc, st *state) {
-	var cur *swtele.Aggregate
+	table := etherchannelTable{numbers: make(map[int]bool), members: make(map[string]bool)}
 	for _, l := range doc.Lines {
-		text := l.Text
-		switch {
-		case blank(text), ecInfo.MatchString(text):
-		case ecRow.MatchString(text):
-			m := ecRow.FindStringSubmatch(text)
-			a := swtele.Aggregate{Name: longName(m[2]), Mode: swtele.AggStatic}
-			if m[4] == "LACP" {
-				a.Mode = swtele.AggLACP
-			}
-			port(st, a.Name).Kind = swtele.KindAggregate
-			st.dev.Aggregates = append(st.dev.Aggregates, a)
-			cur = &st.dev.Aggregates[len(st.dev.Aggregates)-1]
-			members(cur, m[5])
-		case cur != nil && strings.HasPrefix(text, " ") && ecMember.MatchString(text):
-			members(cur, text)
-		default:
-			continue
+		if !table.read(l.Text) {
+			doc.Issue(clidoc.IssueValue, &l)
+			return
 		}
 		doc.Mark(l)
 	}
+	if !table.header || table.pending() || len(table.groups) == 0 && !table.count.OK {
+		doc.Issue(clidoc.IssueValue, nil)
+		return
+	}
+	if table.count.OK && table.count.V != len(table.groups) {
+		doc.Issue(clidoc.IssueMismatch, nil)
+		return
+	}
+	for _, group := range table.groups {
+		port(st, group.Name).Kind = swtele.KindAggregate
+	}
+	st.dev.Aggregates = append(st.dev.Aggregates, table.groups...)
 }
 
-func members(a *swtele.Aggregate, text string) {
-	for _, m := range ecMember.FindAllStringSubmatch(text, -1) {
-		a.Members = append(a.Members, swtele.AggMember{Port: longName(m[1]), Status: m[2], Selected: m[2] == "P"})
+func (t *etherchannelTable) pending() bool {
+	return t.current != nil && len(t.current.Members) == 0
+}
+
+func (t *etherchannelTable) read(raw string) bool {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		if t.pending() {
+			return false
+		}
+		t.current = nil
+		return true
 	}
+	if !t.header {
+		if ecHeader.MatchString(text) {
+			t.header = true
+			return true
+		}
+		if m := ecCount.FindStringSubmatch(text); m != nil && !t.count.OK {
+			t.count = clidoc.Int(m[1])
+			return t.count.OK
+		}
+		return ecInfo.MatchString(text)
+	}
+	if len(t.groups) == 0 && strings.Trim(text, "-+") == "" {
+		return true
+	}
+	if m := ecRow.FindStringSubmatch(text); m != nil {
+		return t.start(m)
+	}
+	return t.current != nil && (raw[0] == ' ' || raw[0] == '\t') && t.addMembers(text)
+}
+
+func (t *etherchannelTable) start(m []string) bool {
+	id := clidoc.Int(m[1])
+	if t.pending() || !id.OK || m[1] != m[2] || t.numbers[id.V] {
+		return false
+	}
+	t.numbers[id.V] = true
+	a := swtele.Aggregate{Name: longName("Po" + m[2])}
+	switch m[4] {
+	case "LACP":
+		a.Mode = swtele.AggLACP
+	case "-":
+		a.Mode = swtele.AggStatic
+	}
+	t.groups = append(t.groups, a)
+	t.current = &t.groups[len(t.groups)-1]
+	t.up = m[3][1] == 'U'
+	return m[5] == "" || t.addMembers(m[5])
+}
+
+func (t *etherchannelTable) addMembers(text string) bool {
+	if text == "--" && !t.up && t.pending() {
+		t.current = nil
+		return true
+	}
+	for token := range strings.FieldsSeq(text) {
+		m := ecMember.FindStringSubmatch(token)
+		if m == nil || m[2] == "P" && !t.up {
+			return false
+		}
+		name := longName(m[1])
+		key := swtele.InterfaceKey(name)
+		if t.members[key] {
+			return false
+		}
+		t.members[key] = true
+		t.current.Members = append(t.current.Members, swtele.AggMember{Port: name, Status: m[2], Selected: m[2] == "P"})
+	}
+	return true
 }
 
 var (

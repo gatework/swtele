@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/v2/parse"
 	"github.com/gatework/swtele"
 )
 
@@ -19,7 +20,8 @@ func Null(s string) bool { return nulls[strings.ToLower(strings.TrimSpace(s))] }
 // CiscoPortStatus fills missing state from the Status column shared by IOS
 // and NX-OS. Conflicting detail from show interface takes precedence.
 // An unfamiliar status stays unconsumed so the command reports partial coverage.
-func CiscoPortStatus(i *swtele.Interface, status string) bool {
+func (d *Doc) CiscoPortStatus(i *swtele.Interface, line parse.Line, status string) bool {
+	admin := swtele.StateUnknown
 	oper, cause := swtele.StateDown, swtele.CauseNone
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "connected":
@@ -30,7 +32,7 @@ func CiscoPortStatus(i *swtele.Interface, status string) bool {
 	case "notconnec", "notconnect":
 		cause = swtele.CauseNotConnected
 	case "disabled":
-		cause = swtele.CauseAdmin
+		admin, cause = swtele.StateDown, swtele.CauseAdmin
 	case "xcvrabsen", "sfpabsent":
 		cause = swtele.CauseNoXcvr
 	case "suspnd", "suspended", "nooperme", "noopermem":
@@ -40,10 +42,13 @@ func CiscoPortStatus(i *swtele.Interface, status string) bool {
 	default:
 		return Null(status)
 	}
+	if !d.InterfaceSummary(i, line, admin, oper) {
+		return true
+	}
 	if i.Oper == swtele.StateUnknown {
 		i.Oper = oper
 	}
-	if i.Oper == oper && i.DownCause == swtele.CauseNone && (cause != swtele.CauseAdmin || i.Admin != swtele.StateUp) {
+	if i.DownCause == swtele.CauseNone {
 		i.DownCause = cause
 		if cause == swtele.CauseAdmin {
 			i.Admin = swtele.StateDown

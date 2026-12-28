@@ -20,38 +20,39 @@ const Schema = 5
 // so that analyses skip what was not observed instead of reporting a
 // false finding.
 const (
-	DimSystem        evidence.Dimension = "system"
-	DimVersion       evidence.Dimension = "version"
-	DimClock         evidence.Dimension = "clock"
-	DimNTP           evidence.Dimension = "ntp"
-	DimVRFs          evidence.Dimension = "vrfs"
-	DimRouteSummary  evidence.Dimension = "route_summary"
-	DimRoutePrefixes evidence.Dimension = "route_prefixes"
-	DimCPU           evidence.Dimension = "cpu"
-	DimMemory        evidence.Dimension = "memory"
-	DimAlarms        evidence.Dimension = "alarms"
-	DimEnvironment   evidence.Dimension = "environment"
-	DimInterfaces    evidence.Dimension = "interfaces"
-	DimCounters      evidence.Dimension = "counters"
-	DimRates         evidence.Dimension = "rates"
-	DimAddresses     evidence.Dimension = "addresses"
-	DimOptics        evidence.Dimension = "optics"
-	DimOpticsInv     evidence.Dimension = "optics_inventory"
-	DimAggregates    evidence.Dimension = "aggregates"
-	DimStack         evidence.Dimension = "stack"
-	DimMAD           evidence.Dimension = "mad"
-	DimSTP           evidence.Dimension = "stp"
-	DimNeighbors     evidence.Dimension = "neighbors"
-	DimARP           evidence.Dimension = "arp"
-	DimMAC           evidence.Dimension = "mac"
-	DimForwarding    evidence.Dimension = "forwarding"
-	DimRouteLookups  evidence.Dimension = "route_lookups"
-	DimOSPF          evidence.Dimension = "ospf"
-	DimBGP           evidence.Dimension = "bgp"
-	DimFlap          evidence.Dimension = "flap"
-	DimLogs          evidence.Dimension = "logs"
-	DimConfig        evidence.Dimension = "config"
-	DimConfigBackup  evidence.Dimension = "configuration_backup"
+	DimSystem         evidence.Dimension = "system"
+	DimVersion        evidence.Dimension = "version"
+	DimClock          evidence.Dimension = "clock"
+	DimNTP            evidence.Dimension = "ntp"
+	DimAccessSessions evidence.Dimension = "access_sessions"
+	DimVRFs           evidence.Dimension = "vrfs"
+	DimRouteSummary   evidence.Dimension = "route_summary"
+	DimRoutePrefixes  evidence.Dimension = "route_prefixes"
+	DimCPU            evidence.Dimension = "cpu"
+	DimMemory         evidence.Dimension = "memory"
+	DimAlarms         evidence.Dimension = "alarms"
+	DimEnvironment    evidence.Dimension = "environment"
+	DimInterfaces     evidence.Dimension = "interfaces"
+	DimCounters       evidence.Dimension = "counters"
+	DimRates          evidence.Dimension = "rates"
+	DimAddresses      evidence.Dimension = "addresses"
+	DimOptics         evidence.Dimension = "optics"
+	DimOpticsInv      evidence.Dimension = "optics_inventory"
+	DimAggregates     evidence.Dimension = "aggregates"
+	DimStack          evidence.Dimension = "stack"
+	DimMAD            evidence.Dimension = "mad"
+	DimSTP            evidence.Dimension = "stp"
+	DimNeighbors      evidence.Dimension = "neighbors"
+	DimARP            evidence.Dimension = "arp"
+	DimMAC            evidence.Dimension = "mac"
+	DimForwarding     evidence.Dimension = "forwarding"
+	DimRouteLookups   evidence.Dimension = "route_lookups"
+	DimOSPF           evidence.Dimension = "ospf"
+	DimBGP            evidence.Dimension = "bgp"
+	DimFlap           evidence.Dimension = "flap"
+	DimLogs           evidence.Dimension = "logs"
+	DimConfig         evidence.Dimension = "config"
+	DimConfigBackup   evidence.Dimension = "configuration_backup"
 )
 
 // Device is the runtime state of one device at one observation: the
@@ -65,12 +66,14 @@ type Device struct {
 	Coverage         evidence.Coverage `json:"coverage"`
 	System           System            `json:"system"`
 	Stack            *Stack            `json:"stack,omitempty"`
-	Interfaces       Interfaces        `json:"interfaces"`
-	Aggregates       []Aggregate       `json:"aggregates,omitempty"`
-	L2               Bridging          `json:"l2"`
-	L3               Routing           `json:"l3"`
-	Neighbors        []Neighbor        `json:"neighbors,omitempty"`
-	Logs             []LogEvent        `json:"logs,omitempty"`
+	// AccessSessions is keyed by InterfaceKey. Absent ports have no observed sessions.
+	AccessSessions map[string]AccessSummary `json:"access_sessions,omitempty"`
+	Interfaces     Interfaces               `json:"interfaces"`
+	Aggregates     []Aggregate              `json:"aggregates,omitempty"`
+	L2             Bridging                 `json:"l2"`
+	L3             Routing                  `json:"l3"`
+	Neighbors      []Neighbor               `json:"neighbors,omitempty"`
+	Logs           []LogEvent               `json:"logs,omitempty"`
 	// Collected is when each dimension's outputs were recorded: the
 	// oldest output feeding it. A refresh renews some dimensions only.
 	Collected map[evidence.Dimension]time.Time `json:"collected,omitempty"`

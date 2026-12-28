@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/parse"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
@@ -32,9 +33,9 @@ func decodeBrief(doc *clidoc.Doc, st *state) {
 		for _, row := range t.Rows {
 			var parsed bool
 			if t.Variant == 0 {
-				parsed = briefBridgeRow(st, row.Text)
+				parsed = briefBridgeRow(doc, st, row)
 			} else {
-				parsed = briefRouteRow(st, row.Text)
+				parsed = briefRouteRow(doc, st, row)
 			}
 			if parsed {
 				doc.Mark(row)
@@ -43,13 +44,13 @@ func decodeBrief(doc *clidoc.Doc, st *state) {
 	}
 }
 
-func briefRouteRow(st *state, row string) bool {
-	f := clidoc.Fields(row, 5)
+func briefRouteRow(doc *clidoc.Doc, st *state, row parse.Line) bool {
+	f := clidoc.Fields(row.Text, 5)
 	if len(f) < 3 {
 		return false
 	}
 	i := port(st, f[0])
-	if !setLink(i, f[1]) || upDown(f[2]) == swtele.StateUnknown && !clidoc.Null(f[2]) {
+	if !setLink(doc, i, row, f[1]) || upDown(f[2]) == swtele.StateUnknown && !clidoc.Null(f[2]) {
 		return false
 	}
 	if i.Protocol == swtele.StateUnknown {
@@ -61,8 +62,8 @@ func briefRouteRow(st *state, row string) bool {
 	return true
 }
 
-func briefBridgeRow(st *state, row string) bool {
-	f := clidoc.Fields(row, 7)
+func briefBridgeRow(doc *clidoc.Doc, st *state, row parse.Line) bool {
+	f := clidoc.Fields(row.Text, 7)
 	if len(f) < 6 {
 		return false
 	}
@@ -70,7 +71,7 @@ func briefBridgeRow(st *state, row string) bool {
 	vlan, speed := clidoc.Int(f[5]), clidoc.Speed(f[2])
 	invalidVLAN := !clidoc.Null(f[5]) && (!vlan.OK || vlan.V < 1 || vlan.V > 4094)
 	invalidSpeed := !speed.OK && !clidoc.Null(f[2]) && !strings.EqualFold(f[2], "auto")
-	if invalidVLAN || invalidSpeed || !setLink(i, f[1]) {
+	if invalidVLAN || invalidSpeed || !setLink(doc, i, row, f[1]) {
 		return false
 	}
 	if !i.Speed.OK {
@@ -107,21 +108,28 @@ func briefBridgeRow(st *state, row string) bool {
 	return true
 }
 
-func setLink(i *swtele.Interface, link string) bool {
-	if i.Oper != swtele.StateUnknown {
-		return upDown(link) != swtele.StateUnknown
-	}
+func setLink(doc *clidoc.Doc, i *swtele.Interface, row parse.Line, link string) bool {
+	admin, oper := swtele.StateUnknown, upDown(link)
 	switch strings.ToUpper(link) {
-	case "UP":
-		i.Admin, i.Oper = swtele.StateUp, swtele.StateUp
-	case "DOWN":
-		i.Admin, i.Oper = swtele.StateUp, swtele.StateDown
+	case "UP", "DOWN":
+		admin = swtele.StateUp
 	case "ADM":
-		i.Admin, i.Oper, i.DownCause = swtele.StateDown, swtele.StateDown, swtele.CauseAdmin
+		admin = swtele.StateDown
 	case "STBY":
-		i.Oper = swtele.StateStandby
 	default:
+		if i.Oper == swtele.StateUnknown || oper == swtele.StateUnknown {
+			return false
+		}
+	}
+	if !doc.InterfaceSummary(i, row, admin, oper) {
+		doc.Mark(row)
 		return false
+	}
+	if i.Oper == swtele.StateUnknown {
+		i.Admin, i.Oper = admin, oper
+		if admin == swtele.StateDown {
+			i.DownCause = swtele.CauseAdmin
+		}
 	}
 	return true
 }
@@ -141,7 +149,7 @@ func decodeBriefDown(doc *clidoc.Doc, st *state) {
 				continue
 			}
 			i := port(st, f[0])
-			if !setLink(i, f[1]) {
+			if !setLink(doc, i, row, f[1]) {
 				continue
 			}
 			cause := ""

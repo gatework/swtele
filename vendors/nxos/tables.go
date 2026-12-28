@@ -31,7 +31,7 @@ func decodeStatus(doc *clidoc.Doc, st *state) {
 			}
 			cols = c
 		case cols.Len() > 0:
-			if !statusRow(st, clidoc.CiscoStatusCells(cols, text)) {
+			if !statusRow(doc, st, l, clidoc.CiscoStatusCells(cols, text)) {
 				continue
 			}
 		default:
@@ -43,7 +43,7 @@ func decodeStatus(doc *clidoc.Doc, st *state) {
 
 // statusRow fills an interface from one status row: Port, Name, Status,
 // Vlan, Duplex, Speed, Type.
-func statusRow(st *state, cells []string) bool {
+func statusRow(doc *clidoc.Doc, st *state, line parse.Line, cells []string) bool {
 	if cells[0] == "" {
 		return false
 	}
@@ -62,7 +62,7 @@ func statusRow(st *state, cells []string) bool {
 		}
 		fill(&sw.PVID, pvid)
 	}
-	return clidoc.CiscoPortStatus(i, cells[2])
+	return doc.CiscoPortStatus(i, line, cells[2])
 }
 
 func decodeDescription(doc *clidoc.Doc, st *state) {
@@ -105,7 +105,7 @@ func decodeErrDisabled(doc *clidoc.Doc, st *state) {
 				continue
 			}
 			i := port(st, cells[0])
-			clidoc.CiscoPortStatus(i, "err-disabled")
+			doc.CiscoPortStatus(i, l, "err-disabled")
 		default:
 			continue
 		}

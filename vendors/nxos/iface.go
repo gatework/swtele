@@ -97,7 +97,7 @@ var ifRules = []ifRule{
 var ifIgnored = regexp.MustCompile(`^(?:` + strings.Join([]string{
 	`reliability .*`, `Encapsulation .*`, `Beacon is .*`, `Auto-Negotiation is .*`, `Input flow-control .*`,
 	`Auto-mdix is .*`, `Rate mode is .*`, `Switchport monitor is .*`, `EtherType is .*`, `EEE \(efficient-ethernet\).*`,
-	`admin fec state .*`, `Last clearing of .*`, `Load-Interval #\d+: .*`, `input rate .* output rate .*`,
+	`admin fec state .*`, `Load-Interval #\d+: .*`, `input rate .* output rate .*`,
 	`Keepalive .*`, `ARP type: .*`, `L3 in Switched:`, `L3 out Switched:`, `ucast: .*`, `mcast: .*`,
 	`Last link flapped never`, `\d+ seconds input rate .*`, `Hardware(?: is|:) .*`, `admin state is .*`,
 	`Dedicated Interface`, `Port-Channel`, `Lacp .*`, `LACP .*`, `Down Reason: .*`, `Belongs to .*`,
@@ -142,6 +142,7 @@ func decodeInterface(doc *clidoc.Doc, st *state) {
 	for _, block := range blocks {
 		m := ifHeader.FindStringSubmatch(block[0].Text)
 		i := port(st, m[1])
+		doc.InterfaceBlock(i, block[0], true)
 		switch m[2] {
 		case "up":
 			i.Oper = swtele.StateUp
@@ -159,7 +160,7 @@ func decodeInterface(doc *clidoc.Doc, st *state) {
 		doc.Mark(block[0])
 		b := &ifBlock{}
 		for _, l := range block[1:] {
-			if doc.CiscoRate(l, &i.Rates) || decodeIfLine(l.Text, i, b) {
+			if doc.CounterClear(l, &i.Counters) || doc.CiscoRate(l, &i.Rates) || decodeIfLine(l.Text, i, b) {
 				doc.Mark(l)
 			}
 		}

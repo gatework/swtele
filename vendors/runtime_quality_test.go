@@ -115,6 +115,60 @@ func TestUnrecognizedComwareLinkIsPartial(t *testing.T) {
 	}
 }
 
+func TestUnreliableInterfaceBlocks(t *testing.T) {
+	t.Parallel()
+	const ios = "GigabitEthernet1/0/1 is up, line protocol is up\n"
+	for _, tc := range []struct {
+		name, platform, command, port, body string
+		line                                int
+	}{
+		{"IOS repeated", vendors.IOS, "show interfaces", "Gi1/0/1", ios + ios, 2},
+		{"IOS alias", vendors.IOS, "show interfaces", "Gi1/0/1", ios + "Gi1/0/1 is administratively down, line protocol is down\n", 2},
+		{"IOS deleted", vendors.IOS, "show interfaces", "Gi1/0/1", "GigabitEthernet1/0/1 is deleted, line protocol is down\n", 1},
+		{"NXOS alias", vendors.NXOS, "show interface", "Eth1/1", "Ethernet1/1 is up\nEth1/1 is admin down\n", 2},
+		{"Comware alias", vendors.Comware, "display interface", "GE1/0/1", "GigabitEthernet1/0/1\nCurrent state: UP\nGE1/0/1\nCurrent state: DOWN\n", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d, r := decodeResponse(t, tc.platform, capture.Output{Command: tc.command, Raw: tc.body})
+			if d.Coverage.Status(swtele.DimInterfaces) != evidence.StatusPartial || r.Status != evidence.StatusPartial ||
+				len(d.Issues) != 1 || d.Issues[0].Source == nil || d.Issues[0].Source.Line != tc.line {
+				t.Fatalf("missing interface evidence gap %+v, %+v", r, d.Issues)
+			}
+			i := d.Interfaces.Get(tc.port)
+			if i == nil || i.Admin != swtele.StateUnknown || i.Oper != swtele.StateUnknown || i.Protocol != swtele.StateUnknown || i.DownCause != swtele.CauseNone {
+				t.Fatalf("unreliable interface retained a link verdict %+v", i)
+			}
+		})
+	}
+}
+
+func TestInterfaceBlocksAreScopedToOneOutput(t *testing.T) {
+	t.Parallel()
+	const one = "GigabitEthernet1/0/1\nCurrent state: UP\n"
+	const two = "GigabitEthernet1/0/2\nCurrent state: UP\n"
+	const brief = "Interface Link Speed Duplex Type PVID Description\nGE1/0/1 UP 1G F A 10\nGE1/0/2 UP 1G F A 20\n"
+	c := capture.Capture{Outputs: []capture.Output{
+		{Command: "display interface", Raw: two + two},
+		{Command: "display interface", Raw: one + one + two},
+		{Command: "display interface brief", Raw: brief},
+	}}
+	d, err := vendors.Decode(t.Context(), device.Device{Platform: vendors.Comware}, c, vendors.Options{OnOutput: func(r vendors.OutputReport) {
+		if r.Index == 2 && !r.Status.Complete() {
+			t.Errorf("a separate brief is not a repeated declaration: %+v", r)
+		}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i := d.Interfaces.Get("GE1/0/1"); i == nil || i.Oper != swtele.StateUnknown || i.Admin != swtele.StateUnknown {
+		t.Errorf("brief revived an ambiguous port %+v", i)
+	}
+	if i := d.Interfaces.Get("GE1/0/2"); i == nil || !i.Up() || i.Switching == nil || i.Switching.PVID.Or(0) != 20 {
+		t.Errorf("valid detail and brief did not merge %+v", i)
+	}
+}
+
 func TestMeasuredRateWindows(t *testing.T) {
 	t.Parallel()
 	const ios = "GigabitEthernet1/0/1 is up, line protocol is up\n"

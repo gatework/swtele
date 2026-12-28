@@ -41,7 +41,7 @@ var ignored = regexp.MustCompile(`(?i)^(?:` + strings.Join([]string{
 	`Traffic statistic: .*`, `Physical: .*`, `Internet protocol processing: .*`, `Last hardware down reason: .*`,
 	`Packets (?:transmitted|received) of length \[Byte\]:`, `\[.*\]: \d+.*`, `IPv[46] traffic statistics:`,
 	`Link speed type is .*`, `Bandwidth: .*`, `Media type is .*loopback (?:is )?not set`, `Port link-type: .*`,
-	`Last clearing of counters: .*`, `Current system time:.*`, `Last \d+ seconds? (?:input|output) rate: .*`,
+	`Current system time:.*`, `Last \d+ seconds? (?:input|output) rate: .*`,
 	`(?:Input|Output):\s+\d+ packets, (?:\d+|-) bytes(?:, \d+ drops)?`,
 	`Port mode: .*`, `Output queue .*`, `Internet Address is .*`, `Link delay is .*`, `Storm-constrain .*`,
 	`IPv6 is .*`, `PVID: .*`, `Encapsulation is .*`, `Promiscuous mode .*`, `Primary-IP .*`, `Tunnel .*`,
@@ -243,11 +243,12 @@ func decodeInterface(doc *clidoc.Doc, st *state) {
 	_, blocks := doc.Blocks(ifHeader.MatchString)
 	for _, block := range blocks {
 		i := st.dev.Interfaces.Ensure(block[0].Text)
+		doc.InterfaceBlock(i, block[0], true)
 		i.Kind = kindOf(i.Name)
 		doc.Mark(block[0])
 		b := &ifBlock{st: st}
 		for _, l := range block[1:] {
-			if decodeIfLine(doc, l, i, b) {
+			if doc.CounterClear(l, &i.Counters) || decodeIfLine(doc, l, i, b) {
 				doc.Mark(l)
 			}
 		}

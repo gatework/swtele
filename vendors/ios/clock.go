@@ -16,10 +16,11 @@ var ntpStatus = regexp.MustCompile(`^Clock is (synchronized|unsynchronized), str
 
 const ntpDecimal = `[-+]?\d+(?:\.\d+)?`
 
+var ntpOffset = regexp.MustCompile(`^clock offset is (` + ntpDecimal + `) msec, root delay is (` + ntpDecimal + `) msec$`)
+
 var ntpAux = regexp.MustCompile(`^(?:nominal freq is ` + ntpDecimal + ` Hz, actual freq is ` + ntpDecimal + ` Hz, precision is \d+\*\*-?\d+` +
 	`|ntp uptime is \d+ \(\d+/\d+ of seconds\), resolution is \d+` +
 	`|reference time is [[:xdigit:]]{8}\.[[:xdigit:]]{8} \(\d{1,2}:\d{2}:\d{2}(?:\.\d+)? \S+ [A-Za-z]{3} [A-Za-z]{3} +\d{1,2} \d{4}\)` +
-	`|clock offset is ` + ntpDecimal + ` msec, root delay is ` + ntpDecimal + ` msec` +
 	`|root dispersion is ` + ntpDecimal + ` msec, peer dispersion is ` + ntpDecimal + ` msec` +
 	`|loopfilter state is '[A-Z_]+' \([A-Za-z ]+ Loop\), drift is ` + ntpDecimal + ` s/s` +
 	`|system poll interval is \d+, last update was \d+ sec ago\.)$`)
@@ -30,15 +31,23 @@ func decodeNTP(doc *clidoc.Doc, st *state) {
 		s := strings.TrimSpace(l.Text)
 		if m := ntpStatus.FindStringSubmatch(s); m != nil {
 			v := clidoc.Stratum(m[2])
-			if !v.OK {
-				continue
-			}
-			if _, err := netip.ParseAddr(m[3]); err != nil && m[3] != ".INIT." && !(m[3] == "" && m[1] == "unsynchronized") {
-				continue
+			_, err := netip.ParseAddr(m[3])
+			noRef := m[1] == "unsynchronized" && (m[3] == "" || m[3] == ".INIT.")
+			if !v.OK || n.State != "" || err != nil && !noRef {
+				doc.RejectNTP(n, &l)
+				return
 			}
 			n.Stratum = v
 			n.Reference = m[3]
 			n.State = swtele.NTPState(m[1])
+			doc.Mark(l)
+		} else if m := ntpOffset.FindStringSubmatch(s); m != nil {
+			offset := clidoc.Float(m[1])
+			if n.OffsetMS.OK || !offset.OK || !clidoc.Float(m[2]).OK {
+				doc.RejectNTP(n, &l)
+				return
+			}
+			n.OffsetMS = offset
 			doc.Mark(l)
 		} else if ntpAux.MatchString(s) {
 			doc.Mark(l)
@@ -47,7 +56,9 @@ func decodeNTP(doc *clidoc.Doc, st *state) {
 	if n.State == "" {
 		doc.Issue(clidoc.IssueValue, nil)
 	}
+	doc.CheckNTP(n)
 }
+
 func decodeNTPAssociations(doc *clidoc.Doc, st *state) {
 	header := false
 	for _, l := range doc.Lines {
@@ -55,10 +66,18 @@ func decodeNTPAssociations(doc *clidoc.Doc, st *state) {
 		f := strings.Fields(s)
 		switch {
 		case strings.Join(f, " ") == "address ref clock st when poll reach delay offset disp":
+			if header {
+				doc.RejectNTP(&st.dev.System.NTP, &l)
+				return
+			}
 			header = true
 		case s == "* sys.peer, # selected, + candidate, - outlyer, x falseticker, ~ configured":
 		case header && len(f) == 9:
-			address := strings.TrimLeft(f[0], "*#+-x~")
+			address := f[0]
+			if strings.IndexByte("*#+-x", address[0]) >= 0 {
+				address = address[1:]
+			}
+			address = strings.TrimPrefix(address, "~")
 			if _, err := netip.ParseAddr(address); err != nil {
 				continue
 			}
@@ -79,4 +98,5 @@ func decodeNTPAssociations(doc *clidoc.Doc, st *state) {
 	if !header {
 		doc.Issue(clidoc.IssueValue, nil)
 	}
+	doc.CheckNTP(&st.dev.System.NTP)
 }

@@ -76,6 +76,7 @@ func Run[S any](ctx context.Context, dev *swtele.Device, c capture.Capture, step
 		}
 	}
 	state := newState(dev)
+	var invalidLinks []*swtele.Interface
 	for j, group := range groups {
 		for _, i := range group {
 			out := c.Outputs[i]
@@ -87,10 +88,19 @@ func Run[S any](ctx context.Context, dev *swtele.Device, c capture.Capture, step
 				target = swtele.New(dev.Identity, out.RecordedAt)
 				st = newState(target)
 			}
-			if err := run(ctx, target, out, i, steps[j], st, on); err != nil {
+			invalid, err := run(ctx, target, out, i, steps[j], st, on)
+			if err != nil {
 				return err
 			}
+			if target == dev {
+				invalidLinks = append(invalidLinks, invalid...)
+			}
 		}
+	}
+	// A summary table may fill missing fields, but cannot resolve conflicting
+	// detail blocks or turn a deleted port into an observed link.
+	for _, p := range invalidLinks {
+		p.Admin, p.Oper, p.Protocol, p.DownCause = swtele.StateUnknown, swtele.StateUnknown, swtele.StateUnknown, swtele.CauseNone
 	}
 	if len(dev.L3.Lookups) > 0 {
 		dev.UpdateLookupCoverage()
@@ -120,10 +130,10 @@ func match[S any](steps []Step[S], command string) int {
 	return best
 }
 
-func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, index int, s Step[S], st S, on Observer) error {
+func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, index int, s Step[S], st S, on Observer) ([]*swtele.Interface, error) {
 	doc, err := open(ctx, dev.Identity.Mgmt.String(), out, s.AcceptRejected)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	before := len(dev.L3.Forwarding)
 	prefixes := len(dev.L3.Prefixes)
@@ -137,7 +147,7 @@ func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, ind
 			doc.Issue(IssueEmptyBody, nil)
 		} else if s.DecodeContext != nil {
 			if err := s.DecodeContext(ctx, doc, st); err != nil {
-				return fmt.Errorf("clidoc: %w", err)
+				return nil, fmt.Errorf("clidoc: %w", err)
 			}
 		} else {
 			s.Decode(doc, st)
@@ -177,9 +187,9 @@ func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, ind
 		on(doc.report(index, s.Command, overall, issues))
 	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("clidoc: %w", err)
+		return nil, fmt.Errorf("clidoc: %w", err)
 	}
-	return nil
+	return doc.invalidLinks, nil
 }
 
 func (d *Doc) report(index int, family string, status evidence.Status, issues []evidence.Issue) OutputReport {
