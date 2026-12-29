@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
@@ -21,6 +22,22 @@ import (
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/vendors"
 )
+
+// ReuseAge caps a requested maximum age at the environment freshness.
+// Only a complete batch requires both runtime and configuration evidence.
+func (r *Resources) ReuseAge(requested time.Duration, configuration bool) time.Duration {
+	if r.Environment == nil || r.Environment.Paths.Dir == "" {
+		return requested
+	}
+	policy := nboot.ResolvedCollection{RuntimeTTL: r.Environment.RuntimeTTL, ConfigTTL: r.Environment.ConfigTTL}
+	// A whole batch includes fast probes. A caller can shorten their window,
+	// but even an explicit --max-age cannot extend it. Individual probes
+	// are capped separately by the per-dimension TTL.
+	if configuration {
+		requested = min(requested, r.Environment.FastAge())
+	}
+	return policy.ReuseAge(requested, true, configuration)
+}
 
 // ReusableCollection verifies the complete selected native batch, including
 // the exact runtime inputs, guarded backup and all current profile commands.
@@ -60,6 +77,7 @@ func (r *Resources) ReusableCollection(ctx context.Context, sel device.Selector,
 		return "", failure.Wrap(failure.CodeStorage, "open configuration archive", err)
 	}
 	a := &nativeConfigArchive{dir: dir, store: stored}
+	maxAge = r.ReuseAge(maxAge, true)
 	proof := nativeBatchProof{archive: a, start: now.Add(-maxAge), end: now, root: filepath.Join(r.Data, "raw")}
 	for _, d := range targets {
 		h := d.Mgmt.String()

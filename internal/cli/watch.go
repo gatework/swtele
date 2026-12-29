@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/v2/admission"
 	"github.com/gatework/netops/v2/assess"
 	nboot "github.com/gatework/netops/v2/bootstrap"
 	ncli "github.com/gatework/netops/v2/cli"
@@ -39,7 +40,9 @@ func (a *app) watchCmd() *cobra.Command {
 			return a.runWatch(cmd, args, every, once, rounds)
 		},
 	}
+	ncli.KindFlag(cmd)
 	cmd.Flags().StringArray("dimension", nil, "每轮只采集指定运行维度及依赖，可重复")
+	setDimensionChoices(cmd)
 	cmd.Flags().Bool("all", false, "明确巡检所有设备，可用 --exclude 排除设备")
 	cmd.Flags().StringVar(&every, "every", "", flagEvery)
 	cmd.Flags().BoolVar(&once, "once", false, flagOnce)
@@ -48,11 +51,26 @@ func (a *app) watchCmd() *cobra.Command {
 	return cmd
 }
 
+// A module schedule or --every overrides the default sampling period.
+// TTL overrides control reuse only, never how often the scheduler wakes.
+func watchPeriod(kind string, dims []evidence.Dimension) time.Duration {
+	if kind == "running-config" {
+		return nboot.DefaultConfigTTL
+	}
+	fast := bootstrap.FastDimensions()
+	for _, dim := range dims {
+		if slices.Contains(fast, dim) {
+			return nboot.DefaultFastTTL
+		}
+	}
+	return nboot.DefaultRuntimeTTL
+}
+
 func (a *app) runWatch(cmd *cobra.Command, args []string, every string, once bool, rounds int) error {
 	if cmd.Flags().Changed("rounds") && rounds < 1 {
 		return invalid("--rounds 必须为正整数")
 	}
-	dims, err := requestedDimensions(cmd)
+	kind, dims, err := collectionScope(cmd, "", 0)
 	if err != nil {
 		return err
 	}
@@ -60,14 +78,15 @@ func (a *app) runWatch(cmd *cobra.Command, args []string, every string, once boo
 	if err != nil {
 		return err
 	}
-	r, err := a.openResources(cmd.Context(), bootstrap.Settings{NativeOnly: len(dims) > 0, ExistingInventory: len(dims) > 0})
+	r, err := a.openResources(cmd.Context(), bootstrap.Settings{Kind: kind, ExistingInventory: len(dims) > 0})
 	if err != nil {
 		return err
 	}
 	if a.offline {
 		return invalid("watch 需要在线采集，与 --offline 冲突")
 	}
-	expr := cmp.Or(every, r.Config.Schedule, "@every 4h")
+	period := watchPeriod(kind, dims)
+	expr := cmp.Or(every, r.Config.Schedule, "@every "+period.String())
 	spec, err := r.Config.WatchSchedule(expr)
 	if err != nil {
 		return invalid("无效的计划 %q：%w", expr, err)
@@ -91,7 +110,7 @@ func (a *app) runWatch(cmd *cobra.Command, args []string, every string, once boo
 	diag := ncli.CheckedWriter(cmd.ErrOrStderr())
 	j := job.Job{Name: "swtele.watch", Spec: spec, Timeout: 6 * time.Hour,
 		Run: func(ctx context.Context) (string, error) {
-			return a.scheduledCollection(ctx, r, diag, sel, bus, dims)
+			return a.scheduledCollection(admission.Scheduled(ctx), r, diag, sel, bus, dims)
 		}}
 	opts := job.Options{History: hist, Events: bus, Source: "swtele"}
 	return a.scheduleWatch(cmd.Context(), j, opts, diag, once, rounds)
@@ -322,6 +341,18 @@ func watchEvents(now time.Time, high []assess.Finding, moves []locate.Move) ([]e
 }
 
 func (a *app) scheduledCollection(ctx context.Context, r *bootstrap.Resources, diag io.Writer, sel selection, bus *event.Bus, dims []evidence.Dimension) (string, error) {
+	if a.env.WatchLimits != nil {
+		limited, err := a.env.WatchLimits(ctx)
+		if err != nil {
+			return "", err
+		}
+		ctx = limited
+	}
+	ctx, finish, err := nboot.BeginRefresh(ctx, r.Environment, "swtele", r.Config.Parallel, true)
+	if err != nil {
+		return "", err
+	}
+	defer finish()
 	warning, err := r.PrepareWatch(ctx, a.env.Now())
 	if err != nil {
 		return "", err
@@ -338,11 +369,15 @@ func (a *app) scheduledCollection(ctx context.Context, r *bootstrap.Resources, d
 		if err != nil {
 			return "", err
 		}
-		_, targets, err := r.DimensionPlan(ctx, base, dims, 0, sel.positional, sel.flags)
+		var age time.Duration
+		if r.Environment != nil && r.Environment.Paths.Dir != "" {
+			age = r.Environment.RuntimeTTL
+		}
+		_, targets, err := r.DimensionPlan(ctx, base, dims, age, sel.positional, sel.flags)
 		if err != nil {
 			return "", err
 		}
-		res, v, err := a.refreshAndPublish(ctx, r, r.App, base, workflow.RefreshRequest{Fleet: true, ExplicitDimensions: true, Devices: targets, Dims: dims, Inventory: true})
+		res, v, err := a.refreshAndPublish(ctx, r, r.App, base, workflow.RefreshRequest{Fleet: true, ExplicitDimensions: true, Devices: targets, Dims: dims, Inventory: true, MaxAge: age})
 		// A partial probe may have inherited successful but old dimensions in
 		// the durable ledger. Only the current acquisition can drive alerts.
 		if v != nil && res.Batch != "" {

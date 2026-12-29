@@ -22,10 +22,10 @@ func TestManagedStorage(t *testing.T) {
 	if err := os.MkdirAll(config, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "gatework.yml"), []byte("layout_version: 3\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "gatework.yml"), []byte("layout_version: 4\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(config, "environment.yml"), []byte("runtime_ttl: 10m\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(config, "environment.yml"), []byte("freshness: {runtime: 10m}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	r, err := LoadSettings(ctx, env, Settings{Offline: true, ReadOnly: true})
@@ -98,7 +98,7 @@ func TestManagedStorage(t *testing.T) {
 
 func TestManagedSettingsRejectLegacyOverrides(t *testing.T) {
 	t.Parallel()
-	for _, field := range []string{"data_dir", "events_file", "environment", "inventory", "policy", "ssh.known_hosts"} {
+	for _, field := range []string{"parallel", "device_timeout", "data_dir", "events_file", "environment", "inventory", "policy", "ssh.known_hosts"} {
 		t.Run(field, func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()

@@ -93,13 +93,22 @@ func (h *History) copyMetrics(ctx context.Context, tx *sql.Tx, w MetricWindow) e
 }
 
 func (h *History) copyInterruptions(ctx context.Context, tx *sql.Tx, w MetricWindow) error {
+	if !h.legacyMetrics {
+		if err := h.copyMetricClocks(ctx, tx, w, "SELECT host,generation,at FROM hist_metric_clock WHERE metric=? AND at>=? AND at<?", insertMetricClock); err != nil {
+			return err
+		}
+	}
+	return h.copyMetricClocks(ctx, tx, w, "SELECT host,generation,at FROM hist_metric_gap WHERE metric=? AND at>=? AND at<?", insertMetricGap)
+}
+
+func (h *History) copyMetricClocks(ctx context.Context, tx *sql.Tx, w MetricWindow, selectSQL, insertSQL string) error {
 	f := w.Filter
-	f.Port = "" // A failure applies to the device dimension, independently of port.
+	f.Port = "" // Observation clocks apply to the entire device dimension.
 	from := w.From
 	if w.Daily {
 		from = time.Time{}
 	}
-	query, args := metricQuery("SELECT host,generation,at FROM hist_metric_gap WHERE metric=? AND at>=? AND at<?", "", w.Metric, from, w.To, f)
+	query, args := metricQuery(selectSQL, "", w.Metric, from, w.To, f)
 	rows, err := h.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return storageError("read metric gaps", err)
@@ -111,7 +120,7 @@ func (h *History) copyInterruptions(ctx context.Context, tx *sql.Tx, w MetricWin
 		if err := rows.Scan(&host, &generation, &at); err != nil {
 			return storageError("read metric gap", err)
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO hist_metric_gap VALUES(?,?,?,?)", w.Metric, host, generation, at); err != nil {
+		if _, err := tx.ExecContext(ctx, insertSQL, w.Metric, host, generation, at); err != nil {
 			return storageError("copy metric gap", err)
 		}
 	}

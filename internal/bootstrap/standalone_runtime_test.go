@@ -89,7 +89,7 @@ func TestStandaloneRouteRuntimeColdAndReused(t *testing.T) {
 		if want == cache.SourceCollected {
 			r.runtime.creds = credential.Static{Username: "test", Password: secret.New("test")}
 		} else {
-			now = at.Add(23 * time.Hour)
+			now = at.Add(nboot.DefaultRuntimeTTL - time.Minute)
 		}
 		devs, f, err = read(r, cache.ModeAuto, now)
 		if err != nil || len(devs) != 1 || f.Receipt.Source != want || !f.Oldest.Equal(at) ||

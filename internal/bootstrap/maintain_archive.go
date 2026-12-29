@@ -257,8 +257,16 @@ func (r *Resources) archiveParent(ctx context.Context, id string) (*workflow.Vie
 }
 
 func (r *Resources) projectArchive(ctx context.Context, h *sqlite.History, v, parent *workflow.View, source string, rows []locate.Sighting) error {
-	if err := r.protectPublication(ctx, v.Manifest); err != nil {
-		return err
+	m := v.Manifest
+	acquire := collectionHolds(m, "swtele_ledger", m.Batch)
+	release := collectionHolds(m, "swtele_pending", m.CollectionID)
+	// Imported ledgers have no native acquisition transaction. Protect their
+	// external sources before reading them and keep them held if indexing fails.
+	if m.CollectionID == "" {
+		if err := updateHolds(ctx, r.database(), acquire, nil); err != nil {
+			return err
+		}
+		acquire = nil
 	}
 	if v.Manifest.ExternalDigest != "" || len(v.Manifest.ExternalSources) != 0 {
 		if err := r.restoreArchiveSources(ctx, v.Manifest); err != nil {
@@ -271,7 +279,7 @@ func (r *Resources) projectArchive(ctx context.Context, h *sqlite.History, v, pa
 		return err
 	}
 	projection.Sightings = rows
-	return h.Put(ctx, projection)
+	return h.PutWithHolds(ctx, projection, acquire, release)
 }
 
 func (r *Resources) writeArchive(ctx context.Context, action func(*sqlite.History, *sql.DB) error) (err error) {

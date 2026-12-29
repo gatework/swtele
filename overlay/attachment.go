@@ -60,7 +60,7 @@ func (l *attachment) overlayLevel(matches []Match, skew time.Duration) {
 			}
 			l.ScopeAmbiguous = l.ScopeAmbiguous || conflict
 		case level == "wireless_ap":
-		case m.Status.Complete() && slices.ContainsFunc(m.Ports, func(p Binding) bool { return p.Status.Complete() }):
+		case !m.conflicted() && len(m.proofs) > 0:
 			level = "leaf_port"
 		case m.Remote.IsValid() && level == "binding":
 			level = "vtep"
@@ -82,17 +82,9 @@ func (l *attachment) overlayLevel(matches []Match, skew time.Duration) {
 func (l *attachment) wirelessAttachment(m Match, skew time.Duration) (confirmed, conflict bool) {
 	p, ok := l.Attachment()
 	if !ok {
-		if len(l.Bindings) == 0 || skew <= 0 {
-			return true, false
-		}
-		return slices.ContainsFunc(l.Bindings, func(b locate.Binding) bool {
-			return b.MAC.String() == m.MAC && withinWindow(skew, m.At, b.ObservedAt)
-		}), false
+		return l.wirelessWindow(m, skew), false
 	}
-	if !withinWindow(skew, m.At, p.ObservedAt, p.RoleObservedAt) ||
-		len(l.Bindings) > 0 && !slices.ContainsFunc(l.Bindings, func(b locate.Binding) bool {
-			return b.MAC.String() == m.MAC && withinWindow(skew, m.At, b.ObservedAt, p.ObservedAt, p.RoleObservedAt)
-		}) {
+	if !l.wirelessWindow(m, skew, p.ObservedAt, p.RoleObservedAt) {
 		return false, false
 	}
 	peer, ok := l.AccessPeer()
@@ -101,7 +93,7 @@ func (l *attachment) wirelessAttachment(m Match, skew time.Duration) (confirmed,
 			return false, false
 		}
 		for _, u := range m.APPorts {
-			if !u.Status.Complete() || !withinWindow(skew, m.At, u.At, p.ObservedAt, p.RoleObservedAt) {
+			if !u.Status.Complete() || !l.wirelessWindow(m, skew, u.At, p.ObservedAt, p.RoleObservedAt) {
 				continue
 			}
 			if u.Device.String() != p.Mgmt || swtele.InterfaceKey(u.Port) != swtele.InterfaceKey(p.Interface) {
@@ -111,7 +103,7 @@ func (l *attachment) wirelessAttachment(m Match, skew time.Duration) (confirmed,
 			// session to the advertised AP by its wired management IP or chassis.
 			return slices.ContainsFunc(m.APs, func(ap AccessPoint) bool {
 				mac, _ := swtele.ParseMAC(ap.MAC)
-				return ap.Status.Complete() && withinWindow(skew, m.At, ap.At, u.At, p.ObservedAt, p.RoleObservedAt) &&
+				return ap.Status.Complete() && l.wirelessWindow(m, skew, ap.At, u.At, p.ObservedAt, p.RoleObservedAt) &&
 					peer.Owns(ap.IP, mac)
 			}), false
 		}
@@ -120,19 +112,33 @@ func (l *attachment) wirelessAttachment(m Match, skew time.Duration) (confirmed,
 	return len(p.Peers) <= 1, false
 }
 
-func withinWindow(skew time.Duration, times ...time.Time) bool {
+// A current controller session cannot bridge a stale ARP to a later AP.
+// Alternative bindings support separate paths and must be checked separately.
+func (l *attachment) wirelessWindow(m Match, skew time.Duration, times ...time.Time) bool {
 	if skew <= 0 {
 		return true
 	}
-	var w topology.Window
+	w, ok := (topology.Window{}).Add(m.At, skew)
+	if !ok {
+		return false
+	}
 	for _, at := range times {
-		var ok bool
 		w, ok = w.Add(at, skew)
 		if !ok {
 			return false
 		}
 	}
-	return true
+	port, attached := l.Attachment()
+	return len(l.Bindings) == 0 || slices.ContainsFunc(l.Bindings, func(b locate.Binding) bool {
+		bound, aligned := w.Add(b.ObservedAt, skew)
+		if !aligned || b.MAC.String() != m.MAC {
+			return false
+		}
+		if !attached || b.Mgmt == port.Mgmt {
+			return true
+		}
+		return l.Overlay.wires != nil && l.Overlay.wires.BindingConnected(b, port, bound)
+	})
 }
 
 // Parallel VTEP or leaf paths establish one attachment only if they converge.
@@ -164,25 +170,38 @@ func Downstream(result Result, l *ledger.Ledger, g *topology.Graph, opts locate.
 		port, mac string
 		vlan      int
 	}
-	seen := map[key]bool{}
+	seen := map[key]int{}
 	var locations []locate.Location
 	x := locate.New(l, g, opts)
 	for _, m := range result.Matches {
-		if !m.Status.Complete() {
+		if !m.Status.Complete() || m.conflicted() {
 			continue
 		}
-		for _, p := range m.Ports {
+		for _, proof := range m.proofs {
+			p := m.Ports[proof.port]
 			k := key{p.Device, swtele.InterfaceKey(p.Port), p.MAC, p.VLAN}
 			d := l.Device(p.Device.String())
-			if d == nil || seen[k] || !p.Status.Complete() {
+			if d == nil {
 				continue
 			}
-			seen[k] = true
 			mac, err := swtele.ParseMAC(p.MAC)
 			if err != nil {
 				continue
 			}
-			locations = append(locations, x.Downstream(d, p.Port, mac, p.VLAN, p.At, skew))
+			window := proof.window
+			if m.VPC != nil {
+				window = topology.Window{First: m.VPC.From, Last: m.VPC.Until}
+			}
+			candidate := x.DownstreamInWindow(d, p.Port, mac, p.VLAN, window, skew)
+			if prev, ok := seen[k]; ok {
+				// Another observation can provide an independent, tighter proof.
+				if _, confirmed := candidate.Attachment(); confirmed {
+					locations[prev] = candidate
+				}
+				continue
+			}
+			seen[k] = len(locations)
+			locations = append(locations, candidate)
 		}
 	}
 	return locations

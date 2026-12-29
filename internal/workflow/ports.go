@@ -125,8 +125,10 @@ type BackupReader func(context.Context, swtele.ConfigurationBackup) (string, err
 
 // NativeBackup identifies the result of this round's verified configuration read.
 type NativeBackup struct {
-	Backup  *swtele.ConfigurationBackup
-	Failure failure.Code
+	// NotRequested distinguishes a runtime-only round from a missing backup.
+	NotRequested bool
+	Backup       *swtele.ConfigurationBackup
+	Failure      failure.Code
 }
 
 // CollectResult summarizes a collection.

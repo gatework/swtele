@@ -46,6 +46,8 @@ var ErrNoCollector = errors.New("workflow: online collection is not configured")
 
 // App wires the ports.
 type App struct {
+	// DimensionTTL caps opt-in reuse without changing forced collection.
+	DimensionTTL map[evidence.Dimension]time.Duration
 	// CommitCollection durably publishes validated evidence before the file projection.
 	// Only the per-invocation copy may bind this callback.
 	CommitCollection func(context.Context, *ledger.Manifest, []*swtele.Device) error

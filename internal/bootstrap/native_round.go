@@ -95,15 +95,12 @@ func (r *nativeRound) Open(ctx context.Context, d device.Device, fn func(context
 			s.available = verifiedCommands(d, raw, commands, r.events.StartedAt, time.Now())
 		}
 	}
-	s.prepareConfig(ctx)
-	// Only a single-response configuration can be substituted by command;
-	// multi-step procedures require that exact guarded exchange on one session.
-	if s.configText != "" && len(missingCommands(s.state.profile.runtime, s.available)) == 0 {
-		extra, err := vendors.DependentCommands(ctx, d, s.configText, s.fromAvailable(s.state.profile.runtime), s.state.profile.runtime)
-		if err == nil && len(missingCommands(extra, s.available)) == 0 {
-			s.state.reuseOnly = true
-			return fn(ctx, s), nil
-		}
+	if r.kind != "runtime" {
+		s.prepareConfig(ctx)
+	}
+	if s.covered(ctx) {
+		s.state.reuseOnly = true
+		return fn(ctx, s), nil
 	}
 	var entered bool
 	opErr, closeErr := r.collector.Open(ctx, d, func(ctx context.Context, live ops.Session) error {
@@ -123,6 +120,26 @@ func (r *nativeRound) Open(ctx context.Context, d device.Device, fn func(context
 		return errors.Join(opErr, fn(ctx, s)), closeErr
 	}
 	return opErr, closeErr
+}
+
+// Only a verified single-response configuration can be substituted by command.
+// Multi-step procedures require the exact guarded exchange on one session.
+func (s *nativeSession) covered(ctx context.Context) bool {
+	commands := s.state.profile.runtime
+	if len(missingCommands(commands, s.available)) != 0 {
+		return false
+	}
+	if s.round.kind == "runtime" {
+		return true
+	}
+	if s.configText == "" {
+		return false
+	}
+	if s.round.kind == "running-config" {
+		return true
+	}
+	extra, err := vendors.DependentCommands(ctx, s.d, s.configText, s.fromAvailable(commands), commands)
+	return err == nil && len(missingCommands(extra, s.available)) == 0
 }
 
 func verifiedCommands(d device.Device, raw capture.Capture, commands []cache.CommandReceipt, start, end time.Time) map[string]capture.Output {
@@ -186,15 +203,18 @@ func (r *nativeRound) RunPlan(ctx context.Context, session ops.Session, d device
 		}
 		return s.collectDependent(ctx, raw)
 	}
-	text, cfgErr := s.configuration(ctx)
-	s.configText = text
-	s.state.backup.Failure = failure.Primary(cfgErr)
+	var cfgErr error
+	if r.kind != "runtime" {
+		s.configText, cfgErr = s.configuration(ctx)
+		s.state.backup.Failure = failure.Primary(cfgErr)
+	}
+	withDependent := r.kind == "" || r.kind == "both"
 	raw, err := s.collectCommands(ctx, static)
 	if err != nil {
-		s.saveContinuation(raw, static, true, err)
-		return raw, errors.Join(err, cfgErr)
+		s.saveContinuation(raw, static, withDependent, err)
+	} else if withDependent {
+		raw, err = s.collectDependent(ctx, raw)
 	}
-	raw, err = s.collectDependent(ctx, raw)
 	return raw, errors.Join(err, cfgErr)
 }
 
@@ -346,7 +366,7 @@ func (s *nativeSession) collectCommands(ctx context.Context, commands []string) 
 }
 
 func (s *nativeDevice) reconcile(rc *cache.Receipt) {
-	if s.backup.Backup == nil && s.backup.Failure == "" {
+	if !s.backup.NotRequested && s.backup.Backup == nil && s.backup.Failure == "" {
 		s.backup.Failure = rc.Failure
 	}
 	for i := range rc.Dimensions {
@@ -373,15 +393,18 @@ func (c *collector) full(ctx context.Context, targets []device.Device, events wo
 	out := workflow.CollectResult{Devices: len(targets), Backups: make(map[netip.Addr]workflow.NativeBackup)}
 	r := nativeRound{collector: c, events: events, devices: make(map[netip.Addr]*nativeDevice, len(targets))}
 	var ready []device.Device
-	dimset := map[evidence.Dimension]bool{swtele.DimConfigBackup: true}
+	dimset := map[evidence.Dimension]bool{}
+	if c.kind != "runtime" {
+		dimset[swtele.DimConfigBackup] = true
+	}
 	for _, d := range targets {
-		if !vendors.HasProfile(d.Platform) {
+		p := c.forCollection(d)
+		if !vendors.HasProfile(d.Platform) || p == nil {
 			out.Unsupported = append(out.Unsupported, d.Mgmt.String())
 			out.Receipts = append(out.Receipts, cache.Receipt{Device: d, Source: cache.SourceUnavailable, Failure: failure.CodeUnsupported})
 			continue
 		}
-		p := nativeMemberProfile(d, c.extra)
-		r.devices[d.Mgmt] = &nativeDevice{profile: p}
+		r.devices[d.Mgmt] = &nativeDevice{profile: p, backup: workflow.NativeBackup{NotRequested: c.kind == "runtime"}}
 		for _, dim := range p.dims {
 			dimset[dim] = true
 		}
@@ -401,20 +424,14 @@ func (c *collector) full(ctx context.Context, targets []device.Device, events wo
 	if c.raw == nil {
 		return out, fmt.Errorf("%w: native raw store unavailable", ErrCollect)
 	}
-	var err error
-	if c.configurations == "" {
-		return out, fmt.Errorf("%w: native configuration store unavailable", ErrCollect)
-	}
-	r.archive, err = openNativeConfigArchive(c.configurations)
-	if err != nil {
+	if err := r.prepareArchive(&out); err != nil {
 		return out, err
 	}
-	out.BackupText = r.archive.text
 	updates := collectionEvents(events, len(ready))
 	request := ops.RefreshRequest{Devices: ready, Dimensions: dims, Probes: &r, Dialer: &r, Events: updates, Snapshots: c.snapshots, Workers: c.workers, Timeout: c.timeout, RequireIdentity: true, Policy: cache.Policy{Mode: cache.ModeLive, DefaultTTL: time.Hour}}
 	processed := 0
 	var consumeErr error
-	err = ops.Read(ctx, request, func(group ops.Refreshed) error {
+	err := ops.Read(ctx, request, func(group ops.Refreshed) error {
 		consumeErr = r.acceptGroup(group, &out)
 		if consumeErr != nil {
 			return consumeErr
@@ -444,6 +461,22 @@ func (c *collector) full(ctx context.Context, targets []device.Device, events wo
 	return out, nil
 }
 
+func (r *nativeRound) prepareArchive(out *workflow.CollectResult) error {
+	if r.kind == "runtime" {
+		return nil
+	}
+	if r.configurations == "" {
+		return fmt.Errorf("%w: native configuration store unavailable", ErrCollect)
+	}
+	archive, err := openNativeConfigArchive(r.configurations)
+	if err != nil {
+		return err
+	}
+	r.archive = archive
+	out.BackupText = archive.text
+	return nil
+}
+
 func (r *nativeRound) acceptGroup(group ops.Refreshed, out *workflow.CollectResult) error {
 	fresh := make(map[netip.Addr]capture.Capture, len(group.Captures))
 	for _, raw := range group.Captures {
@@ -464,7 +497,7 @@ func (r *nativeRound) acceptGroup(group ops.Refreshed, out *workflow.CollectResu
 		}
 		if slices.ContainsFunc(raw.Outputs, capture.Output.OK) || member.backup.Backup != nil && !raw.Empty() {
 			if r.events.Consume != nil {
-				if err := r.events.Consume(raw, &rc, member.backup, r.archive.text); err != nil {
+				if err := r.events.Consume(raw, &rc, member.backup, out.BackupText); err != nil {
 					return err
 				}
 			} else {

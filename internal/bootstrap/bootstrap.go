@@ -150,12 +150,31 @@ type Settings struct {
 	Disabled, Pinned, Offline  bool
 	// BoundEnvironment selects the service environment, including standalone mode.
 	BoundEnvironment  bool
-	NativeOnly        bool // Disable all external observation sources for this invocation.
+	Kind              string // Collection scope: runtime, running-config or both (default).
+	NativeOnly        bool   // Disable all external observation sources for this invocation.
 	ExistingInventory bool
 	// Query delays credentials until a device actually needs a connection.
 	ReadOnly bool
 	Query    bool
 	Parallel int
+}
+
+// Narrow scopes use native evidence only. A producer or an external
+// configuration directory could introduce data outside the requested scope.
+func collectionSettings(ctx context.Context, env nboot.Env, opts *Settings, doc nboot.SettingsFile) (Config, *nboot.Environment, error) {
+	cfg, profile, err := resolveSettings(ctx, env, *opts, doc)
+	if err != nil {
+		return Config{}, nil, err
+	}
+	switch opts.Kind {
+	case "", "both":
+	case "runtime", "running-config":
+		opts.NativeOnly = true
+		cfg.Configs = ""
+	default:
+		return Config{}, nil, errors.New("invalid collection kind")
+	}
+	return cfg, profile, nil
 }
 
 // LoadSettings wires resources with optional settings discovery.
@@ -165,7 +184,7 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 	}
-	cfg, profile, err := resolveSettings(ctx, env, opts, document)
+	cfg, profile, err := collectionSettings(ctx, env, &opts, document)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
 	}
@@ -247,6 +266,14 @@ func (r *Resources) roundCredentials(ctx context.Context) credentialSource {
 	})
 }
 
+// FastDimensions identifies short-lived measurements independently of the
+// environment's reuse policy. Standalone watch needs the same classification.
+func FastDimensions() []evidence.Dimension {
+	return []evidence.Dimension{
+		swtele.DimCPU, swtele.DimMemory, swtele.DimRates, swtele.DimMAC, swtele.DimARP, swtele.DimAccessSessions,
+	}
+}
+
 func (r *Resources) openApp(ctx context.Context, readOnly bool) error {
 	var err error
 	r.databaseRoot, err = r.resolveDatabase(ctx)
@@ -254,6 +281,14 @@ func (r *Resources) openApp(ctx context.Context, readOnly bool) error {
 		return err
 	}
 	r.App, err = r.newApp(ctx, readOnly)
+	if err == nil && r.Environment != nil && r.Environment.Paths.Dir != "" {
+		fast := r.Environment.FastAge()
+		dims := FastDimensions()
+		r.App.DimensionTTL = make(map[evidence.Dimension]time.Duration, len(dims))
+		for _, dim := range dims {
+			r.App.DimensionTTL[dim] = fast
+		}
+	}
 	if err == nil && !readOnly {
 		r.App.PruneFiles = r.prunePublishedFiles
 	}
@@ -334,6 +369,16 @@ func resolveSettings(ctx context.Context, env nboot.Env, opts Settings, document
 	}
 	configured := cfg.Parallel
 	cfg.Parallel = cmp.Or(opts.Parallel, configured, defaultParallel)
+	if profile != nil && profile.Paths.Dir != "" {
+		profile = profile.WithModuleParallel("swtele", configured)
+		policy, err := profile.ResolveCollection("swtele", opts.Parallel)
+		if err != nil {
+			return Config{}, nil, err
+		}
+		configured = policy.ModuleParallel
+		cfg.Parallel = policy.Parallel
+		cfg.DeviceTimeout = policy.DeviceTimeout.String()
+	}
 	if err := validateSettings(&cfg); err != nil {
 		return Config{}, nil, fmt.Errorf("bootstrap: %s: %w", path, err)
 	}
@@ -401,6 +446,7 @@ func wireInventory(ctx context.Context, r *Resources, inventoryPath string, cred
 	if err != nil {
 		return err
 	}
+	c.kind, c.environment = r.settings.Kind, r.Environment
 	r.runtime = c
 	if !offline && !readOnly {
 		r.App.Collector, r.App.Refresher = c, c

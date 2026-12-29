@@ -72,6 +72,19 @@ func (x *Locator) attachmentEvidence(bindings []Binding, edge *swtele.Device, p 
 	return "ARP 绑定、MAC 表或端口和邻接证据的采样时间未知或超出关联窗口"
 }
 
+// BindingConnected checks the same reciprocal path as the original wired
+// lookup after an external observation has widened its required interval.
+func (x *Locator) BindingConnected(b Binding, p Port, w topology.Window) bool {
+	from, to := x.l.Device(b.Mgmt), x.l.Device(p.Mgmt)
+	if from == nil || to == nil {
+		return false
+	}
+	if x.options.MaxSkew <= 0 {
+		return x.g.Connected(from, to)
+	}
+	return w.Within(x.options.MaxSkew) && x.connectedDuring(from, to, w)
+}
+
 type pathWindow struct {
 	from, to *swtele.Device
 	window   observationWindow

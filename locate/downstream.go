@@ -12,12 +12,18 @@ import (
 // Downstream follows a fabric leaf's local forwarding entry through confirmed
 // physical neighbors. A remote or missing entry cannot prove an attachment.
 func (x *Locator) Downstream(start *swtele.Device, port string, mac swtele.MAC, vlan int, at time.Time, skew time.Duration) Location {
+	return x.DownstreamInWindow(start, port, mac, vlan, topology.Window{First: at, Last: at}, skew)
+}
+
+// DownstreamInWindow carries the complete upstream proof into each independent
+// wired path. A stale intermediate hop must not restart the time interval.
+func (x *Locator) DownstreamInWindow(start *swtele.Device, port string, mac swtele.MAC, vlan int, window topology.Window, skew time.Duration) Location {
 	result := Location{MAC: mac, Confidence: Unknown}
 	if start == nil || mac.IsZero() || vlan == 0 {
 		return result
 	}
 	walk := forwardWalk{locator: x, mac: mac, vlan: vlan, skew: skew, visited: map[*swtele.Device]bool{}}
-	walk.follow(&result, x.l.ViewOf(start), port, observationWindow{First: at, Last: at})
+	walk.follow(&result, x.l.ViewOf(start), port, window)
 	classify(&result)
 	return result
 }

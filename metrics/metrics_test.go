@@ -2,6 +2,7 @@ package metrics_test
 
 import (
 	"net/netip"
+	"strconv"
 	"testing"
 	"time"
 
@@ -165,6 +166,68 @@ func TestIncompleteCoverageInterruptsTrend(t *testing.T) {
 		}
 		if metric == metrics.CRC && got[0].Growth() != 1 {
 			t.Fatal(got)
+		}
+	}
+}
+
+func TestTrendCompleteDimensionMissingMetric(t *testing.T) {
+	t.Parallel()
+	const host = "192.0.2.1"
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, missing := range []string{"field", "port"} {
+		t.Run(missing, func(t *testing.T) {
+			t.Parallel()
+			var snaps []metrics.Snapshot
+			for n, batch := range []string{"a", "b", "c", "d"} {
+				s := snap(batch, at.Add(time.Duration(n)*time.Hour), uint64(n+1), -float64(n), float64(n))
+				d := s.Devices[host]
+				d.Ports["GE1/0/2"] = d.Ports["GE1/0/1"]
+				if n == 1 {
+					if missing == "port" {
+						delete(d.Ports, "GE1/0/1")
+					} else {
+						d.Ports["GE1/0/1"] = metrics.Port{}
+					}
+					d.CPU = swtele.Opt[float64]{}
+				}
+				s.Devices[host] = d
+				snaps = append(snaps, s)
+			}
+			snaps[1], snaps[2] = snaps[2], snaps[1]
+			for _, metric := range []metrics.Metric{metrics.CRC, metrics.Rx, metrics.CPU} {
+				got := metrics.Trend(snaps, metric, nil, nil)
+				if len(got) == 0 || len(got[0].Points) != 3 || !got[0].Points[1].AfterGap || got[0].Points[1].Delta.OK || got[0].Points[1].PerHour.OK || got[0].Points[2].AfterGap || got[0].Sustained() {
+					t.Fatalf("%s crossed an incomplete series: %+v", metric, got)
+				}
+				if metric == metrics.CRC && got[0].Growth() != 1 {
+					t.Fatal(got)
+				}
+				if metric.PortLevel() && (len(got) != 2 || !got[1].Sustained()) {
+					t.Fatalf("unrelated port interrupted: %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkTrendSparseCounters(b *testing.B) {
+	const host = "192.0.2.1"
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var snapshots []metrics.Snapshot
+	for n := range 48 {
+		s := snap(strconv.Itoa(n), at.Add(time.Duration(n)*time.Hour), uint64(n+1), 0, 0)
+		d := s.Devices[host]
+		for port := 2; port <= 48; port++ {
+			if (port+n)%7 != 0 {
+				d.Ports["GE1/0/"+strconv.Itoa(port)] = d.Ports["GE1/0/1"]
+			}
+		}
+		snapshots = append(snapshots, s)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if len(metrics.Trend(snapshots, metrics.CRC, nil, nil)) != 48 {
+			b.Fatal("missing series")
 		}
 	}
 }

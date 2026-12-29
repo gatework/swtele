@@ -100,10 +100,8 @@ func (s *InputStage) Publish(ctx context.Context, expected string, m ledger.Mani
 	}
 	return s.store.publish(ctx, expected, m, devs, func(ctx context.Context) error {
 		slices.SortFunc(s.hosts, netip.Addr.Compare)
-		for _, h := range s.hosts {
-			if err := moveInput(filepath.Join(s.dir, h.String()), filepath.Join(s.store.inputDir(), "new", h.String())); err != nil {
-				return err
-			}
+		if err := s.prepare(ctx); err != nil {
+			return err
 		}
 		return s.store.installPrepared(ctx, s.hosts)
 	})
@@ -132,6 +130,29 @@ func (s *InputStage) Close() error {
 		return fmt.Errorf("store: remove input stage: %w", err)
 	}
 	return nil
+}
+
+// Both directories are private. During preparation recovery discards new
+// without touching live inputs. Sync both directories once before installing
+// any host. Installation and rollback still sync every individual move.
+func (s *InputStage) prepare(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("prepare input generation: %w", err)
+	}
+	if len(s.hosts) == 0 {
+		return nil
+	}
+	next := filepath.Join(s.store.inputDir(), "new")
+	for _, h := range s.hosts {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("prepare input generation: %w", err)
+		}
+		name := h.String()
+		if err := os.Rename(filepath.Join(s.dir, name), filepath.Join(next, name)); err != nil {
+			return fmt.Errorf("prepare input generation: %w", err)
+		}
+	}
+	return errors.Join(disk.SyncDir(next), disk.SyncDir(s.dir), ctx.Err())
 }
 
 func (s *InputStage) claim(ctx context.Context, parent *os.Root) error {

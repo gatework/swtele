@@ -18,6 +18,7 @@ import (
 	nbootstrap "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/store/recording"
 
+	"github.com/gatework/netops/v2/admission"
 	"github.com/gatework/netops/v2/batch"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
@@ -58,6 +59,8 @@ type SSH struct {
 // collector collects the profile commands of each device into the raw
 // snapshot store with netops ops.Collect over net-connector sessions.
 type collector struct {
+	environment    *nbootstrap.Environment
+	kind           string
 	creds          credential.Provider
 	inv            collectionInventory
 	snapshots      ops.Snapshots
@@ -193,6 +196,11 @@ func (c *collector) Collect(ctx context.Context, selection device.Selector, pare
 	if err := collection.ValidateTargets(ctx, targets); err != nil {
 		return workflow.CollectResult{}, err
 	}
+	ctx, finish, err := c.begin(ctx)
+	if err != nil {
+		return workflow.CollectResult{}, err
+	}
+	defer finish()
 	if events.StartedAt.IsZero() {
 		events.StartedAt = time.Now().UTC()
 	}
@@ -269,6 +277,11 @@ func (c *collector) Refresh(ctx context.Context, hosts []netip.Addr, dims []evid
 		return workflow.CollectResult{Devices: len(missing), Failed: missing, Receipts: unavailable},
 			fmt.Errorf("%w: none of the devices is in the inventory with a supported platform", ErrCollect)
 	}
+	ctx, finish, err := c.begin(ctx)
+	if err != nil {
+		return workflow.CollectResult{}, err
+	}
+	defer finish()
 	res, err := c.collect(ctx, targets, dims, events)
 	res.Devices += len(missing)
 	res.Receipts = append(res.Receipts, unavailable...)
@@ -286,6 +299,15 @@ func (c *collector) Commands(d device.Device, dim evidence.Dimension) []string {
 
 func (c *collector) Source() workflow.Source {
 	return snapshot.Cached(c.raw)
+}
+
+// A CLI collection owns its admission through publication. Direct collector
+// and refresher calls still need a job when the host did not start one.
+func (c *collector) begin(ctx context.Context) (context.Context, func(), error) {
+	if active, ok := admission.Current(ctx); ok && active.Module == App && active.Publication == App {
+		return ctx, func() {}, ctx.Err()
+	}
+	return nbootstrap.BeginCollection(ctx, c.environment, App, App, c.workers)
 }
 
 // collect retains the per-session capture before the real snapshot store

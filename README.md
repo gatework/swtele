@@ -55,14 +55,24 @@ swtele collect --select site=hq                        # 在线采集（需 inve
 swtele watch --all --every '@every 4h'              # 定时采集、评估、输出事件
 ```
 
-CLI 使用 `~/.gatework`，也可将 `GATEWORK_HOME` 设为独立的绝对路径。根配置为 `gatework.yml`，目录版本为 3。若原目录已有旧配置，请先选用全新的根目录，按[迁移指南](docs/migration-v2.md)核对配置。由 `--environment campus` 或 `GATEWORK_ENVIRONMENT=campus` 选择环境。运行 `swtele settings show` 核对路径。
+CLI 使用 `~/.gatework`，也可将 `GATEWORK_HOME` 设为独立的绝对路径。根配置为 `gatework.yml`，目录版本为 4。若原目录已有旧配置，请先选用全新的根目录，按[迁移指南](docs/migration-v2.md)核对配置。由 `--environment campus` 或 `GATEWORK_ENVIRONMENT=campus` 选择环境。运行 `swtele settings show` 核对路径。
 
-以下路径相对于该根下的 `environments/campus/`。先在 `config/environment.yml` 统一配置清单和连接策略。
+在根目录 `gatework.yml` 配置 `layout_version: 4` 和 `collect: {parallel: 50}`。以下路径相对 `environments/campus/`，共享设置写入 `config/environment.yml`。
 
 ```yaml
 inventory: inventory.yml
 ssh: {host_key_policy: strict, connect_retries: 1}
+collect:
+  max_parallel: 50
+  modules:
+    fabric: {parallel: 20}
+    wireless: {parallel: 10}
+freshness: {fast: 30m, runtime: 2h, running_config: 48h}
 ```
+
+Swtele 继承根配置的 50 路并发，`--parallel` 可临时调整。同机同一环境目录下所有模块共享总额，宿主和服务可以施加更低上限。同模块冲突批次在连接设备前拒绝。实采、补采、实时查询和巡检都会参与准入。跨机器和独立的服务根各自计数。
+
+`netops swtele collect --all --kind runtime --dry-run --json` 可预览设备、命令和 `result.concurrency`。`runtime` 仅采集原生运行态，不继承上一批配置。`running-config` 仅执行配置备份流程及版本识别。`both` 或省略 `--kind` 沿用原有运行态、配置和适用的依赖命令。巡检也支持这三种范围。单一范围不能混入外部配置和旧快照，`--dimension` 则用于按维度选择运行态，和 `--kind` 互斥。复用完整批次时，`--max-age` 同时受运行态和当前配置的有效期限制。只补采运行维度时按运行态时效限制。
 
 模块参数写入 `config/swtele.yml`。自动读取的配置引用应位于该环境的 `config/` 内。
 
@@ -73,7 +83,6 @@ trunk_limit: 32          # 无邻居通告的 trunk 口学到多少 MAC 视为�
 configs: ../artifacts/backups  # 可选的环境内配置备份（主机名-管理地址.txt）
 history_days: 90         # 终端轨迹保留天数
 retention_batches: 30    # 保留的台账批次数
-parallel: 16
 extra_commands: false    # 联机采集时是否发送额外探针
 schedule: "@every 4h"    # watch 的计划
 ```
@@ -96,6 +105,8 @@ schedule: "@every 4h"    # watch 的计划
 设备选择、缓存与快照、输出格式和退出码遵循 NetOps v2 公共契约。升级和 JSON 结果版本见[迁移指南](docs/migration-v2.md)。
 
 `swtele settings show --json` 显示实际环境、清单和数据目录来源。用 `swtele settings validate FILE` 校验有效配置及环境引用。仅检查源文件时加 `--syntax-only`。设置 `GATEWORK_LOG_LEVEL=info` 可在 stderr 查阅带请求 ID 的结构化日志。
+
+显式启动的 `watch` 默认每 2 小时巡检一次。单独巡检配置时每 48 小时一次，指定快速指标时每 30 分钟一次。命令行 `--every` 优先于模块 `schedule`，两者均优先于默认周期。缓存可复用时间与巡检周期分别设置。环境的快速指标、其他运行态和配置默认分别可复用 30 分钟、2 小时和 48 小时。
 
 采集和巡检需要明确设备范围或 `--all`，预览可省略。使用 `swtele collect --select site=hq --dimension cpu --dimension memory --max-age 5m --json` 仅刷新过期的运行维度。查看[观测生命周期、回执和恢复流程](docs/observation-lifecycle.md)。
 

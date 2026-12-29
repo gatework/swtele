@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/report"
 
 	"github.com/gatework/swtele"
@@ -106,7 +107,9 @@ func (a *app) trendCmd() *cobra.Command {
 	cmd.Flags().IntVar(&batches, "batches", 10, flagBatches)
 	cmd.Flags().BoolVar(&sustained, "sustained", false, flagSustained)
 	window.flags(cmd)
-	cmd.Flags().StringVar(&resolution, "resolution", "raw", "历史查询粒度：raw（逐点）或 day（UTC 日汇总）")
+	cmd.Flags().StringVar(&resolution, "resolution", "raw", "历史时间窗口粒度 raw（逐点）或 day（UTC 日汇总），不可与 --batches 或 --batch 同用")
+	ncli.SetFlagContract(cmd.Flag("batches"), ncli.FlagContract{Exclusive: []string{"resolution", "from", "to"}})
+	ncli.SetFlagContract(cmd.Flag("resolution"), ncli.FlagContract{Exclusive: []string{"batches", "batch"}})
 	o.add(cmd, 50)
 	return cmd
 }

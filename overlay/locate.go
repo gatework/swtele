@@ -29,6 +29,9 @@ type WiredPort struct {
 // Match contains one direct IP or MAC observation plus its supporting facts.
 type Match struct {
 	Binding
+	// Ports retains competing observations, including unconfirmed ones.
+	// Only proven ports are eligible for a downstream walk.
+	proofs    []leafProof
 	Kind      Kind          `json:"kind"`
 	DualHomed bool          `json:"dual_homed,omitempty"`
 	VPC       *VPCProof     `json:"vpc_proof,omitempty"`
@@ -39,8 +42,15 @@ type Match struct {
 	Gaps      []string      `json:"gaps,omitempty"`
 }
 
+type leafProof struct {
+	port   int
+	window topology.Window
+}
+
 // Result preserves competing addresses, attachments and routing scopes.
 type Result struct {
+	// Available only during live correlation against this exact ledger.
+	wires     *locate.Locator
 	Matches   []Match  `json:"matches"`
 	Ambiguous bool     `json:"ambiguous"`
 	Gaps      []string `json:"gaps,omitempty"`
@@ -117,7 +127,7 @@ func (r Result) EndpointGroups() []Result {
 		competing := i > 0 && matches[i-1].VRF == first.VRF && matches[i-1].VLAN == first.VLAN ||
 			j < len(matches) && matches[j].VRF == first.VRF && matches[j].VLAN == first.VLAN
 		group := matches[i:j:j]
-		groups = append(groups, Result{Matches: group, Ambiguous: competing || ambiguous(group)})
+		groups = append(groups, Result{wires: r.wires, Matches: group, Ambiguous: competing || ambiguous(group)})
 		i = j
 	}
 	return groups
@@ -126,7 +136,8 @@ func (r Result) EndpointGroups() []Result {
 func ambiguous(matches []Match) bool {
 	for _, m := range matches {
 		first := matches[0]
-		if m.Origin != first.Origin || m.VRF != first.VRF || m.MAC != first.MAC || m.VNI != first.VNI ||
+		if m.Kind != first.Kind || m.Kind == Wireless && m.Device != first.Device ||
+			m.Origin != first.Origin || m.VRF != first.VRF || m.MAC != first.MAC || m.VNI != first.VNI ||
 			m.VNI == 0 && m.VLAN != first.VLAN || m.SSID != first.SSID || m.AP != first.AP {
 			return true
 		}
@@ -137,6 +148,9 @@ func ambiguous(matches []Match) bool {
 // A unique MAC does not guarantee a unique attachment. Confirmed member
 // ports of the same multi-chassis bundle count as one site.
 func contested(matches []Match) bool {
+	if competingRemotes(matches) {
+		return true
+	}
 	type port struct {
 		host netip.Addr
 		port string
@@ -147,7 +161,7 @@ func contested(matches []Match) bool {
 		if len(m.Owners) > 1 && !m.DualHomed {
 			return true
 		}
-		if strings.Contains(m.Flags, "Dup") || strings.Contains(m.Flags, "PF") {
+		if m.conflicted() {
 			return true
 		}
 		var observed []port
@@ -169,6 +183,27 @@ func contested(matches []Match) bool {
 		}
 	}
 	return true
+}
+
+// Multiple VTEP addresses may point to the same port or vPC. An
+// unresolved address cannot be dismissed just because it supplied no port.
+func competingRemotes(matches []Match) bool {
+	remotes := map[netip.Addr]bool{}
+	local := false
+	for _, m := range matches {
+		local = local || m.Local
+		if m.Remote.IsValid() {
+			remotes[m.Remote] = remotes[m.Remote] || len(m.proofs) != 0
+		}
+	}
+	if len(remotes) > 1 || local {
+		for _, proven := range remotes {
+			if !proven {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Tenant names and bridge-domain mappings may come from an earlier capture.
@@ -195,12 +230,13 @@ func sameDomain(a, b Binding) bool {
 	return a.Device == b.Device && a.VLAN != 0 && a.VLAN == b.VLAN
 }
 
-func enrichFabric(m *Match, s *Snapshot, skew time.Duration) {
-	owner := map[netip.Addr]bool{}
+func leafOwners(m *Match, s *Snapshot, skew time.Duration) (owners map[netip.Addr]time.Time, peerAt time.Time, peerConfirmed bool) {
+	owner := map[netip.Addr]time.Time{}
+	peerConfirmed = !m.Remote.IsValid()
 	if m.Remote.IsValid() {
 		for _, v := range s.VTEPs {
 			if v.Status.Complete() && aligned(m.At, v.At, skew) && (v.Address == m.Remote || v.Primary == m.Remote) {
-				owner[v.Device] = true
+				owner[v.Device] = v.At
 			}
 		}
 		for host := range owner {
@@ -210,19 +246,35 @@ func enrichFabric(m *Match, s *Snapshot, skew time.Duration) {
 		if len(owner) == 0 {
 			m.Gaps = append(m.Gaps, "unknown_vtep_owner")
 		}
-		up := slices.ContainsFunc(s.Peers, func(p Peer) bool {
+		up := slices.IndexFunc(s.Peers, func(p Peer) bool {
 			return p.Device == m.Device && p.Address == m.Remote && p.Status.Complete() && aligned(m.At, p.At, skew) && strings.EqualFold(p.State, "up")
 		})
-		if !up {
+		if up < 0 {
 			m.Gaps = append(m.Gaps, "nve_peer_unconfirmed")
+		} else {
+			peerAt, peerConfirmed = s.Peers[up].At, true
 		}
 	} else if m.Local {
-		owner[m.Device] = true
+		owner[m.Device] = m.At
 	}
+	return owner, peerAt, peerConfirmed
+}
+
+func enrichFabric(m *Match, s *Snapshot, skew time.Duration) {
+	owner, peerAt, peerConfirmed := leafOwners(m, s, skew)
 	for _, p := range s.Bindings {
 		p = atScope(p, skew)
-		if p.Local && p.Port != "" && owner[p.Device] && p.Status.Usable() && aligned(m.At, p.At, skew) && p.MAC == m.MAC && sameDomain(m.Binding, p) && (!p.IP.IsValid() || !m.IP.IsValid() || m.IP == p.IP) {
-			m.Ports = append(m.Ports, p)
+		ownerAt, ok := owner[p.Device]
+		if !ok || !p.Local || p.Port == "" || !p.Status.Usable() || p.MAC != m.MAC ||
+			!sameDomain(m.Binding, p) || p.IP.IsValid() && m.IP.IsValid() && m.IP != p.IP {
+			continue
+		}
+		if !aligned(m.At, p.At, skew) {
+			continue
+		}
+		m.Ports = append(m.Ports, p)
+		if window, ok := leafWindow(m.Binding, p, ownerAt, peerAt, skew); ok && peerConfirmed && p.Status.Complete() && m.Status.Complete() {
+			m.proofs = append(m.proofs, leafProof{port: len(m.Ports) - 1, window: window})
 		}
 	}
 	if len(owner) > 1 {
@@ -232,9 +284,41 @@ func enrichFabric(m *Match, s *Snapshot, skew time.Duration) {
 			m.Gaps = append(m.Gaps, "dual_homing_unconfirmed")
 		}
 	}
-	if len(m.Ports) == 0 {
+	if len(m.proofs) == 0 {
 		m.Gaps = append(m.Gaps, "local_port_unconfirmed")
 	}
+}
+
+// Each confirmed leaf needs its own interval. Tenant mappings, the VTEP
+// owner, the remote adjacency and both bindings must fit together.
+func leafWindow(route, port Binding, ownerAt, peerAt time.Time, skew time.Duration) (topology.Window, bool) {
+	if skew <= 0 {
+		return topology.Window{First: port.At, Last: port.At}, true
+	}
+	var w topology.Window
+	var ok bool
+	for _, b := range [...]Binding{route, port} {
+		if w, ok = w.Add(b.At, skew); !ok {
+			return w, false
+		}
+		if b.VNI != 0 {
+			if w, ok = w.Add(b.VNIAt, skew); !ok {
+				return w, false
+			}
+		}
+		if b.VRF != "" {
+			if w, ok = w.Add(b.VRFAt, skew); !ok {
+				return w, false
+			}
+		}
+	}
+	if route.Remote.IsValid() {
+		if w, ok = w.Add(ownerAt, skew); !ok {
+			return w, false
+		}
+		return w.Add(peerAt, skew)
+	}
+	return w, true
 }
 
 // AttachAPs resolves AP uplinks using chassis MAC or management IP from LLDP/CDP.
@@ -252,10 +336,12 @@ func APAttachments(l *ledger.Ledger, g *topology.Graph, skew time.Duration) func
 		mac string
 	}
 	cache := map[identity][]WiredPort{}
+	wires := locate.New(l, g, locate.Options{MaxSkew: skew})
 	return func(r *Result) {
 		if r == nil || l == nil || g == nil {
 			return
 		}
+		r.wires = wires
 		attachAPs(r, skew, func(ap AccessPoint) []WiredPort {
 			key := identity{ap.IP, ap.MAC}
 			candidates, known := cache[key]
@@ -305,9 +391,6 @@ func enrichedMatch(s *Snapshot, b Binding, skew time.Duration) Match {
 	if !b.Status.Complete() {
 		m.Gaps = append(m.Gaps, "partial_dimension")
 	}
-	if strings.Contains(b.Flags, "Dup") || strings.Contains(b.Flags, "PF") {
-		m.Gaps = append(m.Gaps, "duplicate_or_frozen_mac")
-	}
 	if b.At.IsZero() {
 		m.Gaps = append(m.Gaps, "unknown_observation_time")
 	}
@@ -327,7 +410,18 @@ func enrichedMatch(s *Snapshot, b Binding, skew time.Duration) Match {
 			m.Gaps = append(m.Gaps, "ap_unresolved")
 		}
 	}
+	if m.conflicted() {
+		m.Gaps = append(m.Gaps, "duplicate_or_frozen_mac")
+	}
 	return m
+}
+
+func conflictedMAC(b Binding) bool {
+	return strings.Contains(b.Flags, "Dup") || strings.Contains(b.Flags, "PF")
+}
+
+func (m *Match) conflicted() bool {
+	return conflictedMAC(m.Binding) || slices.ContainsFunc(m.Ports, conflictedMAC)
 }
 
 func apPorts(ap AccessPoint, l *ledger.Ledger, g *topology.Graph, skew time.Duration) []WiredPort {

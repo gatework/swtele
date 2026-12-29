@@ -185,15 +185,30 @@ type timedSample struct {
 	at          time.Time
 }
 
+// ObservationTime returns the clock of the requested measurement dimension.
+// A failed attempt interrupts older carried data at the publication time.
+// Unrequested dimensions do not advance the series.
+func (m Metric) ObservationTime(d Device, published time.Time) time.Time {
+	def, ok := measurements[m]
+	if !ok {
+		return time.Time{}
+	}
+	at := d.Collected[def.dimension]
+	if m.Interrupted(d) {
+		if published.After(at) {
+			return published
+		}
+	} else if !d.Coverage.Complete(def.dimension) {
+		return time.Time{}
+	}
+	return at
+}
+
 func (m Metric) samples(snaps []Snapshot, keep map[string]bool) []timedSample {
-	def := measurements[m]
 	var samples []timedSample
 	for _, s := range snaps {
 		for mgmt, d := range s.Devices {
-			at := d.Collected[def.dimension]
-			if m.Interrupted(d) && s.At.After(at) {
-				at = s.At
-			}
+			at := m.ObservationTime(d, s.At)
 			if at.IsZero() || keep != nil && !keep[mgmt] {
 				continue
 			}
@@ -217,20 +232,19 @@ func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) b
 	if !ok {
 		return nil
 	}
-	// A failed dimension interrupts an interval even when a device carried
-	// forward the previous value. Replays of a complete sample do not.
-	gaps := map[seriesKey]time.Time{}
+	// A series is continuous only if its previous point came from the
+	// previous observation of this dimension on this device generation.
+	// One clock per host also covers a port that disappeared altogether.
+	observed := map[seriesKey]time.Time{}
 	for _, obs := range m.samples(snaps, keep) {
 		d, mgmt := obs.device, obs.mgmt
 		key := seriesKey{deviceKey: d.DeviceKey, mgmt: mgmt, id: cmp.Or(d.ID, mgmt)}
-		if !d.Coverage.Complete(def.dimension) {
-			if m.Interrupted(d) {
-				gaps[key] = obs.at
-			}
+		gap := observed[key]
+		observed[key] = obs.at
+		if m.Interrupted(d) {
 			continue
 		}
 		sample := Point{Batch: obs.batch, At: obs.at}
-		gap := gaps[key]
 		if def.deviceGauge != nil {
 			addPoint(by, key, d.Name, m, sample, gap, swtele.Opt[uint64]{}, def.deviceGauge(d))
 			continue

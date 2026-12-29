@@ -38,6 +38,20 @@ func TestReceiptRequiresMatchingObservation(t *testing.T) {
 	if got := collectionLocations("run", &member, d); len(got) != 1 {
 		t.Fatalf("missing matching binding: %+v", got)
 	}
+	for _, tc := range []struct {
+		manifest ledger.Manifest
+		want     int
+	}{
+		{ledger.Manifest{}, 1},
+		{ledger.Manifest{Failed: []string{id.Mgmt.String()}}, 0},
+		{ledger.Manifest{SourceHosts: []string{"192.0.2.99"}}, 0},
+	} {
+		copyMember := member
+		locationProjector("run", tc.manifest, []*swtele.Device{d})(&copyMember)
+		if len(copyMember.Locations) != tc.want {
+			t.Fatalf("unexpected projection: %+v, want %d locations", copyMember.Locations, tc.want)
+		}
+	}
 	member.Device = id.Clone()
 	member.Device.Labels["view"] = "green"
 	member.Receipt.Device = member.Device
@@ -60,11 +74,11 @@ func TestPublishCollectionMarksEnvironmentCommitOnlyAfterSuccess(t *testing.T) {
 	c := environment.NewCollection("swtele", time.Now())
 	c.Finished = time.Now()
 	original := []cache.Receipt{{Device: device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}, Source: cache.SourceUnavailable, Failure: failure.CodeTimeout}}
-	run := workflow.CollectResult{Receipts: original}
-	if err := publishCollection(t.Context(), root, "../invalid", c, &spool, &run); err == nil || run.Receipts[0].BatchStored {
+	run := ledger.Manifest{Receipts: original}
+	if err := publishCollection(t.Context(), root, "../invalid", c, &spool, &run, nil); err == nil || run.Receipts[0].BatchStored {
 		t.Fatalf("failed commit: %v", err)
 	}
-	if err := publishCollection(t.Context(), root, "lab", c, &spool, &run); err != nil {
+	if err := publishCollection(t.Context(), root, "lab", c, &spool, &run, nil); err != nil {
 		t.Fatal(err)
 	}
 	if original[0].BatchStored || !run.Receipts[0].BatchStored || run.Receipts[0].Stored {
@@ -162,6 +176,39 @@ func TestCollectionBeforeLedgerProjection(t *testing.T) {
 	if reusedCollection(m, res.Receipts) != "" {
 		t.Fatal("inherited evidence linked to unrelated acquisition")
 	}
+	// Fail after the history transaction has inserted the batch header and
+	// exchanged holds, but before any derived member can commit.
+	setFault := func(stmt string) {
+		t.Helper()
+		db, err := environment.OpenWriter(ctx, path, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = db.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, stmt)
+			return err
+		})
+		if err = errors.Join(err, db.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setFault("CREATE TRIGGER abort_projection BEFORE INSERT ON hist_member BEGIN SELECT RAISE(ABORT,'projection fault'); END")
+	broken, err := collect()
+	if err == nil || broken.Batch == "" || broken.ProjectionStatus != "incomplete" {
+		t.Fatalf("projection committed despite injected failure: %v", err)
+	}
+	verify(broken, "swtele_pending")
+	if got, _, err := environment.ListHolds(ctx, path, name, environment.Hold{CollectionID: broken.CollectionID, Kind: "swtele_ledger"}, 1, 0); err != nil || len(got) != 0 {
+		t.Fatalf("premature ledger hold %v %v", got, err)
+	}
+	setFault("DROP TRIGGER abort_projection")
+	if _, err := r.BackfillHistory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	verify(broken, "swtele_ledger")
+	if got, _, err := environment.ListHolds(ctx, path, name, environment.Hold{CollectionID: broken.CollectionID, Kind: "swtele_pending"}, 1, 0); err != nil || len(got) != 0 {
+		t.Fatalf("pending hold after backfill %v %v", got, err)
+	}
 	archiveErr := errors.New("archive interrupted")
 	r.App.ArchivePublished = func(context.Context, *workflow.View, []locate.Sighting) error { return archiveErr }
 	partial, err := collect()
@@ -189,5 +236,40 @@ func TestCollectionBeforeLedgerProjection(t *testing.T) {
 	})
 	if err != nil || holds != 0 {
 		t.Fatalf("expired hold: %d %v", holds, err)
+	}
+}
+
+func TestInterruptedProjectionProtectsUsableReceipts(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	for _, available := range []bool{false, true} {
+		root := t.TempDir()
+		p := publication{root: root, name: "lab", now: time.Now, c: environment.NewCollection("swtele", time.Now())}
+		d := device.Device{ID: "device", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "h3c"}
+		r := cache.Receipt{Device: d, Source: cache.SourceUnavailable, Failure: failure.CodeTimeout}
+		if available {
+			raw := refreshInputs(t, time.Now()).input
+			raw.DeviceKey = r.DeviceKey()
+			raw.Outputs = raw.Outputs[1:]
+			r = ops.Receipt(d, ops.CommandSet{swtele.DimCPU: {"display cpu-usage"}}, []evidence.Dimension{swtele.DimCPU}, raw, cache.SourceCollected, nil)
+			if err := p.spool.Put(ctx, raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// A canceled preparation falls back to the bounded independent commit.
+		interrupted, cancel := context.WithCancel(ctx)
+		cancel()
+		run := workflow.CollectResult{Receipts: []cache.Receipt{r}}
+		if err := p.finish(interrupted, "", &run); err != nil {
+			t.Fatal(err)
+		}
+		if run.CollectionID != p.c.ID || !run.Receipts[0].BatchStored {
+			t.Fatal("lost evidence commit")
+		}
+		path, _ := environment.Path(root, p.name)
+		items, _, err := environment.ListHolds(ctx, path, p.name, environment.Hold{CollectionID: p.c.ID, Kind: "swtele_pending"}, 1, 0)
+		if err != nil || (len(items) == 1) != available {
+			t.Fatalf("available=%v holds=%v err=%v", available, items, err)
+		}
 	}
 }

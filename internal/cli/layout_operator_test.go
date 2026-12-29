@@ -12,6 +12,12 @@ import (
 
 func TestManagedOperatorSettingsScope(t *testing.T) {
 	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "gatework.yml"), []byte("layout_version: 4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("GATEWORK_HOME", root)
 	t.Setenv("GATEWORK_ENVIRONMENT", "other")
 	t.Setenv("SWTELE_CONFIG", "")
@@ -19,7 +25,7 @@ func TestManagedOperatorSettingsScope(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "environment.yml"), []byte("runtime_ttl: 10m\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "environment.yml"), []byte("freshness: {runtime: 10m}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "swtele.yml"), []byte("{}\n"), 0600); err != nil {

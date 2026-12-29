@@ -393,3 +393,95 @@ func TestCollectionScopeMatchesPreview(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectionLimitsUseResolvedParallel(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		want  int
+	}{
+		{"settings", nil, 50},
+		{"explicit flag", []string{"--parallel", "7"}, 7},
+		{"dimensions", []string{"--dimension", "cpu"}, 50},
+		{"preview", []string{"--dry-run"}, 0},
+		{"invalid", []string{"--parallel", "-1"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			dir := filepath.Join(home, ".gatework")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for name, body := range map[string]string{"swtele.yml": "inventory: devices.yml\nparallel: 50\n", "devices.yml": "devices:\n  - {id: switch, name: switch, mgmt: 192.0.2.1, platform: h3c}\n"} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got []int
+			var stderr bytes.Buffer
+			env := Env{Home: home, Stdout: io.Discard, Stderr: &stderr, CollectionLimits: func(_ context.Context, n int) (context.Context, error) {
+				got = append(got, n)
+				return nil, errors.New("stop at admission before any device opens")
+			}}
+			args := append([]string{"collect", "--all", "--native-only"}, tc.flags...)
+			code := Run(t.Context(), args, env)
+			if (tc.want == 0 && len(got) != 0) || (tc.want != 0 && (!slices.Equal(got, []int{tc.want}) || code == 0)) {
+				t.Fatalf("limits = %v, want %d (zero skips), exit %d, stderr %s", got, tc.want, code, stderr.String())
+			}
+		})
+	}
+}
+
+func TestCollectionProgressExplainsWorkerCount(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		quiet, json, want bool
+	}{
+		{false, false, true},
+		{true, false, false},
+		{false, true, false},
+	} {
+		var diag bytes.Buffer
+		a := &app{env: Env{CollectionLimits: func(ctx context.Context, _ int) (context.Context, error) { return ctx, nil }}}
+		cmd := a.root()
+		cmd.SetContext(t.Context())
+		cmd.SetErr(&diag)
+		a.quiet, a.json = tc.quiet, tc.json
+		if err := a.foregroundLimits(cmd, 50); err != nil {
+			t.Fatal(err)
+		}
+		if tc.want && (!strings.Contains(diag.String(), "并发上限 50 台") || !strings.Contains(diag.String(), "写缓存")) || !tc.want && diag.Len() != 0 {
+			t.Fatalf("quiet=%t json=%t progress %q", tc.quiet, tc.json, diag.String())
+		}
+	}
+}
+
+func TestCollectionScopeReuse(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		kind    string
+		age     time.Duration
+		wantErr bool
+	}{
+		{"runtime", 119 * time.Minute, true},
+		{"running-config", 47 * time.Hour, true},
+		{"both", 119 * time.Minute, false},
+		{"runtime", 0, false},
+		{"running-config", 0, false},
+	} {
+		cmd := (&app{}).collectCmd()
+		if err := cmd.ParseFlags([]string{"--kind", tc.kind, "--native-only"}); err != nil {
+			t.Fatal(err)
+		}
+		kind, dims, err := collectionScope(cmd, "", tc.age)
+		if tc.wantErr {
+			if !errors.Is(err, ncli.ErrUsage) {
+				t.Errorf("%s, age %s: expected usage error, got %v", tc.kind, tc.age, err)
+			}
+		} else if err != nil || kind != tc.kind || len(dims) != 0 {
+			t.Errorf("%s, age %s: scope %q dimensions %v err %v", tc.kind, tc.age, kind, dims, err)
+		}
+	}
+}

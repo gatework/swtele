@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
@@ -55,6 +56,23 @@ func TestReusableCollectionRequiresCompletePinnedRuntimeAndConfiguration(t *test
 	reuse(time.Minute, now, want)
 	reuse(time.Microsecond, now, "")
 	reuse(time.Minute, now.Add(-time.Hour), "")
+	// An explicit full-batch age is still bounded by the fastest dimension.
+	env := nboot.Env{App: App, Environ: map[string]string{"GATEWORK_HOME": t.TempDir()}}
+	r.Environment = &nboot.Environment{Paths: nboot.EnvironmentPaths{Environment: env.Paths("lab").Environment},
+		RuntimeTTL: 2 * time.Hour, ConfigTTL: 48 * time.Hour}
+	at := f.dial.at
+	reuse(time.Hour, at.Add(30*time.Minute), want)
+	reuse(time.Hour, at.Add(30*time.Minute+time.Nanosecond), "")
+	fast := 45 * time.Minute
+	r.Environment.Freshness.Fast = &fast
+	reuse(time.Hour, at.Add(40*time.Minute), want)
+	reuse(time.Hour, at.Add(46*time.Minute), "")
+	reuse(5*time.Minute, at.Add(6*time.Minute), "")
+	reuse(0, now, "")
+	if age := r.ReuseAge(time.Hour, false); age != time.Hour {
+		t.Fatalf("full-batch limit applied to individual dimensions: %v", age)
+	}
+	r.Environment = nil
 	b := cr.View.Ledger.ByMgmt(d.Mgmt).Backup
 	rawPath := filepath.Join(r.Data, "configurations", "procedures", string(b.Procedure), d.Mgmt.String())
 	paths, err := filepath.Glob(filepath.Join(rawPath, "*.txt"))

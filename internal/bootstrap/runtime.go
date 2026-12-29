@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/collection"
@@ -52,6 +53,14 @@ func (r *Resources) ReadRuntime(ctx context.Context, targets []device.Device, wa
 	}
 	if r.runtime == nil {
 		return nil, nil, ErrCollect
+	}
+	if mode != cache.ModeOffline {
+		live, finish, err := r.runtime.begin(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer finish()
+		ctx = live
 	}
 	req, profile := r.runtimeRequest(mode, now, routeFamily)
 	// NetOps accepts one dimension set per request. An all-dimensions query
@@ -113,7 +122,7 @@ func (r *Resources) ReadRuntime(ctx context.Context, targets []device.Device, wa
 func (r *Resources) runtimeRequest(mode cache.Mode, now func() time.Time, routeFamily string) (ops.RefreshRequest, vendors.RuntimeProfile) {
 	online := r.runtime
 	// Match netops' default for an environment without an explicit runtime TTL.
-	ttl := 24 * time.Hour
+	ttl := nboot.DefaultRuntimeTTL
 	if r.Environment != nil {
 		ttl = r.Environment.RuntimeTTL
 	}
@@ -124,6 +133,12 @@ func (r *Resources) runtimeRequest(mode cache.Mode, now func() time.Time, routeF
 		Snapshots: online.snapshots, Probes: probes, ReadProbes: profile,
 		Workers: online.workers, Timeout: online.timeout, Now: now,
 		Policy: cache.Policy{Mode: mode, DefaultTTL: ttl},
+	}
+	if r.Environment != nil && r.Environment.Paths.Dir != "" {
+		req.Policy.Backoff = r.Environment.RetryWindow()
+		if r.App != nil {
+			req.Policy.TTL = r.App.DimensionTTL
+		}
 	}
 	if mode != cache.ModeOffline {
 		req.Dialer = online

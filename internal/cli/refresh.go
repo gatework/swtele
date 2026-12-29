@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/collection"
 	"github.com/gatework/netops/v2/device"
@@ -18,6 +19,7 @@ import (
 	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/locate"
 )
@@ -176,11 +178,15 @@ func (a *app) collectSession(cmd *cobra.Command, s *session, sel selection, sp *
 	if cmd.Flags().Changed("max-age") && age <= 0 {
 		return nil, invalid("--max-age 必须大于零")
 	}
-	return a.refreshSelection(cmd, s, sel, sp.dims, age, "", withPrev)
+	return a.refreshSelection(cmd, s, sel, sp.dims, age, withPrev)
 }
 
-func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, dims []evidence.Dimension, age time.Duration, configs string, withPrev bool) (*session, error) {
-	ctx := cmd.Context()
+func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, dims []evidence.Dimension, age time.Duration, withPrev bool) (*session, error) {
+	ctx, finishJob, err := nboot.BeginRefresh(cmd.Context(), s.r.Environment, bootstrap.App, s.r.Config.Parallel, age > 0)
+	if err != nil {
+		return nil, err
+	}
+	defer finishJob()
 	app := s.r.App
 	if sp := a.refresh[cmd]; sp != nil && sp.routeFamily != "" {
 		app = s.r.RouteCollectionApp()
@@ -196,12 +202,8 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	if err != nil {
 		return nil, err
 	}
-	cfg, _, err := a.configs(ctx, s.r, configs)
-	if err != nil {
-		return nil, err
-	}
 	events, finish := a.collectionProgress(cmd)
-	res, v, err := a.refreshAndPublish(ctx, s.r, app, base, workflow.RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, Configs: cfg, Inventory: true, Events: events})
+	res, v, err := a.refreshAndPublish(ctx, s.r, app, base, workflow.RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, Inventory: true, Events: events})
 	if errors.Is(err, workflow.ErrRefreshLimit) {
 		return nil, errors.Join(invalid("查询补采超过 %d 台上限，请缩小选择范围或用 swtele collect --all 全量采集", maxRefresh), finish(""))
 	}

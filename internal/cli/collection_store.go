@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"slices"
 	"time"
 
@@ -18,28 +19,45 @@ import (
 	"github.com/gatework/swtele/ledger"
 )
 
-func publishCollection(ctx context.Context, root, name string, c environment.Collection, spool *environment.CaptureSpool, run *workflow.CollectResult) error {
-	var round ledger.Round
-	if run.View != nil {
-		round = run.View.Manifest.Round()
-	}
-	err := environment.PublishStream(ctx, root, name, c, spool.Members(ctx, run.Receipts, func(member *environment.Member) {
-		if run.View != nil && round.HostGap(member.Device.Mgmt.String()) == "" {
-			d := run.View.Ledger.ByMgmt(member.Device.Mgmt)
-			if d != nil {
-				member.Locations = collectionLocations(c.ID, member, d)
-			}
-		}
-	}))
-	if err == nil {
-		// The environment commits all members together, including failures.
-		// Keep the immutable ledger's earlier receipts independent of this copy.
-		run.Receipts = slices.Clone(run.Receipts)
-		for i := range run.Receipts {
-			run.Receipts[i].BatchStored = true
+// Only the management address is needed to attach this round's locations.
+// Leave building the forwarding, neighbor and interface indexes to the ledger.
+func locationProjector(id string, m ledger.Manifest, devs []*swtele.Device) func(*environment.Member) {
+	byHost := make(map[netip.Addr]*swtele.Device, len(devs))
+	// Hosts are normally filled by the file publisher after this transaction.
+	m.Refreshed = nil
+	m.Devices = make([]string, 0, len(devs))
+	for _, d := range devs {
+		if h := d.Identity.Mgmt; h.IsValid() {
+			byHost[h.Unmap()] = d
+			m.Devices = append(m.Devices, h.String())
 		}
 	}
-	return err
+	round := m.Round()
+	return func(member *environment.Member) {
+		h := member.Device.Mgmt
+		if d := byHost[h.Unmap()]; d != nil && round.HostGap(h.String()) == "" {
+			member.Locations = collectionLocations(id, member, d)
+		}
+	}
+}
+
+func publishCollection(ctx context.Context, root, name string, c environment.Collection, spool *environment.CaptureSpool, m *ledger.Manifest, devs []*swtele.Device) error {
+	members := spool.Members(ctx, m.Receipts, locationProjector(c.ID, *m, devs))
+	// A failure before preparing a ledger can still leave usable original
+	// evidence in finish. Protect it even if no device has yet been decoded.
+	// A completely unavailable round has no projection to retain.
+	if len(devs) > 0 || slices.ContainsFunc(m.Receipts, func(r cache.Receipt) bool { return r.Source.Available() }) {
+		c.CommitHolds = bootstrap.PendingHolds(c.ID, *m)
+	}
+	if err := environment.PublishStream(bootstrap.VersionContext(ctx), root, name, c, members); err != nil {
+		return err
+	}
+	// Keep the immutable ledger's earlier receipts independent of this copy.
+	m.Receipts = slices.Clone(m.Receipts)
+	for i := range m.Receipts {
+		m.Receipts[i].BatchStored = true
+	}
+	return nil
 }
 
 // Emit local forwarding observations only for dimensions attested by this round.
@@ -50,6 +68,9 @@ func collectionLocations(id string, m *environment.Member, d *swtele.Device) []e
 	}
 	var rows []environment.Location
 	for _, dim := range m.Receipt.Dimensions {
+		if dim.Dimension != swtele.DimMAC && dim.Dimension != swtele.DimARP {
+			continue
+		}
 		if !dim.Status.Usable() || !d.Collected[dim.Dimension].Equal(dim.ObservedAt) || dim.ObservedAt.IsZero() {
 			continue
 		}
@@ -117,31 +138,13 @@ func (p *publication) commit(ctx context.Context, m *ledger.Manifest, devs []*sw
 	}
 	p.attempted = true
 	p.c.Finished = p.now()
-	run := workflow.CollectResult{Receipts: m.Receipts}
-	if len(devs) > 0 {
-		// Hosts are normally filled by the file publisher, after this transaction.
-		projection := *m
-		projection.Refreshed = nil
-		projection.Devices = make([]string, 0, len(devs))
-		for _, d := range devs {
-			projection.Devices = append(projection.Devices, d.Identity.Mgmt.String())
-		}
-		run.View = &workflow.View{Ledger: ledger.New("", m.At, devs), Manifest: projection}
-	}
+	projection := *m
 	tracked, committed := evidence.TrackCollection(ctx, "swtele")
-	err := publishCollection(tracked, p.root, p.name, p.c, &p.spool, &run)
+	err := publishCollection(tracked, p.root, p.name, p.c, &p.spool, &projection, devs)
 	p.id = committed()
 	if p.id != "" {
 		m.CollectionID = p.id
-		m.Receipts = run.Receipts
-		// An all-failed round has no derived artifact to retain.
-		if len(devs) > 0 {
-			path, pathErr := environment.Path(p.root, p.name)
-			if pathErr != nil {
-				return errors.Join(err, pathErr)
-			}
-			err = errors.Join(err, bootstrap.ProtectPending(ctx, path, *m))
-		}
+		m.Receipts = projection.Receipts
 	}
 	return err
 }

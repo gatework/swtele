@@ -63,8 +63,12 @@ func metricQuery(query, order string, m metrics.Metric, from, to time.Time, filt
 // Samples returns exact, ordered sample series by observation time. The first
 // point of each requested interval carries no inferred counter growth.
 func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.Time, filter history.MetricFilter) ([]metrics.Series, error) {
+	previous := "NULL"
+	if !h.legacyMetrics {
+		previous = `(SELECT MAX(c.at) FROM hist_metric_clock c WHERE c.metric=s.metric AND c.host=s.host AND c.generation=s.generation AND c.at<s.sampled)`
+	}
 	query, args := metricQuery(`SELECT host,generation,i.device_id,name,port_key,port,batch,sampled,value,i.identity,
- (SELECT MAX(g.at) FROM hist_metric_gap g WHERE g.metric=s.metric AND g.host=s.host AND g.generation=s.generation AND g.at<=s.sampled)
+ (SELECT MAX(g.at) FROM hist_metric_gap g WHERE g.metric=s.metric AND g.host=s.host AND g.generation=s.generation AND g.at<=s.sampled), `+previous+`
  FROM hist_sample s JOIN hist_identity i ON i.id=s.identity
      WHERE metric=? AND sampled>=? AND sampled<?`, "host,generation,port_key,sampled", m, from, to, filter)
 	rows, err := h.db.QueryContext(ctx, query, args...)
@@ -79,8 +83,8 @@ func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.T
 		var host, generation, deviceID, name, key, port, batch, v string
 		var at int64
 		var ident []byte
-		var interrupted sql.NullInt64
-		if err := rows.Scan(&host, &generation, &deviceID, &name, &key, &port, &batch, &at, &v, &ident, &interrupted); err != nil {
+		var interrupted, observed sql.NullInt64
+		if err := rows.Scan(&host, &generation, &deviceID, &name, &key, &port, &batch, &at, &v, &ident, &interrupted, &observed); err != nil {
 			return nil, fmt.Errorf("sqlite: metric sample: %w", err)
 		}
 		match, err := matchesMetric(filter, ident, name)
@@ -100,7 +104,7 @@ func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.T
 		}
 		s := &out[len(out)-1]
 		p := metrics.Point{Batch: batch, At: stamp(at), Value: json.Number(v)}
-		if n := len(s.Points); n > 0 && interrupted.Valid && interrupted.Int64 > s.Points[n-1].At.UnixNano() {
+		if n := len(s.Points); n > 0 && interruptedSince(s.Points[n-1].At.UnixNano(), interrupted, observed) {
 			p.AfterGap = true
 		}
 		if n := len(s.Points); n > 0 && m.Counter() && !p.AfterGap {
@@ -119,6 +123,10 @@ func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.T
 	return out, nil
 }
 
+func interruptedSince(at int64, failed, observed sql.NullInt64) bool {
+	return failed.Valid && failed.Int64 > at || observed.Valid && observed.Int64 > at
+}
+
 // A late import can predate the checkpoint retained by a previous prune.
 // Both reads and further pruning must keep the newest recorded baseline.
 const priorSummary = `coalesce((SELECT p.summary FROM hist_day p
@@ -133,8 +141,15 @@ func (h *History) Daily(ctx context.Context, m metrics.Metric, from, to time.Tim
 	if m.Counter() {
 		prior = priorSummary
 	}
+	// The daily summary counts valid points across identity runs. An extra
+	// dimension observation before the last point proves a missing field.
+	clocks := "NULL, 0"
+	if !h.legacyMetrics {
+		clocks = `(SELECT MAX(c.at) FROM hist_metric_clock c WHERE c.metric=d.metric AND c.host=d.host AND c.generation=d.generation AND c.at<d.day),
+ (SELECT count(*) FROM hist_metric_clock c WHERE c.metric=d.metric AND c.host=d.host AND c.generation=d.generation AND c.at>=d.day AND c.at<=CAST(d.summary->>'$.last_at' AS INTEGER))`
+	}
 	query, args := metricQuery(`SELECT d.summary, `+prior+`,
- (SELECT MAX(g.at) FROM hist_metric_gap g WHERE g.metric=d.metric AND g.host=d.host AND g.generation=d.generation AND g.at<=CAST(d.summary->>'$.last_at' AS INTEGER))
+ (SELECT MAX(g.at) FROM hist_metric_gap g WHERE g.metric=d.metric AND g.host=d.host AND g.generation=d.generation AND g.at<=CAST(d.summary->>'$.last_at' AS INTEGER)), `+clocks+`
      FROM hist_day d WHERE metric=? AND day>=? AND day<?`, "day,host,generation,port_key", m, from, to, filter)
 	rows, err := h.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -147,8 +162,9 @@ func (h *History) Daily(ctx context.Context, m metrics.Metric, from, to time.Tim
 	for rows.Next() {
 		var raw, baseline []byte
 		var x dayBucket
-		var interrupted sql.NullInt64
-		if err := rows.Scan(&raw, &baseline, &interrupted); err != nil {
+		var interrupted, observed sql.NullInt64
+		var observations int
+		if err := rows.Scan(&raw, &baseline, &interrupted, &observed, &observations); err != nil {
 			return nil, storageError("read daily series", err)
 		}
 		if err := json.Unmarshal(raw, &x); err != nil {
@@ -160,7 +176,7 @@ func (h *History) Daily(ctx context.Context, m metrics.Metric, from, to time.Tim
 				return nil, storageError("decode metric baseline", err)
 			}
 		}
-		if interrupted.Valid && interrupted.Int64 > prev.LastAt {
+		if interruptedSince(prev.LastAt, interrupted, observed) {
 			prev = dayRun{}
 		}
 		value, err := x.selected(filter, prev)
@@ -169,7 +185,7 @@ func (h *History) Daily(ctx context.Context, m metrics.Metric, from, to time.Tim
 		}
 		// A sealed bucket cannot be split after raw samples expire. Keep
 		// count/min/max but withhold any interval crossing missing evidence.
-		if interrupted.Valid && interrupted.Int64 >= x.Day.UnixNano() {
+		if observations > x.Clocked || interrupted.Valid && interrupted.Int64 >= x.Day.UnixNano() {
 			value.Interrupted = true
 			value.Growth, value.Intervals, value.ElapsedSeconds, value.PerHour, value.Resets = "", 0, 0, nil, 0
 		}

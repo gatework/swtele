@@ -156,7 +156,7 @@ func (a *app) archiveTrend(cmd *cobra.Command, args []string, m metrics.Metric, 
 			if d.Mean != nil {
 				mean = num(*d.Mean)
 			}
-			t.Add(d.Day.Format(time.DateOnly), d.Device, dash(d.Port), strconv.Itoa(d.Count), d.Min.String(), d.Max.String(), d.Last.String(), mean, dash(d.Growth), dailyRate(d.PerHour), strconv.Itoa(d.Resets))
+			t.Add(d.Day.Format(time.DateOnly), d.Device, dash(d.Port), strconv.Itoa(d.Count), d.Min.String(), d.Max.String(), d.Last.String(), mean, dash(d.Growth), dailyRate(d.PerHour), dailyResets(d))
 		}
 		return emitRows(a, o, metricText[m]+"日汇总", t, data)
 	}
@@ -196,6 +196,13 @@ func archiveMetricFilter(cmd *cobra.Command, sel selection, args []string, port 
 		}
 	}
 	return filter, nil
+}
+
+func dailyResets(d history.DailyMetric) string {
+	if d.Interrupted || !d.Metric.Counter() {
+		return "-"
+	}
+	return strconv.Itoa(d.Resets)
 }
 
 func dailyRate(rate *float64) string {

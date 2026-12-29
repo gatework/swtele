@@ -10,7 +10,7 @@ import (
 
 // EndpointRevision identifies the evidence rules used to project attachment
 // history. Both the journal and the SQLite projection must agree on it.
-const EndpointRevision = 7
+const EndpointRevision = 8
 
 // Place is where an endpoint was attached.
 type Place struct {
@@ -93,7 +93,7 @@ func (r *Record) Observe(s Sighting, batch string) bool {
 			} else {
 				p.Since = r.Place.Since
 			}
-		} else if r.Place.Level == p.Level && len(p.Ports) > 0 && len(r.Place.Ports) == len(p.Ports) &&
+		} else if !r.Place.hasAP() && !p.hasAP() && r.Place.Level == p.Level && len(p.Ports) > 0 && len(r.Place.Ports) == len(p.Ports) &&
 			!slices.ContainsFunc(p.Ports, func(port Port) bool {
 				return !slices.ContainsFunc(r.Place.Ports, func(old Port) bool {
 					return old.Mgmt == port.Mgmt && swtele.InterfaceKey(old.Interface) == swtele.InterfaceKey(port.Interface)
@@ -113,14 +113,12 @@ func (p Place) sameAttachment(other Place) (known, same bool) {
 	if p.Level == "ambiguous" || other.Level == "ambiguous" || p.Confidence == Ambiguous || other.Confidence == Ambiguous || p.Confidence == Candidate || other.Confidence == Candidate {
 		return false, false
 	}
-	if p.Level == "wireless_ap" && other.Level == "wireless_ap" {
+	if p.Level == "wireless_ap" || other.Level == "wireless_ap" {
 		before, after := p.wirelessAP(), other.wirelessAP()
-		if before.AP != "" && after.AP != "" {
-			if before.Source != after.Source || before.VNI != 0 && after.VNI != 0 && before.VNI != after.VNI {
-				return false, false
-			}
-			return true, before.AP == after.AP
+		if before.AP == "" || after.AP == "" || !before.sameWirelessScope(after) {
+			return false, false
 		}
+		return true, before.AP == after.AP
 	}
 	if p.Port == "" || other.Port == "" {
 		return false, false
@@ -128,11 +126,25 @@ func (p Place) sameAttachment(other Place) (known, same bool) {
 	return true, (p.DeviceID == "" || other.DeviceID == "" || p.DeviceID == other.DeviceID) && p.Mgmt == other.Mgmt && swtele.InterfaceKey(p.Port) == swtele.InterfaceKey(other.Port)
 }
 
+// A shared learning port does not establish continuity across controllers.
+func (p Place) hasAP() bool {
+	return p.Level == "wireless_ap" || slices.ContainsFunc(p.Associations, func(a Association) bool { return a.AP != "" })
+}
+
+func (a Association) sameWirelessScope(other Association) bool {
+	return a.Source != "" && a.Source == other.Source && a.Device.IsValid() && a.Device == other.Device &&
+		a.VNI == other.VNI && a.VRF == other.VRF && a.SSID == other.SSID
+}
+
 func (p Place) wirelessAP() Association {
-	for _, a := range p.Associations {
-		if a.AP != "" {
-			return a
+	if p.Level != "wireless_ap" || len(p.Associations) == 0 {
+		return Association{}
+	}
+	first := p.Associations[0]
+	for _, a := range p.Associations[1:] {
+		if !first.sameWirelessScope(a) || first.AP != a.AP {
+			return Association{}
 		}
 	}
-	return Association{}
+	return first
 }

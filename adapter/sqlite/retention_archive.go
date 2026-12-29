@@ -76,7 +76,8 @@ func (h *History) Prune(ctx context.Context, now time.Time, p history.Retention,
 			{"DELETE FROM hist_day WHERE day<?", daily},
 			{"DELETE FROM hist_change WHERE at<?", daily},
 			{"DELETE FROM hist_gap WHERE at<?", daily},
-			{"DELETE FROM hist_metric_gap WHERE at<?", daily},
+			{expireMetricClocks("hist_metric_gap"), daily},
+			{expireMetricClocks("hist_metric_clock"), daily},
 			{"DELETE FROM hist_risk WHERE at<?", daily},
 			{"DELETE FROM hist_endpoint WHERE sampled<?", endpoint},
 		} {
@@ -110,6 +111,15 @@ DELETE FROM hist_table WHERE NOT EXISTS(SELECT 1 FROM hist_member WHERE arp=hist
 		return storageError("release unreferenced tables", err)
 	}
 	return nil
+}
+
+// Preserve the last clock on each side of the coverage boundary while any
+// bucket can use the carry. A late import preceding that clock cannot restore
+// a broken interval. Drop both clocks once the generation has no daily rows.
+func expireMetricClocks(table string) string {
+	return `DELETE FROM ` + table + ` AS c WHERE c.at<?1 AND (
+      EXISTS(SELECT 1 FROM ` + table + ` n WHERE n.metric=c.metric AND n.host=c.host AND n.generation=c.generation AND n.at>c.at AND n.at<?1)
+      OR NOT EXISTS(SELECT 1 FROM hist_day d WHERE d.metric=c.metric AND d.host=c.host AND d.generation=c.generation))`
 }
 
 // Carry the original counter interval into the earliest retained day.

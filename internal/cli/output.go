@@ -32,6 +32,7 @@ type outFlags struct {
 func addFormats(cmd *cobra.Command, target *string, defaultFormat string, formats ...string) {
 	cmd.Flags().StringVar(target, "format", defaultFormat, "输出格式："+strings.Join(formats, "、"))
 	cmd.Flags().Lookup("format").Annotations = map[string][]string{"formats": formats}
+	ncli.SetChoices(cmd.Flags().Lookup("format"), formats...)
 }
 
 func validateOutputFormat(cmd *cobra.Command) error {
