@@ -226,7 +226,7 @@ func gatewaySubnet(d *swtele.Device, ip netip.Addr, vrf string) *swtele.Interfac
 	var best *swtele.Interface
 	longest := -1
 	for _, i := range d.Interfaces.All() {
-		if cmp.Or(i.VRF, "default") != cmp.Or(vrf, "default") {
+		if vrfKey(i.VRF) != vrfKey(vrf) {
 			continue
 		}
 		for _, a := range i.Addresses {
@@ -338,7 +338,7 @@ func (x *Locator) sightings(includeCandidates bool, ip netip.Addr, mac swtele.MA
 			if !x.matches(ref) || e.Incomplete || e.MAC.IsZero() || x.managedRespondent(e.MAC, d.Identity.Site) {
 				continue
 			}
-			n := observedNetwork{e.IP, d.Identity.Site, arpVRF(ref), e.VLAN}
+			n := observedNetwork{e.IP, d.Identity.Site, vrfKey(arpVRF(ref)), e.VLAN}
 			if seen[n] {
 				continue
 			}
@@ -357,7 +357,7 @@ func (x *Locator) sightings(includeCandidates bool, ip netip.Addr, mac swtele.MA
 				}
 				continue
 			}
-			scoped.options.VRF = n.vrf
+			scoped.options.VRF = cmp.Or(n.vrf, "default")
 			if scoped.ownedAddress(&loc) {
 				continue
 			}
@@ -379,7 +379,7 @@ func (x *Locator) conflictSightings(loc Location, site, vrf string, vlan int) []
 	byMAC := map[swtele.MAC]*Sighting{}
 	var order []swtele.MAC
 	for _, b := range loc.Bindings {
-		if site != b.Site || vrf != b.VRF || vlan != b.VLAN {
+		if site != b.Site || vrf != vrfKey(b.VRF) || vlan != b.VLAN {
 			continue
 		}
 		s := byMAC[b.MAC]
@@ -453,7 +453,7 @@ func (x *Locator) resolveIP(loc *Location, includeGateways bool) {
 		}
 		b := bindingOf(r)
 		loc.Bindings = append(loc.Bindings, b)
-		networks[key{b.MAC, b.VRF, b.Site, b.VLAN}] = true
+		networks[key{b.MAC, vrfKey(b.VRF), b.Site, b.VLAN}] = true
 		if includeGateways {
 			x.addGateway(loc, r)
 		}
@@ -578,7 +578,7 @@ func (x *Locator) port(r ledger.MACRef) (Port, topology.End, bool) {
 	if peer.Device != nil {
 		p.Neighbor = peer.Device.Name()
 	} else if hasPeer && !peer.Unobserved && !peer.Ambiguous {
-		p.Peers = portPeers(d, r.Entry.Port)
+		p.Peers = x.portPeers(d, r.Entry.Port)
 		switch len(p.Peers) {
 		case 1:
 			p.Neighbor = p.Peers[0].Name
@@ -594,18 +594,8 @@ func (x *Locator) port(r ledger.MACRef) (Port, topology.End, bool) {
 }
 
 // device answers for an address of a network device in the ledger.
-func (x *Locator) device(loc *Location, owner *swtele.Device) {
+func (x *Locator) device(loc *Location, owner *swtele.Device, match *swtele.Interface, identityAt time.Time) {
 	loc.Confidence, loc.Device = Device, owner.Name()
-	var match *swtele.Interface
-	for _, i := range owner.Interfaces.All() {
-		if loc.IP.IsValid() && hasAddr(i, loc.IP) && x.ownedInterface(i) {
-			match = i
-			break
-		}
-		if !loc.MAC.IsZero() && i.MAC == loc.MAC && x.ownedInterface(i) && (match == nil || i.Kind == swtele.KindPhysical || i.Kind == swtele.KindMgmt) {
-			match = i
-		}
-	}
 	if match == nil {
 		return
 	}
@@ -613,9 +603,39 @@ func (x *Locator) device(loc *Location, owner *swtele.Device) {
 	if !match.MAC.IsZero() {
 		loc.MAC, loc.OUI = match.MAC, match.MAC.OUI()
 	}
-	if e, ok := x.g.Peer(owner, match.Name); ok && e.Device != nil {
+	if e, ok := x.uplink(owner, match.Name, identityAt); ok {
 		loc.Access = []Port{{Device: e.Device.Name(), Mgmt: e.Device.Identity.Mgmt.String(), Interface: e.Port, Role: string(x.g.Role(e.Device, e.Port)), Neighbor: owner.Name()}}
 	}
+}
+
+// A managed peer is enough to classify a transit port. Naming a device's
+// attachment requires a unique reciprocal link at both ends.
+func (x *Locator) uplink(owner *swtele.Device, port string, identityAt time.Time) (topology.End, bool) {
+	peer := x.solePeer(owner, port)
+	if peer.Device == nil || x.solePeer(peer.Device, peer.Port).Device != owner {
+		return topology.End{}, false
+	}
+	if skew := x.options.MaxSkew; skew > 0 {
+		var w observationWindow
+		for _, at := range []time.Time{identityAt, owner.CollectedAt(swtele.DimNeighbors), peer.Device.CollectedAt(swtele.DimNeighbors)} {
+			var ok bool
+			if w, ok = w.Add(at, skew); !ok {
+				return topology.End{}, false
+			}
+		}
+	}
+	return peer, true
+}
+
+func (x *Locator) solePeer(d *swtele.Device, port string) topology.End {
+	var peer topology.End
+	for link := range x.g.LinksOn(d, port) {
+		if peer.Device != nil || !link.ConfirmedWith() {
+			return topology.End{}
+		}
+		peer = link.B
+	}
+	return peer
 }
 
 // addGateway files an ARP holder as candidate gateway when it routes, as

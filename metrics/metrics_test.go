@@ -231,3 +231,36 @@ func BenchmarkTrendSparseCounters(b *testing.B) {
 		}
 	}
 }
+
+func TestWindowSplitsOnlyMeasuredSamples(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const host = "192.0.2.1"
+	w := metrics.Window{
+		Snapshots: []metrics.Snapshot{
+			snap("a", at, 0, -1, 0),
+			snap("replay", at, 0, -1, 0),
+			snap("b", at.Add(time.Hour), 1, -2, 10),
+			snap("d", at.Add(3*time.Hour), 3, -4, 30),
+			snap("c", at.Add(2*time.Hour), 2, -3, 20),
+			snap("e", at.Add(4*time.Hour), 4, -5, 40),
+		},
+		Excluded: map[string]map[string]bool{"replay": {host: true}, "c": {host: true}},
+	}
+	// The excluded host reported CPU and optics, but no CRC for this port.
+	d := w.Snapshots[4].Devices[host]
+	p := d.Ports["GE1/0/1"]
+	p.CRC = swtele.Opt[uint64]{}
+	d.Ports["GE1/0/1"] = p
+	for _, metric := range []metrics.Metric{metrics.CPU, metrics.Rx} {
+		rows := w.Trend(metric, nil, nil)
+		if len(rows) != 2 || len(rows[0].Points) != 2 || len(rows[1].Points) != 2 || rows[0].Points[0].Batch != "a" || rows[1].Points[0].Batch != "d" || rows[0].Sustained() {
+			t.Fatalf("%s crossed excluded sample or split on replay: %+v", metric, rows)
+		}
+	}
+	rows := w.Trend(metrics.CRC, nil, nil)
+	if len(rows) != 1 || len(rows[0].Points) != 4 || rows[0].Growth() != 2 || rows[0].Sustained() ||
+		!rows[0].Points[2].AfterGap || rows[0].Points[2].Delta.OK || rows[0].Points[3].Delta.Or(0) != 1 {
+		t.Fatalf("missing counter must break the delta without splitting the series: %+v", rows)
+	}
+}

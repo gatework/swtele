@@ -90,6 +90,32 @@ func (r Round) Status(d *swtele.Device, dim evidence.Dimension) evidence.Status 
 	return status
 }
 
+// Coverage restricts the model to the observations available in this round.
+// Omit unrequested dimensions just as a decoder would for an absent command.
+func (r Round) Coverage(d *swtele.Device) evidence.Coverage {
+	host := d.Identity.Mgmt.String()
+	if r.HostGap(host) != "" {
+		return evidence.Coverage{}
+	}
+	if len(r.dimensions) == 0 && r.receipts[host] == nil {
+		return d.Coverage
+	}
+	// With clones its backing map. Build the projection in a single pass.
+	dims := d.Coverage.Dimensions()
+	statuses := make(map[evidence.Dimension]evidence.Status, len(dims))
+	for _, dim := range dims {
+		if status := r.Status(d, dim); status != evidence.StatusNotRequested {
+			statuses[dim] = status
+		}
+	}
+	c, err := evidence.NewCoverage(statuses)
+	if err != nil {
+		// Invalid in-memory dimensions cannot authorize any assessment.
+		return evidence.Coverage{}
+	}
+	return c
+}
+
 func receiptStatus(rc *cache.Receipt, dim evidence.Dimension) evidence.Status {
 	status := evidence.StatusNotRequested
 	found := false

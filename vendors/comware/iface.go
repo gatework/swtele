@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/parse"
@@ -239,6 +240,11 @@ func (b *ifBlock) counters(i *swtele.Interface, text string) {
 var vlanHeader = regexp.MustCompile(`^(VLAN [Pp]assing|VLAN [Pp]ermitted|Tagged VLANs|Untagged VLANs) ?: *(.*)$`)
 var vlanContinuation = regexp.MustCompile(`^[\d, ()a-z-]+$`)
 
+const (
+	clearPrefix = "Last clearing of counters:"
+	clockPrefix = "Current system time:"
+)
+
 func decodeInterface(doc *clidoc.Doc, st *state) {
 	_, blocks := doc.Blocks(ifHeader.MatchString)
 	for _, block := range blocks {
@@ -247,13 +253,61 @@ func decodeInterface(doc *clidoc.Doc, st *state) {
 		i.Kind = kindOf(i.Name)
 		doc.Mark(block[0])
 		b := &ifBlock{st: st}
+		var absolute, clock parse.Line
+		var duplicate bool
 		for _, l := range block[1:] {
-			if doc.CounterClear(l, &i.Counters) || decodeIfLine(doc, l, i, b) {
-				doc.Mark(l)
+			text := strings.TrimSpace(l.Text)
+			switch {
+			case strings.HasPrefix(text, clearPrefix) && strings.Contains(text, "/"):
+				duplicate = duplicate || absolute.Number != 0
+				absolute = l
+			case strings.HasPrefix(text, clockPrefix):
+				duplicate = duplicate || clock.Number != 0
+				clock = l
+			default:
+				if !doc.CounterClear(l, &i.Counters) && !decodeIfLine(doc, l, i, b) {
+					continue
+				}
+			}
+			doc.Mark(l)
+		}
+		if absolute.Number != 0 {
+			c := &i.Counters
+			if !duplicate && !c.NeverCleared && !c.SinceClear.OK {
+				c.SinceClear = sinceClear(absolute.Text, clock.Text, st.loc)
+			} else {
+				c.SinceClear, c.NeverCleared = swtele.Opt[time.Duration]{}, false
+			}
+			if !c.SinceClear.OK {
+				doc.Degrade(swtele.DimCounters, clidoc.IssueValue, &absolute)
 			}
 		}
 		finishVLANs(i, b)
 	}
+}
+
+// Comware can print an absolute local clearing time. Only the device clock
+// in this same interface block can establish elapsed time without clock skew.
+func sinceClear(marker, clock string, loc *time.Location) swtele.Opt[time.Duration] {
+	const layout = "15:04:05 Mon 01/02/2006"
+	value := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(marker), clearPrefix))
+	cleared := clidoc.ClockTime(layout, value, loc)
+	current := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(clock), clockPrefix))
+	now := clidoc.Timestamp(current, loc)
+	// time.Parse accepts contradictory weekdays. Require the printed date
+	// to round-trip and reject future times and duration overflow.
+	if !cleared.OK || !now.OK || cleared.V.In(loc).Format(layout) != value {
+		return swtele.Opt[time.Duration]{}
+	}
+	// The unzoned marker must use the same local clock as the dated sample.
+	if !strings.HasPrefix(current, now.V.In(loc).Format(time.DateTime)) {
+		return swtele.Opt[time.Duration]{}
+	}
+	age := now.V.Sub(cleared.V)
+	if age < 0 || !cleared.V.Add(age).Equal(now.V) {
+		return swtele.Opt[time.Duration]{}
+	}
+	return swtele.Some(age)
 }
 
 func decodeIfLine(doc *clidoc.Doc, l parse.Line, i *swtele.Interface, b *ifBlock) bool {

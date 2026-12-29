@@ -179,11 +179,11 @@ func (a *App) Snapshots(ctx context.Context, batch string, n int) ([]metrics.Sna
 
 // SelectedSnapshots reads samples for the selected management addresses.
 func (a *App) SelectedSnapshots(ctx context.Context, batch string, n int, hosts map[string]bool) ([]metrics.Snapshot, error) {
-	out, err := a.Ledgers.MetricsWindow(ctx, batch, n, hosts)
+	out, err := a.Ledgers.SelectedMetricsWindow(ctx, batch, n, ledger.Selection{Hosts: hosts})
 	if err != nil {
 		return nil, fmt.Errorf("workflow: %w", err)
 	}
-	return out, nil
+	return out.Snapshots, nil
 }
 
 // ErrNoPrevious reports a comparison without an earlier batch.
@@ -245,7 +245,9 @@ func (a *App) open(ctx context.Context, batch string, withPrev bool, sel *ledger
 	latest := batch
 	if batch != "" {
 		var err error
-		if latest, err = a.latest(ctx); err != nil {
+		// A named observation is still readable when the pointer is damaged.
+		// No writer can publish against that pointer until it is consistent.
+		if latest, err = a.latest(ctx); err != nil && !errors.Is(err, ledger.ErrInconsistentLatest) {
 			return nil, err
 		}
 	}

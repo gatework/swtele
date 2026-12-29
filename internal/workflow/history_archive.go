@@ -4,14 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 
 	"github.com/gatework/netops/v2/assess"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/delta"
 	"github.com/gatework/swtele/history"
-	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/metrics"
 )
 
@@ -21,35 +19,33 @@ func archiveAssess(ctx context.Context, v *View, policy assess.Policy, opts Asse
 	if m.Refreshed != nil {
 		failed = m.Refreshed.Failed
 	}
-	refreshed := map[string]bool{}
-	if m.Refreshed != nil {
-		for _, host := range m.Refreshed.Hosts {
-			refreshed[host] = true
-		}
-	}
-	round := m.Round()
+	current := observations(v)
 	var actual []*swtele.Device
 	var out []history.Risk
+	reported := make(map[string]bool, len(failed))
 	for _, d := range v.Ledger.Devices() {
-		host := d.Identity.Mgmt.String()
-		if m.Refreshed != nil && !refreshed[host] {
-			if !slices.Contains(failed, host) {
-				out = append(out, history.Risk{DeviceID: d.Identity.Normalize().ID, Mgmt: host, Scope: "inherited"})
-			}
+		if current.available(d) {
+			actual = append(actual, d)
 			continue
 		}
-		source := *d
-		if m.Refreshed != nil {
-			source.Coverage = roundCoverage(d, round)
+		host := d.Identity.Mgmt.String()
+		row := history.Risk{Mgmt: host, Scope: "failed"}
+		if current.round.HostGap(host) == "out_of_scope" {
+			row.DeviceID, row.Scope = d.Identity.Normalize().ID, "inherited"
 		}
-		actual = append(actual, &source)
+		reported[host] = true
+		out = append(out, row)
 	}
 	for _, h := range failed {
-		if !refreshed[h] {
+		if !reported[h] {
 			out = append(out, history.Risk{Mgmt: h, Scope: "failed"})
+			reported[h] = true
 		}
 	}
-	selected := v.ForDevices(actual, nil)
+	selected := v
+	if v.Graph == nil || len(actual) != v.Ledger.Len() {
+		selected = v.ForDevices(actual, nil)
+	}
 	assessments, err := selected.AssessWith(ctx, policy, nil, opts)
 	if err != nil {
 		return nil, err
@@ -59,19 +55,9 @@ func archiveAssess(ctx context.Context, v *View, policy assess.Policy, opts Asse
 		scope = "replayed"
 	}
 	for _, r := range assessments {
-		out = append(out, history.Risk{DeviceID: r.Device.Identity.Normalize().ID, Scope: scope, Mgmt: r.Device.Identity.Mgmt.String(), Coverage: r.Device.Coverage, Assessment: r.Assessment})
+		out = append(out, history.Risk{DeviceID: r.Device.Identity.Normalize().ID, Scope: scope, Mgmt: r.Device.Identity.Mgmt.String(), Coverage: r.coverage, Assessment: r.Assessment})
 	}
 	return out, nil
-}
-
-func roundCoverage(d *swtele.Device, round ledger.Round) evidence.Coverage {
-	var c evidence.Coverage
-	for _, dim := range d.Coverage.Dimensions() {
-		if status := round.Status(d, dim); status != evidence.StatusNotRequested {
-			c = c.With(dim, status)
-		}
-	}
-	return c
 }
 
 // ProjectArchive binds the assessments and differences to their actual comparison batch.

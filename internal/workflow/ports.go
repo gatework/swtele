@@ -55,7 +55,7 @@ type LedgerReader interface {
 type MetricReader interface {
 	// Metrics returns stored metrics or re-derives a missing sidecar from this batch.
 	Metrics(ctx context.Context, batch string) (metrics.Snapshot, error)
-	MetricsWindow(ctx context.Context, batch string, n int, hosts map[string]bool) ([]metrics.Snapshot, error)
+	SelectedMetricsWindow(ctx context.Context, batch string, n int, selection ledger.Selection) (metrics.Window, error)
 }
 
 // Ledgers composes the capabilities required by the application.

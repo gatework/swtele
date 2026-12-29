@@ -253,6 +253,10 @@ func TestEnvironmentQueriesFromCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	pin = run(0, "device", "--batch", batch, "--select", "id=a")
+	ordinary := run(1, "device", "--select", "id=a")
+	if strings.Contains(string(ordinary.Result), "7 CACHE") || strings.Contains(string(ordinary.Result), "7 HISTORY") {
+		t.Fatal("a damaged pointer silently selected a source")
+	}
 	current = run(1, "device", "--offline", "--select", "id=a")
 	if !strings.Contains(string(pin.Result), "7 HISTORY") || !strings.Contains(string(current.Result), "7 CACHE") {
 		t.Fatal("loss of LATEST confused explicit history with current environment evidence")

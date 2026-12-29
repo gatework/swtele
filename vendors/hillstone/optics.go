@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/gatework/netops/v2/parse"
+
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
 )
@@ -32,7 +34,7 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 		doc.Mark(block[0])
 		for _, l := range block[1:] {
 			text := strings.TrimSpace(strings.ReplaceAll(l.Text, "\t", " "))
-			if text == "" || clidoc.Rule(text) || xcvrLine(x, text) {
+			if text == "" || clidoc.Rule(text) || xcvrLine(doc, x, l, text) {
 				doc.Mark(l)
 			}
 		}
@@ -43,12 +45,16 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 
 // xcvrLine applies one label line; it reports whether the line was
 // understood.
-func xcvrLine(x *swtele.Transceiver, text string) bool {
+func xcvrLine(doc *clidoc.Doc, x *swtele.Transceiver, line parse.Line, text string) bool {
 	if m := xcvrRange.FindStringSubmatch(text); m != nil {
-		lo, hi := clidoc.Float(m[2]), clidoc.Float(m[3])
+		v, ok := clidoc.DOMValues(m[2], m[3])
+		if !ok {
+			doc.Degrade(swtele.DimOptics, clidoc.IssueValue, &line)
+			return true
+		}
 		rs := readings(x, strings.ToLower(strings.TrimSpace(m[1])))
 		for _, r := range rs {
-			r.Th.LowAlarm, r.Th.HighAlarm = lo, hi
+			r.Th.LowAlarm, r.Th.HighAlarm = v[0], v[1]
 		}
 		return len(rs) > 0
 	}
@@ -72,11 +78,21 @@ func xcvrLine(x *swtele.Transceiver, text string) bool {
 		}
 	case strings.Contains(key, "transmit distance"), key == "transmission media":
 	default:
+		v, ok := clidoc.DOMValues(value)
+		if !ok {
+			// Unknown labels remain unparsed. Do not create a lane in the
+			// actual module when a known label carries a malformed value.
+			if len(readings(&swtele.Transceiver{}, key)) == 0 {
+				return false
+			}
+			doc.Degrade(swtele.DimOptics, clidoc.IssueValue, &line)
+			return true
+		}
 		rs := readings(x, key)
 		if len(rs) == 0 {
 			return false
 		}
-		rs[0].Value = clidoc.Float(value)
+		rs[0].Value = v[0]
 	}
 	return true
 }

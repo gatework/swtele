@@ -196,6 +196,8 @@ type Flap struct {
 }
 
 // Interfaces is the interface table of a device, kept in device order.
+// Its zero value is empty. Do not copy a populated table for mutation.
+// The table owns the inserted interfaces and indexes them by name.
 type Interfaces struct { //nolint:recvcheck // MarshalJSON must also encode non-addressable table values; mutators rebuild the receiver.
 	list  []*Interface
 	index map[string]int
@@ -233,7 +235,7 @@ func (t *Interfaces) Get(name string) *Interface {
 	return t.list[at]
 }
 
-// All returns the interfaces in device order.
+// All returns a copy of the list. Its elements belong to the table.
 func (t *Interfaces) All() []*Interface { return slices.Clone(t.list) }
 
 // Len returns the number of interfaces.

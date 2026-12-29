@@ -238,6 +238,12 @@ func (a *app) usesRuntime(ctx context.Context, r *bootstrap.Resources, sp *refre
 		return false, nil
 	}
 	_, err := r.App.Ledgers.Latest(ctx)
+	if errors.Is(err, ledger.ErrMissingLatest) {
+		// An explicit offline read may still show the command cache. Report
+		// the lost publication and never use it as a comparison baseline.
+		a.readErr = errors.Join(a.readErr, err)
+		return true, nil
+	}
 	if errors.Is(err, ledger.ErrNoBatch) {
 		return true, nil
 	}
@@ -476,12 +482,17 @@ func (a *app) readRuntimeTargets(cmd *cobra.Command, s *session, sp *refreshSpec
 			}
 			return err
 		}
+		// A partial route match can be a warning only when the coverage
+		// error stands alone. Preserve that type for the route renderer.
+		if a.readErr != nil {
+			err = errors.Join(a.readErr, err)
+		}
 		a.readErr = err
 	}
 	v := &workflow.View{}
 	s.r.Config.SetLocationPolicy(&v.Manifest)
 	v.Ledger, v.Graph = runtimeTopology(string(mode), a.env.Now().UTC(), devs, s.r.Inventory.All())
-	if withPrev && mode != cache.ModeLive {
+	if withPrev && mode != cache.ModeLive && !errors.Is(a.readErr, ledger.ErrMissingLatest) {
 		// A previous ledger is only a comparison sample, never a source of
 		// current devices or evidence. A new environment has no baseline.
 		prev, err := a.runtimeBaseline(cmd, s, targets)

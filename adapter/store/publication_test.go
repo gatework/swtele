@@ -6,9 +6,11 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
+	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
@@ -330,5 +332,36 @@ func TestBatchBindsModelAndMetricGeneration(t *testing.T) {
 	}
 	if _, _, err := s.Load(ctx, m.Batch); err == nil {
 		t.Fatal("accepted modified model")
+	}
+}
+
+func TestPublishedReceiptOwnsEvidence(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(1800000000, 0)
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1"), Labels: map[string]string{"view": "red"}}, at)
+	d.Observe(swtele.DimCPU, evidence.StatusComplete)
+	rc := cache.Receipt{Device: d.Identity, Source: cache.SourceCollected, Dimensions: []cache.DimensionReceipt{{
+		Dimension: swtele.DimCPU, Status: evidence.StatusComplete, Source: cache.SourceCollected,
+		Commands: []cache.CommandReceipt{{Command: "display cpu-usage", Source: cache.SourceCollected}},
+	}}}
+	in := ledger.Manifest{At: at, Receipts: []cache.Receipt{rc}}
+	published, err := s.Publish(ctx, "", in, []*swtele.Device{d}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc.Device.Labels["view"] = "blue"
+	rc.Dimensions[0].Commands[0].Source = cache.SourceFallback
+	rc.Dimensions[0].Status = evidence.StatusPartial
+	_, reread, err := s.Load(ctx, published.Batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(published.Receipts, reread.Receipts) {
+		t.Fatal("input mutation changed the returned publication after it was committed")
 	}
 }

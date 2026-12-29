@@ -66,14 +66,20 @@ func (a *app) trendCmd() *cobra.Command {
 				return err
 			}
 			keep, identities := trendMembers(s)
-			var selected map[string]bool
+			var selected ledger.Selection
 			if s.selected {
-				selected = keep
+				sel, err := selectDevices(cmd, args)
+				if err != nil {
+					return err
+				}
+				selected, _ = indexedSelection(cmd, sel, a.json)
+				selected.Hosts = keep
 			}
-			snaps, err := s.r.App.SelectedSnapshots(cmd.Context(), s.v.Ledger.Batch, batches, selected)
+			samples, err := s.r.App.Ledgers.SelectedMetricsWindow(cmd.Context(), s.v.Ledger.Batch, batches, selected)
 			if err != nil {
 				return friendly(err)
 			}
+			snaps := samples.Snapshots
 			if len(snaps) == 0 {
 				return friendly(ledger.ErrNoBatch)
 			}
@@ -82,7 +88,7 @@ func (a *app) trendCmd() *cobra.Command {
 				k := swtele.InterfaceKey(port)
 				pick = func(p string) bool { return swtele.InterfaceKey(p) == k }
 			}
-			all := metrics.Trend(snaps, m, keep, pick)
+			all := samples.Trend(m, keep, pick)
 			all = slices.DeleteFunc(all, func(x metrics.Series) bool { return identities[x.Mgmt] != x.DeviceKey })
 			a.requirePreviousSample(needsTrendBaseline(all, m, sustained))
 			rows := slices.DeleteFunc(slices.Clone(all), func(x metrics.Series) bool {

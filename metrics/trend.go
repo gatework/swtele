@@ -223,10 +223,21 @@ func (m Metric) samples(snaps []Snapshot, keep map[string]bool) []timedSample {
 	return samples
 }
 
-// Trend builds the series of m from snapshots (oldest first) for the
-// devices in keep (by management address; nil keeps all) and, when port
-// is not "", that port only.
+// Window carries query-local exclusions separately from persisted snapshots.
+// Excluded is keyed by batch, then management address.
+type Window struct {
+	Snapshots []Snapshot
+	Excluded  map[string]map[string]bool
+}
+
+// Trend builds series from snapshots in publication order. A nil address
+// selection or port predicate accepts all devices or ports respectively.
 func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) bool) []Series {
+	return Window{Snapshots: snaps}.Trend(m, keep, port)
+}
+
+// Trend splits series when a measured sample falls outside the historical selection.
+func (w Window) Trend(m Metric, keep map[string]bool, port func(string) bool) []Series {
 	by := map[seriesKey]*observations{}
 	def, ok := measurements[m]
 	if !ok {
@@ -236,7 +247,7 @@ func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) b
 	// previous observation of this dimension on this device generation.
 	// One clock per host also covers a port that disappeared altogether.
 	observed := map[seriesKey]time.Time{}
-	for _, obs := range m.samples(snaps, keep) {
+	for _, obs := range m.samples(w.Snapshots, keep) {
 		d, mgmt := obs.device, obs.mgmt
 		key := seriesKey{deviceKey: d.DeviceKey, mgmt: mgmt, id: cmp.Or(d.ID, mgmt)}
 		gap := observed[key]
@@ -245,8 +256,9 @@ func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) b
 			continue
 		}
 		sample := Point{Batch: obs.batch, At: obs.at}
+		excluded := w.Excluded[obs.batch][mgmt]
 		if def.deviceGauge != nil {
-			addPoint(by, key, d.Name, m, sample, gap, swtele.Opt[uint64]{}, def.deviceGauge(d))
+			addPoint(by, key, d.Name, m, sample, gap, excluded, swtele.Opt[uint64]{}, def.deviceGauge(d))
 			continue
 		}
 		for name, p := range d.Ports {
@@ -261,15 +273,18 @@ func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) b
 				gauge = def.portGauge(p)
 			}
 			key.port = name
-			addPoint(by, key, d.Name, m, sample, gap, counter, gauge)
+			addPoint(by, key, d.Name, m, sample, gap, excluded, counter, gauge)
 		}
 	}
 	out := make([]Series, 0, len(by))
 	for _, history := range by {
-		out = append(out, history.series)
+		out = append(out, history.earlier...)
+		if len(history.series.Points) != 0 {
+			out = append(out, history.series)
+		}
 	}
 	slices.SortFunc(out, func(a, b Series) int {
-		return cmp.Or(cmp.Compare(a.Device, b.Device), cmp.Compare(a.Mgmt, b.Mgmt), cmp.Compare(a.DeviceID, b.DeviceID), cmp.Compare(a.DeviceKey, b.DeviceKey), cmp.Compare(a.Port, b.Port))
+		return cmp.Or(cmp.Compare(a.Device, b.Device), cmp.Compare(a.Mgmt, b.Mgmt), cmp.Compare(a.DeviceID, b.DeviceID), cmp.Compare(a.DeviceKey, b.DeviceKey), cmp.Compare(a.Port, b.Port), a.Points[0].At.Compare(b.Points[0].At))
 	})
 	return out
 }
@@ -277,11 +292,13 @@ func Trend(snaps []Snapshot, m Metric, keep map[string]bool, port func(string) b
 type seriesKey struct{ deviceKey, mgmt, port, id string }
 
 type observations struct {
-	series Series
-	last   swtele.Opt[uint64]
+	series  Series
+	earlier []Series
+	seen    time.Time
+	last    swtele.Opt[uint64]
 }
 
-func addPoint(by map[seriesKey]*observations, key seriesKey, device string, metric Metric, p Point, gap time.Time, counter swtele.Opt[uint64], gauge swtele.Opt[float64]) {
+func addPoint(by map[seriesKey]*observations, key seriesKey, device string, metric Metric, p Point, gap time.Time, excluded bool, counter swtele.Opt[uint64], gauge swtele.Opt[float64]) {
 	if !counter.OK && !gauge.OK {
 		return
 	}
@@ -289,8 +306,25 @@ func addPoint(by map[seriesKey]*observations, key seriesKey, device string, metr
 	key.port = swtele.InterfaceKey(portName)
 	h := by[key]
 	if h == nil {
-		h = &observations{series: Series{DeviceKey: key.deviceKey, DeviceID: key.id, Mgmt: key.mgmt, Device: device, Port: portName, Metric: metric}}
+		h = &observations{}
 		by[key] = h
+	}
+	// Deduplicate before filtering. Replaying the same measurement with a
+	// different label cannot add or remove a break in the original series.
+	if !h.seen.IsZero() && !p.At.After(h.seen) {
+		return
+	}
+	h.seen = p.At
+	if excluded {
+		if len(h.series.Points) > 0 {
+			h.earlier = append(h.earlier, h.series)
+			h.series = Series{}
+			h.last = swtele.Opt[uint64]{}
+		}
+		return
+	}
+	if len(h.series.Points) == 0 {
+		h.series = Series{DeviceKey: key.deviceKey, DeviceID: key.id, Mgmt: key.mgmt, Device: device, Port: portName, Metric: metric}
 	}
 	var elapsed time.Duration
 	if n := len(h.series.Points); n > 0 {
@@ -299,9 +333,6 @@ func addPoint(by map[seriesKey]*observations, key seriesKey, device string, metr
 		if gap.After(previous) {
 			p.AfterGap = true
 			h.last = swtele.Opt[uint64]{}
-		}
-		if elapsed <= 0 {
-			return // This batch carries the same or an older observation.
 		}
 	}
 	if counter.OK {

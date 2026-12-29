@@ -145,7 +145,7 @@ func (f *riskFilters) coverage(cat *assess.Catalog[*check.Target], res []workflo
 	for _, da := range res {
 		affected := false
 		for _, o := range da.Assessment.Rules {
-			if !f.missingRule(cat, da.Device, o) {
+			if !f.missingRule(cat, da.Target, o) {
 				continue
 			}
 			affected = true
@@ -177,7 +177,7 @@ func (f *riskFilters) coverage(cat *assess.Catalog[*check.Target], res []workflo
 	return coverage
 }
 
-func (f *riskFilters) missingRule(cat *assess.Catalog[*check.Target], d *swtele.Device, o assess.RuleOutcome) bool {
+func (f *riskFilters) missingRule(cat *assess.Catalog[*check.Target], t *check.Target, o assess.RuleOutcome) bool {
 	if !f.ruleMatches(o.Rule) || o.State != assess.RuleSkipped && o.State != assess.RuleFailed {
 		return false
 	}
@@ -185,8 +185,15 @@ func (f *riskFilters) missingRule(cat *assess.Catalog[*check.Target], d *swtele.
 	if !ok || f.category != "" && string(r.Meta().Category) != f.category {
 		return false
 	}
-	if o.State == assess.RuleSkipped && strings.HasPrefix(string(o.Rule), "stack.mad_") && d.Coverage.Complete(swtele.DimStack) && (d.Stack == nil || d.Stack.Kind != swtele.StackIRF || len(d.Stack.Members) == 1) {
-		return false
+	if o.State == assess.RuleSkipped && strings.HasPrefix(string(o.Rule), "stack.mad_") {
+		d := t.Device
+		observed := d.Coverage.Complete(swtele.DimStack)
+		if t.Observed != nil {
+			observed = t.Observed(d, swtele.DimStack)
+		}
+		if observed && (d.Stack == nil || d.Stack.Kind != swtele.StackIRF || len(d.Stack.Members) == 1) {
+			return false
+		}
 	}
 	return true
 }

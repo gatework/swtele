@@ -192,7 +192,6 @@ func laneImbalance(in assess.Input[*Target]) []assess.Finding {
 // transmit power minus the local receive power.
 func linkLoss(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
-	mm, sm := in.Params.Number("multimode_db"), in.Params.Number("singlemode_db")
 	var out []assess.Finding
 	for _, link := range t.Graph.LinksOf(t.Device) {
 		if !t.confirmed(link, swtele.DimOptics, swtele.DimInterfaces) {
@@ -206,20 +205,27 @@ func linkLoss(in assess.Input[*Target]) []assess.Finding {
 			continue
 		}
 		rx, tx := local.Optics.Lanes[0].RxPower.Value, remote.Optics.Lanes[0].TxPower.Value
-		budget := sm
-		if multimode(local, t.Device.Coverage.Status(swtele.DimOpticsInv).Complete()) ||
-			multimode(remote, link.B.Device.Coverage.Status(swtele.DimOpticsInv).Complete()) {
-			budget = mm
-		}
-		if loss := tx.V - rx.V; loss > budget {
+		budget := t.lossBudget(local, remote, link.B.Device)
+		if loss := tx.V - rx.V; loss > in.Params.Number(budget) {
 			f := finding(t, portSubject(t.Device, local.Name), "光链路衰耗过大",
 				fmt.Sprintf("对端 %s %s 发光 %.2f dBm，本端收光 %.2f dBm，衰耗 %.2f dB", link.B.Device.Name(), remote.Name, tx.V, rx.V, loss),
-				field("loss_db", round(loss)), field("peer", link.B.Device.Name()), field("peer_mgmt", link.B.Device.Identity.Mgmt), field("peer_port", remote.Name))
+				field("loss_db", round(loss)), field("loss_budget", budget),
+				field("peer", link.B.Device.Name()), field("peer_mgmt", link.B.Device.Identity.Mgmt), field("peer_port", remote.Name))
 			f.Remediation = &assess.Remediation{Summary: "检查光纤、跳线、配线架与熔接点；确认两端模块类型与波长一致", Manual: true}
 			out = append(out, f)
 		}
 	}
 	return out
+}
+
+// lossBudget returns the policy parameter selected by this round's evidence.
+// The default budget does not establish that the fiber is single-mode.
+func (t *Target) lossBudget(local, remote *swtele.Interface, peer *swtele.Device) string {
+	if multimode(local, t.complete(t.Device, swtele.DimOpticsInv)) ||
+		multimode(remote, t.complete(peer, swtele.DimOpticsInv)) {
+		return "multimode_db"
+	}
+	return "singlemode_db"
 }
 
 func opticalSignal(local, remote *swtele.Interface) bool {

@@ -146,13 +146,18 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 		case blank(text), xcvrLegend.MatchString(text):
 		case table != "" && xcvrRow.MatchString(text):
 			m := xcvrRow.FindStringSubmatch(text)
+			v, ok := clidoc.DOMValues(m[3], m[5], m[6], m[7], m[8])
+			if !ok {
+				doc.Degrade(swtele.DimOptics, clidoc.IssueValue, &l)
+				break
+			}
 			i := port(st, m[1])
 			if i.Optics == nil {
 				i.Optics = &swtele.Transceiver{Present: true, DOM: swtele.DOMSupported}
 				modules = append(modules, i.Optics)
 			}
-			r := swtele.Reading{Value: clidoc.Float(m[3]), Th: swtele.Thresholds{
-				HighAlarm: clidoc.Float(m[5]), HighWarn: clidoc.Float(m[6]), LowWarn: clidoc.Float(m[7]), LowAlarm: clidoc.Float(m[8])}}
+			r := swtele.Reading{Value: v[0], Th: swtele.Thresholds{
+				HighAlarm: v[1], HighWarn: v[2], LowWarn: v[3], LowAlarm: v[4]}}
 			x := i.Optics
 			switch table {
 			case "Temperature":
@@ -160,11 +165,7 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 			case "Voltage":
 				x.Voltage = r
 			case "Current", "Transmit", "Receive":
-				index := 1
-				if m[2] != "" && m[2] != "N/A" {
-					index = clidoc.Int(m[2]).Or(0)
-				}
-				ln := x.EnsureLane(index)
+				ln := x.EnsureLane(opticalLane(m[2]))
 				if ln == nil {
 					continue
 				}
@@ -185,6 +186,14 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 	for _, x := range modules {
 		x.NormalizeDOM()
 	}
+}
+
+// Single-channel modules omit the lane column or report N/A.
+func opticalLane(cell string) int {
+	if cell == "" || cell == "N/A" {
+		return 1
+	}
+	return clidoc.Int(cell).Or(0)
 }
 
 var (

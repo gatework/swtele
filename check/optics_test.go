@@ -2,6 +2,7 @@ package check_test
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -109,6 +110,11 @@ func TestOpticalLossChannelEvidence(t *testing.T) {
 		for _, f := range res.Findings {
 			if f.Rule == "optics.link_loss" {
 				n++
+				legacy := f
+				legacy.Fields = slices.DeleteFunc(slices.Clone(f.Fields), func(field evidence.Field) bool { return field.Key == "loss_budget" })
+				if len(legacy.Fields) == len(f.Fields) || !target.Comparable(legacy) {
+					t.Error("legacy loss findings must remain comparable without the budget field")
+				}
 			}
 		}
 		if n != tc.want {

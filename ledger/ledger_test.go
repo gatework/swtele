@@ -64,3 +64,17 @@ func TestOptionalReportedRouteColumnsPreserveHistoricalDigest(t *testing.T) {
 		t.Fatalf("reported columns missing from new digest: %v", err)
 	}
 }
+
+func TestIndexOwnsIdentity(t *testing.T) {
+	t.Parallel()
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1"), Labels: map[string]string{"view": "red"}}, time.Unix(1, 0))
+	index := ledger.IndexDevice(d)
+	d.Identity.Labels["view"] = "blue"
+	if index.Identity.Labels["view"] != "red" {
+		t.Error("index retained a mutable reference to device labels")
+	}
+	index.SelectionDevice().Identity.Labels["view"] = "changed"
+	if index.Identity.Labels["view"] == "changed" {
+		t.Error("selection changed the manifest identity")
+	}
+}

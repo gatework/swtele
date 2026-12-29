@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -38,11 +39,25 @@ def with_imports(source):
     return source.replace("import (", "import (\n" + "\n".join(imports), 1)
 
 
-def instrument():
-    package = subprocess.check_output(
-        ["go", "list", "-f", "{{.Dir}}", "github.com/gatework/netops/v2/store/disk"],
-        cwd=REPO, text=True).strip()
-    disk = Path(package) / "disk.go"
+def disk_source(tmp, env):
+    module = "github.com/gatework/netops/v2"
+    root = Path(subprocess.check_output(
+        ["go", "list", "-f", "{{.Module.Dir}}", module + "/store/disk"],
+        cwd=REPO, text=True).strip())
+    cache = Path(subprocess.check_output(
+        ["go", "env", "GOMODCACHE"], cwd=REPO, text=True).strip())
+    if cache.resolve() in root.resolve().parents:
+        # Go forbids overlays in the module cache. Bind a disposable copy
+        # of the same version without changing the project or shared cache.
+        root = shutil.copytree(root, tmp / "netops")
+        env["GOWORK"] = str(tmp / "go.work")
+        subprocess.run(["go", "work", "init", str(REPO)], cwd=tmp, env=env, check=True)
+        subprocess.run(["go", "work", "edit", f"-replace={module}={root}"],
+                       cwd=tmp, env=env, check=True)
+    return root / "store" / "disk" / "disk.go"
+
+
+def instrument(disk):
     source = with_imports(disk.read_text())
     pos = source.index("sum := sha256.Sum256(body)", source.index("func ReadFile("))
     full_read = source[:pos] + "qaRead(path, len(body))\n" + source[pos:]
@@ -57,9 +72,10 @@ def instrument():
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        tmp = Path(directory)
+        tmp = Path(directory).resolve()
+        env = dict(os.environ, SWTELE_QA_TRACE="1")
         replacements = {}
-        for original, content in instrument().items():
+        for original, content in instrument(disk_source(tmp, env)).items():
             copy = tmp / original.name
             copy.write_text(content)
             replacements[str(original)] = str(copy)
@@ -69,7 +85,7 @@ def main():
             ["go", "test", "-overlay", str(overlay), "-run", "^$",
              "-bench", "^BenchmarkSingleDeviceTrend$", "-benchtime=1x",
              "-count=1", "./internal/cli"],
-            cwd=REPO, env=dict(os.environ, SWTELE_QA_TRACE="1"), check=True)
+            cwd=REPO, env=env, check=True)
 
 
 if __name__ == "__main__":

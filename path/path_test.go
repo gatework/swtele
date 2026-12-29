@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/set"
 
 	"github.com/gatework/swtele"
@@ -280,5 +281,79 @@ func TestTraceDeviceOwnersWithDuplicateNames(t *testing.T) {
 	got := path.New(l, g, x).TraceLocations(src, dst)
 	if got.Status == path.Unlocated || len(src.Owners) != 1 || len(dst.Owners) != 1 {
 		t.Fatalf("unique owned addresses: %+v", got)
+	}
+}
+
+func TestTraceDefaultVRFSpellings(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, dst, sviVRF string
+		routed            bool
+		want              path.Status
+	}{
+		{"same VLAN", "198.51.100.11", "", false, path.Found},
+		{"different VLANs", "198.51.100.76", "", true, path.Found},
+		{"implicit VRF from SVI", "198.51.100.11", "blue", false, path.Partial},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := fleet()
+			core := base.Device("core")
+			core.Interfaces.Get("Vlan10").VRF = tc.sviVRF
+			core.L3.ARP[1].VRF = "default"
+			core.L3.ARP[2].VRF, core.L3.ARP[2].Interface = "default", "Vlan20"
+			l := ledger.New("vrf", base.At, base.Devices())
+			g := topology.Build(l)
+			tr := path.New(l, g, locate.New(l, g, locate.Options{}))
+			src, dst := "198.51.100.10", tc.dst
+			for range 2 {
+				r := tr.Trace(src, dst)
+				if r.Status != tc.want || r.GatewayUnchecked != tc.routed {
+					t.Fatalf("%s to %s: %s, unchecked gateway %v, %s", src, dst, r.Status, r.GatewayUnchecked, r.Reason)
+				}
+				if tc.want == path.Found && (len(r.Hops) != 3 || r.Hops[1].Routed != tc.routed) {
+					t.Errorf("unexpected gateway traversal: %+v", r.Hops)
+				}
+				src, dst = dst, src
+			}
+		})
+	}
+}
+
+func TestTraceDeviceUplinkWindow(t *testing.T) {
+	t.Parallel()
+	a := sw("a", "192.0.2.1", "0200-0000-0001")
+	b := sw("b", "192.0.2.2", "0200-0000-0002")
+	c := sw("c", "192.0.2.3", "0200-0000-0003")
+	port(a, "GE1/0/1", access(10))
+	port(b, "GE1/0/1", access(10))
+	port(b, "GE1/0/2", access(10))
+	port(c, "GE1/0/1", access(10))
+	link(a, "GE1/0/1", b, "GE1/0/1", "0200-0000-0001", "0200-0000-0002")
+	link(c, "GE1/0/1", b, "GE1/0/2", "0200-0000-0003", "0200-0000-0002")
+	i := a.Interfaces.Get("GE1/0/1")
+	i.MAC = mac("0200-0000-0011")
+	c.Interfaces.Get("GE1/0/1").Addresses = []swtele.IfAddr{{Prefix: netip.MustParsePrefix("198.51.100.2/24")}}
+	devices := []*swtele.Device{a, b, c}
+	for _, d := range devices {
+		d.Observe(swtele.DimNeighbors, evidence.StatusComplete)
+		d.Collect(swtele.DimNeighbors, a.Observed)
+	}
+	a.Collect(swtele.DimInterfaces, a.Observed)
+	c.Collect(swtele.DimAddresses, a.Observed.Add(40*time.Second))
+	for _, want := range []path.Status{path.Found, path.Partial} {
+		l := ledger.New("uplink", a.Observed, devices)
+		g := topology.Build(l)
+		tr := path.New(l, g, locate.New(l, g, locate.Options{MaxSkew: time.Minute}))
+		src, dst := i.MAC.String(), "198.51.100.2"
+		for range 2 {
+			r := tr.Trace(src, dst)
+			if len(r.From.Access) != 1 || len(r.To.Access) != 1 || len(r.Hops) != 1 || r.Status != want {
+				t.Errorf("%s to %s: want %s, got %s %s", src, dst, want, r.Status, r.Reason)
+			}
+			src, dst = dst, src
+		}
+		// Each device still has a valid attachment, but the two span 80s.
+		a.Collect(swtele.DimNeighbors, a.Observed.Add(-40*time.Second))
 	}
 }

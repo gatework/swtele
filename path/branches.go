@@ -227,13 +227,13 @@ func portGateway(gateways []locate.Gateway, p locate.Port) *locate.Gateway {
 func commonNetwork(ends []endpoint) (vlan int, vrf string, knownVRF bool) {
 	vlan = ends[0].port.VLAN
 	if g := ends[0].gateway; g != nil {
-		vrf, knownVRF = g.VRF, true
+		vrf, knownVRF = routingVRF(g.VRF), true
 	}
 	for _, e := range ends[1:] {
 		if vlan != e.port.VLAN {
 			vlan = 0
 		}
-		if e.gateway == nil || e.gateway.VRF != vrf {
+		if e.gateway == nil || routingVRF(e.gateway.VRF) != vrf {
 			knownVRF = false
 		}
 	}
@@ -339,7 +339,7 @@ func joinGateway(r *Result) {
 		r.Reason = "存在多个网关，实际使用的三层转发路径待核实"
 	case a.Gateway.Mgmt != b.Gateway.Mgmt:
 		r.Reason = "缺少两端网关及中间设备在相应 VRF 中到目的前缀的运行转发表"
-	case a.Gateway.VRF != b.Gateway.VRF:
+	case routingVRF(a.Gateway.VRF) != routingVRF(b.Gateway.VRF):
 		r.Reason = "缺少网关上两个 VRF 之间到目的前缀的运行转发证据"
 	default:
 		up, down := a.Hops, b.Hops

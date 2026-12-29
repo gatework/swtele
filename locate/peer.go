@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/topology"
 )
 
 // PeerKind identifies the advertised equipment on the far side of a switch port.
@@ -49,18 +50,15 @@ func (l Location) AccessPeer() (Peer, bool) {
 	return port.Peers[0], true
 }
 
-func portPeers(d *swtele.Device, port string) []Peer {
-	key := swtele.InterfaceKey(port)
-	agg := d.Aggregate(port)
+// Use the graph's membership index for both physical and aggregate ports.
+// Multiple reports of the same peer do not indicate a shared medium.
+func (x *Locator) portPeers(d *swtele.Device, port string) []Peer {
 	var peers []Peer
-	for _, n := range d.Neighbors {
-		local := swtele.InterfaceKey(n.LocalPort)
-		if local != key && (agg == nil || !slices.ContainsFunc(agg.Members, func(m swtele.AggMember) bool {
-			return swtele.InterfaceKey(m.Port) == local
-		})) {
+	for link := range x.g.LinksOn(d, port) {
+		if link.State != topology.Unmanaged {
 			continue
 		}
-		p := advertisedPeer(n)
+		p := advertisedPeer(link.Neighbor)
 		if !slices.Contains(peers, p) {
 			peers = append(peers, p)
 		}

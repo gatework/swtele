@@ -124,12 +124,8 @@ func moveInput(from, to string) error {
 
 // recoverInputs waits for an active publisher only when a transaction exists.
 // A store opened after a process exit also discards an interrupted preparation.
-func (s *Store) recoverInputs(ctx context.Context, includePreparation bool) error {
-	path := s.inputDir()
-	if !includePreparation {
-		path = filepath.Join(path, "batch")
-	}
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+func (s *Store) recoverInputs(ctx context.Context) error {
+	if _, err := os.Stat(s.inputDir()); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("store: inspect pending inputs: %w", err)
@@ -167,7 +163,7 @@ func (s *Store) recoverInputsLocked(ctx context.Context) error {
 	if !batchName.MatchString(batch) {
 		return errors.New("store: invalid input transaction record")
 	}
-	_, latest, err := s.committedBatches(ctx, batch)
+	_, latest, err := s.committedBatches(ctx, batch, headOnly)
 	if err != nil {
 		return err
 	}
@@ -274,7 +270,7 @@ func restoreHosts(ctx context.Context, cache *snapshot.Store, tx string, hadInpu
 }
 
 func (s *Store) removeEmptyAllocations(ctx context.Context) error {
-	_, latest, err := s.committedBatches(ctx, "")
+	_, latest, err := s.committedBatches(ctx, "", headOnly)
 	if err != nil {
 		return err
 	}

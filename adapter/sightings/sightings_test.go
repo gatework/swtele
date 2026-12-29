@@ -144,7 +144,11 @@ func TestOutdatedJournalRequiresReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "sightings", "endpoints.json")
-	for _, data := range []string{`{"batch":"a","records":[]}`, `{"batch":"a","revision":7,"records":[]}`} {
+	for _, data := range []string{
+		`{"batch":"a","records":[]}`,
+		`{"batch":"a","revision":7,"records":[]}`,
+		`{"batch":"a","revision":8,"records":[]}`,
+	} {
 		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}

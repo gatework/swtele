@@ -22,7 +22,7 @@ func (s *Store) PruneArchived(ctx context.Context, keep int, preview bool, index
 		return 0, err
 	}
 	defer lock.Close()
-	all, latest, err := s.committedBatches(ctx, "")
+	all, latest, err := s.committedBatches(ctx, "", allBatches)
 	if err != nil {
 		return 0, err
 	}

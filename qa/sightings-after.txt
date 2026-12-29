@@ -1,0 +1,34 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/gatework/swtele/query
+cpu: Apple M5
+BenchmarkTopologyQueries/48/Sightings-2         	    3612	    375888 ns/op	   90089 B/op	     435 allocs/op
+BenchmarkTopologyQueries/384/Sightings-2        	     188	   2076149 ns/op	  731898 B/op	    3384 allocs/op
+BenchmarkTopologyQueries/48/Sightings-2         	    4078	    336575 ns/op	   90088 B/op	     435 allocs/op
+BenchmarkTopologyQueries/384/Sightings-2        	     204	   2097122 ns/op	  731897 B/op	    3384 allocs/op
+BenchmarkTopologyQueries/48/Sightings-2         	    4774	    216915 ns/op	   90088 B/op	     435 allocs/op
+BenchmarkTopologyQueries/384/Sightings-2        	     100	   4609783 ns/op	  731898 B/op	    3384 allocs/op
+BenchmarkTopologyQueries/48/Sightings-2         	    3441	    227173 ns/op	   90089 B/op	     435 allocs/op
+BenchmarkTopologyQueries/384/Sightings-2        	     123	   2917721 ns/op	  731898 B/op	    3384 allocs/op
+BenchmarkTopologyQueries/48/Sightings-2         	    4849	    323420 ns/op	   90089 B/op	     435 allocs/op
+BenchmarkTopologyQueries/384/Sightings-2        	     100	   3592007 ns/op	  731901 B/op	    3384 allocs/op
+BenchmarkTopologyQueries/48/Sightings-2         	    2492	    346186 ns/op	   90088 B/op	     435 allocs/op
+BenchmarkTopologyQueries/384/Sightings-2        	      93	   5043611 ns/op	  731897 B/op	    3384 allocs/op
+BenchmarkTopologyQueries/48/Sightings-2         	    3649	    260390 ns/op	   90089 B/op	     435 allocs/op
+BenchmarkTopologyQueries/384/Sightings-2        	     100	   3634381 ns/op	  731901 B/op	    3384 allocs/op
+BenchmarkTopologyQueries/48/Sightings-2         	    3921	    156691 ns/op	   90088 B/op	     435 allocs/op
+BenchmarkTopologyQueries/384/Sightings-2        	     301	   3921297 ns/op	  731899 B/op	    3384 allocs/op
+BenchmarkTopologyQueries/48/Sightings-2         	    4797	    249359 ns/op	   90088 B/op	     435 allocs/op
+BenchmarkTopologyQueries/384/Sightings-2        	     122	   3324541 ns/op	  731900 B/op	    3384 allocs/op
+BenchmarkTopologyQueries/48/Sightings-2         	    4231	    179889 ns/op	   90089 B/op	     435 allocs/op
+BenchmarkTopologyQueries/384/Sightings-2        	     262	   1674041 ns/op	  731900 B/op	    3384 allocs/op
+BenchmarkProcessCPU400-2  1   471398000 ns/op
+BenchmarkProcessCPU400-2  1   434809000 ns/op
+BenchmarkProcessCPU400-2  1   427132000 ns/op
+BenchmarkProcessCPU400-2  1   433958000 ns/op
+BenchmarkProcessCPU400-2  1   429569000 ns/op
+BenchmarkProcessCPU400-2  1   452235000 ns/op
+BenchmarkProcessCPU400-2  1   455077000 ns/op
+BenchmarkProcessCPU400-2  1   440998000 ns/op
+BenchmarkProcessCPU400-2  1   434643000 ns/op
+BenchmarkProcessCPU400-2  1   429823000 ns/op

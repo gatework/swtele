@@ -38,7 +38,7 @@ type AssetOptic struct {
 }
 
 func assetRow(m Manifest, r Round, d *swtele.Device) AssetObservation {
-	row := AssetObservation{Batch: m.Batch, At: m.At, Snapshot: m.SnapshotID, Device: d.Identity,
+	row := AssetObservation{Batch: m.Batch, At: m.At, Snapshot: m.SnapshotID, Device: d.Identity.Clone(),
 		SystemCoverage: r.Status(d, swtele.DimSystem), OpticsCoverage: r.Status(d, swtele.DimOpticsInv),
 		VersionCoverage: r.Status(d, swtele.DimVersion)}
 	if row.VersionCoverage.Usable() {
@@ -109,7 +109,7 @@ func AssetRows(m Manifest, devs []*swtele.Device, sel device.Selector) []AssetOb
 		if reason == "unsupported" || slices.Contains(m.Unsupported, host) {
 			status = "unsupported"
 		}
-		rows = append(rows, AssetObservation{Batch: m.Batch, At: m.At, Snapshot: m.SnapshotID, Device: id, Status: status})
+		rows = append(rows, AssetObservation{Batch: m.Batch, At: m.At, Snapshot: m.SnapshotID, Device: id.Clone(), Status: status})
 	}
 	slices.SortFunc(rows, func(a, b AssetObservation) int { return a.Device.Mgmt.Compare(b.Device.Mgmt) })
 	return rows
