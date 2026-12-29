@@ -44,3 +44,24 @@ func TestAssetRowsHandlesFailedWithoutReceipt(t *testing.T) {
 		t.Fatalf("missing failed members: %+v", got)
 	}
 }
+
+func TestAssetHistoryOwnsIdentity(t *testing.T) {
+	t.Parallel()
+	id := device.Device{Mgmt: netip.MustParseAddr("192.0.2.1"), Labels: map[string]string{"view": "blue"}}
+	d := swtele.New(id, time.Unix(1800000000, 0))
+	host := id.Mgmt.String()
+	m := ledger.Manifest{Devices: []string{host}, Unavailable: map[string]device.Device{host: id}}
+	for _, failed := range []bool{false, true} {
+		if failed {
+			m.Failed = m.Devices
+		}
+		rows := ledger.AssetRows(m, []*swtele.Device{d}, device.Selector{})
+		if len(rows) != 1 {
+			t.Fatal(len(rows))
+		}
+		rows[0].Device.Labels["view"] = "red"
+		if d.Identity.Labels["view"] != "blue" || id.Labels["view"] != "blue" {
+			t.Fatal("asset projection changed input labels")
+		}
+	}
+}

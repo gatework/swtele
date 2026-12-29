@@ -84,7 +84,7 @@ func (l CollectionLayout) Open(ctx context.Context, readOnly bool) (*Store, erro
 	if err != nil {
 		return nil, fmt.Errorf("store: %w", err)
 	}
-	if err := st.recoverInputs(ctx, true); err != nil {
+	if err := st.recoverInputs(ctx); err != nil {
 		return nil, fmt.Errorf("store: recover cached inputs: %w", err)
 	}
 	return st, nil
@@ -142,26 +142,18 @@ func (s *Store) BatchesContext(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	defer lock.Close()
-	return s.batches()
+	names, _, err := s.committedBatches(ctx, "", allBatches)
+	return names, err
 }
 
 // Latest returns the latest batch name.
 func (s *Store) Latest(ctx context.Context) (string, error) {
-	if s.root == nil {
-		return "", ErrNoBatch
+	lock, err := s.lockPublished(ctx)
+	if err != nil {
+		return "", err
 	}
-	if s.readOnly {
-		lock, err := s.lockPublished(ctx)
-		if err != nil {
-			return "", err
-		}
-		defer lock.Close()
-		return s.readLatest(ctx)
-	}
-	if err := s.recoverInputs(ctx, false); err != nil {
-		return "", fmt.Errorf("store: recover cached inputs: %w", err)
-	}
-	return s.readLatest(ctx)
+	defer lock.Close()
+	return s.latestLocked(ctx)
 }
 
 // Previous returns the batch before batch, or "" for the first.
@@ -206,7 +198,7 @@ func (s *Store) Prune(ctx context.Context, keep int) (int, error) {
 		return 0, err
 	}
 	defer lock.Close()
-	all, latest, err := s.committedBatches(ctx, "")
+	all, latest, err := s.committedBatches(ctx, "", allBatches)
 	if err != nil {
 		return 0, err
 	}
@@ -305,7 +297,7 @@ func (s *Store) lockPublished(ctx context.Context) (io.Closer, error) {
 func (s *Store) loadBatch(ctx context.Context, batch string, sel *ledger.Selection) (*ledger.Ledger, ledger.Manifest, error) {
 	if batch == "" {
 		var err error
-		if batch, err = s.readLatest(ctx); err != nil {
+		if batch, err = s.latestLocked(ctx); err != nil {
 			return nil, ledger.Manifest{}, err
 		}
 	}
@@ -383,57 +375,79 @@ func (s *Store) readLatest(ctx context.Context) (string, error) {
 	}
 	batch := strings.TrimSpace(string(body))
 	if !batchName.MatchString(batch) {
-		return "", errors.New("store: invalid LATEST batch name")
+		return "", fmt.Errorf("%w: invalid batch name", ledger.ErrInconsistentLatest)
 	}
 	return batch, nil
 }
 
+func (s *Store) latestLocked(ctx context.Context) (string, error) {
+	_, latest, err := s.committedBatches(ctx, "", headOnly)
+	if err == nil && latest == "" {
+		return "", ErrNoBatch
+	}
+	return latest, err
+}
+
+type batchScan uint8
+
+const (
+	headOnly batchScan = iota
+	allBatches
+)
+
 // committedBatches verifies the commit record under the publication lock.
 // Only the journal's pending batch may have a manifest newer than LATEST.
 // A missing LATEST is valid only before the first successful publication.
-func (s *Store) committedBatches(ctx context.Context, pending string) ([]string, string, error) {
+func (s *Store) committedBatches(ctx context.Context, pending string, scan batchScan) ([]string, string, error) {
 	latest, err := s.latestOrEmpty(ctx)
 	if err != nil {
 		return nil, "", err
 	}
-	all, err := s.batches()
-	if err != nil {
-		return nil, "", err
-	}
-	if len(all) > 0 && all[len(all)-1] == pending && pending != latest {
-		all = all[:len(all)-1]
-	}
-	var head string
-	if len(all) > 0 {
-		head = all[len(all)-1]
-	}
-	if latest != head || pending != "" && latest > pending {
-		return nil, "", errors.New("store: inconsistent LATEST and published batches")
-	}
-	return all, latest, nil
-}
-
-func (s *Store) batches() ([]string, error) {
 	names, err := s.root.List(s.batchDir)
 	if err != nil {
-		return nil, fmt.Errorf("store: %w", err)
+		return nil, "", fmt.Errorf("store: %w", err)
 	}
+	// List is sorted. Walk backwards so a head check normally stats just
+	// one manifest, even with a long retained history.
+	var head string
 	var out []string
-	for _, n := range names {
+	for _, n := range slices.Backward(names) {
+		if err := ctx.Err(); err != nil {
+			return nil, "", fmt.Errorf("store: scan batches: %w", err)
+		}
 		if !batchName.MatchString(n) {
 			continue
 		}
 		path, err := s.root.Path(s.batchDir + "/" + n + "/manifest.json")
 		if err != nil {
-			return nil, fmt.Errorf("store: %w", err)
+			return nil, "", fmt.Errorf("store: %w", err)
 		}
-		if _, err := os.Stat(path); err == nil {
-			out = append(out, n)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("store: %w", err)
+		if info, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return nil, "", fmt.Errorf("store: %w", err)
+		} else if !info.Mode().IsRegular() {
+			return nil, "", fmt.Errorf("%w: invalid manifest in %s", ledger.ErrInconsistentLatest, n)
 		}
+		if n == pending && pending != latest {
+			continue
+		}
+		if head == "" {
+			head = n
+			if scan == headOnly {
+				break
+			}
+		}
+		out = append(out, n)
 	}
-	return out, nil
+	if latest == "" && head != "" {
+		return nil, "", ledger.ErrMissingLatest
+	}
+	if latest != head || pending != "" && latest > pending {
+		return nil, "", ledger.ErrInconsistentLatest
+	}
+	slices.Reverse(out)
+	return out, latest, nil
 }
 
 func linkOrCopy(from, to string) error {

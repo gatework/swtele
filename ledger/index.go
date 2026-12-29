@@ -39,7 +39,7 @@ type Advertisement struct {
 
 // IndexDevice describes one newly decoded device before fleet enrichment.
 func IndexDevice(d *swtele.Device) DeviceIndex {
-	e := DeviceIndex{Identity: d.Identity, Hostname: d.System.Hostname, Observed: d.Observed}
+	e := DeviceIndex{Identity: d.Identity.Clone(), Hostname: d.System.Hostname, Observed: d.Observed}
 	if d.System.ModelFrom != "neighbor" {
 		e.Model = d.System.Model
 	}
@@ -82,7 +82,7 @@ func IndexDevice(d *swtele.Device) DeviceIndex {
 
 // SelectionDevice reconstructs just the inventory and observed aliases used by Device.Matches.
 func (e DeviceIndex) SelectionDevice() *swtele.Device {
-	d := &swtele.Device{Identity: e.Identity}
+	d := &swtele.Device{Identity: e.Identity.Clone()}
 	d.System.Hostname, d.System.Model = e.Hostname, e.Model
 	if e.LearnedModel != "" {
 		d.System.Model = e.LearnedModel

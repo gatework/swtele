@@ -9,11 +9,13 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/lifecycle"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/check"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/topology"
@@ -113,4 +115,55 @@ func TestRiskUsesBatchPolicies(t *testing.T) {
 	if _, err := v.Assess(t.Context(), assess.Policy{}, nil); err == nil {
 		t.Fatal("malformed assessment policy accepted")
 	}
+}
+
+func TestRiskBackfillHonorsReceiptScope(t *testing.T) {
+	t.Parallel()
+	l := newRiskLedger(t)
+	at := time.Now().UTC().Add(-time.Hour)
+	d := cpuSwitch(at, "192.0.2.1", "edge", 98)
+	d.Collect(swtele.DimCPU, at)
+	d.Observe(swtele.DimSystem, evidence.StatusComplete)
+	d.Collect(swtele.DimSystem, at)
+	r := workflow.StoredReceipt(d, cache.SourceCollected, []evidence.Dimension{swtele.DimSystem})
+	m, err := l.store.Publish(t.Context(), "", ledger.Manifest{At: at, Receipts: []cache.Receipt{r}}, []*swtele.Device{d}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var findings []assess.Finding
+	l.run(t, ExitError, &findings, "risk", "--rule", "health.cpu", "--batch", m.Batch)
+	if len(findings) != 0 {
+		t.Error("unrequested CPU generated a finding")
+	}
+	for range 2 {
+		l.run(t, 0, &history.BackfillResult{}, "ledger", "backfill")
+		var rows []history.Risk
+		l.run(t, 0, &rows, "risk", "history", "--batch", m.Batch)
+		if len(rows) != 1 || rows[0].Coverage.Status(swtele.DimCPU) != evidence.StatusNotRequested || !rows[0].Coverage.Complete(swtele.DimSystem) || len(rows[0].Assessment.Findings) != 0 {
+			t.Fatalf("unexpected projected coverage or findings: %d rows", len(rows))
+		}
+	}
+}
+
+func TestExplicitRiskRequiresCurrentDevice(t *testing.T) {
+	t.Parallel()
+	l := newRiskLedger(t)
+	at := time.Unix(1800000000, 0)
+	a := cpuSwitch(at, "192.0.2.1", "core", 10)
+	b := cpuSwitch(at, "192.0.2.2", "edge", 98)
+	b.Observe(swtele.DimStack, evidence.StatusComplete)
+	parent := l.save(t, a, b)
+	m, err := l.store.SaveDerived(t.Context(), ledger.Manifest{Batch: parent}, at.Add(time.Hour), []*swtele.Device{a}, []evidence.Dimension{swtele.DimCPU})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range []string{"health.cpu", "stack.mad_"} {
+		var findings []assess.Finding
+		l.run(t, ExitError, &findings, "risk", "192.0.2.2", "--batch", m.Batch, "--rule", rule)
+		if len(findings) != 0 {
+			t.Errorf("%s used inherited evidence", rule)
+		}
+	}
+	var findings []assess.Finding
+	l.run(t, ExitOK, &findings, "risk", "192.0.2.1", "--batch", m.Batch, "--rule", "health.cpu")
 }

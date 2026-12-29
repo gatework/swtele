@@ -112,6 +112,26 @@ func Float(s string) swtele.Opt[float64] {
 	return decimal(s[:end])
 }
 
+// DOMValues parses a diagnostic row before the vendor commits any fields.
+// Rows contain at most five readings (or one reading and four thresholds).
+// A printed placeholder is absent, but an invalid number invalidates the row.
+func DOMValues(cells ...string) ([5]swtele.Opt[float64], bool) {
+	var row [5]swtele.Opt[float64]
+	if len(cells) == 0 || len(cells) > len(row) {
+		return row, false
+	}
+	for i, cell := range cells {
+		if Null(cell) {
+			continue
+		}
+		row[i] = Float(cell)
+		if !row[i].OK {
+			return [5]swtele.Opt[float64]{}, false
+		}
+	}
+	return row, true
+}
+
 func decimal(s string) swtele.Opt[float64] {
 	v, err := strconv.ParseFloat(s, 64)
 	if err != nil || math.IsInf(v, 0) || math.IsNaN(v) {

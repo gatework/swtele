@@ -49,7 +49,7 @@ func (s *Store) publish(ctx context.Context, expectedLatest string, m ledger.Man
 		return ledger.Manifest{}, err
 	}
 	defer lock.Close()
-	_, latest, err := s.committedBatches(ctx, "")
+	_, latest, err := s.committedBatches(ctx, "", headOnly)
 	if err != nil {
 		return ledger.Manifest{}, err
 	}
@@ -175,7 +175,12 @@ func (s *Store) writeBatchWith(ctx context.Context, b *nstore.Store, m *ledger.M
 		changed[host] = true
 	}
 	m.Devices = slices.Sorted(maps.Keys(changed))
+	// The returned manifest must retain the same evidence as the stored
+	// batch even when a caller updates its own collection receipts.
 	m.Receipts = slices.Clone(m.Receipts)
+	for i := range m.Receipts {
+		m.Receipts[i] = m.Receipts[i].Clone()
+	}
 	if m.Refreshed != nil {
 		m.Refreshed = &ledger.Refreshed{Hosts: slices.Clone(m.Devices), Retired: sortedUnique(m.Refreshed.Retired), Dims: sortedUnique(m.Refreshed.Dims), Failed: sortedUnique(m.Failed)}
 		for _, host := range m.Refreshed.Retired {

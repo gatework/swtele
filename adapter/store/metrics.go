@@ -26,58 +26,78 @@ const metricsLimit = 64 << 20
 // MetricsWindow reads the last n snapshots ending at batch. Pin LATEST and
 // hold retention until every selected snapshot has been read or migrated.
 func (s *Store) MetricsWindow(ctx context.Context, batch string, n int, hosts map[string]bool) ([]metrics.Snapshot, error) {
+	w, err := s.SelectedMetricsWindow(ctx, batch, n, ledger.Selection{Hosts: hosts})
+	return w.Snapshots, err
+}
+
+// SelectedMetricsWindow pins the end batch's addresses but evaluates selectors
+// against each sample's recorded identity. Keep excluded samples for deduplication.
+func (s *Store) SelectedMetricsWindow(ctx context.Context, batch string, n int, selection ledger.Selection) (metrics.Window, error) {
 	if n < 1 {
-		return nil, errors.New("store: batch count must be positive")
+		return metrics.Window{}, errors.New("store: batch count must be positive")
 	}
 	lock, err := s.lockPublished(ctx)
 	if err != nil {
-		return nil, err
+		return metrics.Window{}, err
 	}
 	defer lock.Close()
-	if batch == "" {
-		if batch, err = s.readLatest(ctx); err != nil {
-			return nil, err
-		}
-	}
-	names, err := s.batches()
+	names, latest, err := s.committedBatches(ctx, "", allBatches)
 	if err != nil {
-		return nil, err
+		return metrics.Window{}, err
+	}
+	if batch == "" {
+		batch = latest
 	}
 	end := slices.Index(names, batch)
 	if end < 0 {
-		return nil, fmt.Errorf("%w: %s", ErrNoBatch, batch)
+		return metrics.Window{}, fmt.Errorf("%w: %s", ErrNoBatch, batch)
 	}
-	out := make([]metrics.Snapshot, 0, min(n, end+1))
+	out := metrics.Window{Snapshots: make([]metrics.Snapshot, 0, min(n, end+1))}
+	if len(selection.Selectors) != 0 {
+		out.Excluded = make(map[string]map[string]bool)
+	}
 	for _, name := range names[max(0, end+1-n) : end+1] {
-		m, err := s.metricsForLocked(ctx, name, hosts)
+		mf, err := s.readManifest(ctx, name)
 		if err != nil {
-			return nil, err
+			return metrics.Window{}, err
 		}
-		out = append(out, m)
+		m, err := s.metricsForLocked(ctx, mf, selection.Hosts)
+		if err != nil {
+			return metrics.Window{}, err
+		}
+		out.Snapshots = append(out.Snapshots, m)
+		if len(selection.Selectors) != 0 {
+			out.Excluded[name] = excludedSamples(mf, m, selection)
+		}
 	}
 	return out, nil
 }
 
-// Metrics reads a current batch's metrics, rebuilding a missing sidecar from its ledger.
-func (s *Store) Metrics(ctx context.Context, batch string) (metrics.Snapshot, error) {
-	lock, err := s.lockPublished(ctx)
-	if err != nil {
-		return metrics.Snapshot{}, err
+func excludedSamples(mf ledger.Manifest, snap metrics.Snapshot, selection ledger.Selection) map[string]bool {
+	selected := mf.SelectedHosts(selection)
+	var excluded map[string]bool
+	for host := range snap.Devices {
+		if !selected[host] {
+			if excluded == nil {
+				excluded = make(map[string]bool)
+			}
+			excluded[host] = true
+		}
 	}
-	defer lock.Close()
-	return s.metricsLocked(ctx, batch)
+	return excluded
 }
 
-func (s *Store) metricsLocked(ctx context.Context, batch string) (metrics.Snapshot, error) {
-	mf, err := s.readManifest(ctx, batch)
-	if err != nil {
-		return metrics.Snapshot{}, err
-	}
+// Metrics reads a current batch's metrics, rebuilding a missing sidecar from its ledger.
+func (s *Store) Metrics(ctx context.Context, batch string) (metrics.Snapshot, error) {
+	return s.MetricsFor(ctx, batch, nil)
+}
+
+func (s *Store) metricsLocked(ctx context.Context, mf ledger.Manifest) (metrics.Snapshot, error) {
 	m, err := s.readMetrics(ctx, mf)
 	if !errors.Is(err, ErrNoMetrics) {
 		return m, err
 	}
-	m, err = s.rebuildMetrics(ctx, batch)
+	m, err = s.rebuildMetrics(ctx, mf.Batch)
 	if err != nil {
 		return metrics.Snapshot{}, err
 	}

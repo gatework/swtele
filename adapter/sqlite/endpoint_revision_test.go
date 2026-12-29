@@ -70,7 +70,7 @@ func TestEndpointRevisionReplaysOlderWiredEvidenceUntilRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
-	for i, batch := range []string{"expired", "old4", "old5", "current", "future"} {
+	for i, batch := range []string{"expired", "old4", "old5", "old7", "old8", "current", "future"} {
 		when := at.Add(time.Duration(i) * time.Hour)
 		m := ledger.Manifest{Batch: batch, Schema: swtele.Schema, At: when}
 		s := locate.Sighting{IP: netip.MustParseAddr("192.0.2.13"), MAC: swtele.MAC{2, 0, 0, 0, 0, 13}, ObservedAt: when, Device: batch}
@@ -78,7 +78,7 @@ func TestEndpointRevisionReplaysOlderWiredEvidenceUntilRepair(t *testing.T) {
 			t.Fatal(err)
 		}
 		if batch != "current" {
-			revision := map[string]int{"expired": 5, "old4": 4, "old5": 5, "future": locate.EndpointRevision + 1}[batch]
+			revision := map[string]int{"expired": 5, "old4": 4, "old5": 5, "old7": 7, "old8": 8, "future": locate.EndpointRevision + 1}[batch]
 			if _, err := db.ExecContext(ctx, "UPDATE hist_endpoint_revision SET revision=? WHERE batch=?", revision, batch); err != nil {
 				t.Fatal(err)
 			}
@@ -92,7 +92,7 @@ func TestEndpointRevisionReplaysOlderWiredEvidenceUntilRepair(t *testing.T) {
 	pending := func() {
 		t.Helper()
 		rows, err := h.PendingEndpoints(ctx)
-		if err != nil || len(rows) != 2 || rows[0] != "old4" || rows[1] != "old5" {
+		if err != nil || len(rows) != 4 || rows[0] != "old4" || rows[1] != "old5" || rows[2] != "old7" || rows[3] != "old8" {
 			t.Fatalf("pending %v, %v", rows, err)
 		}
 	}
@@ -104,11 +104,11 @@ func TestEndpointRevisionReplaysOlderWiredEvidenceUntilRepair(t *testing.T) {
 	}
 	n := 0
 	window, err := h.WindowAttachments(ctx, "", "", time.Time{}, time.Time{}, func(sqlite.BatchPoint) ([]locate.Sighting, error) { n++; return nil, nil })
-	if err != nil || len(window) != 3 || n != 2 {
+	if err != nil || len(window) != 3 || n != 4 {
 		t.Fatalf("read-only replay rows=%d replays=%d err=%v", len(window), n, err)
 	}
 	pending()
-	for _, batch := range []string{"expired", "old4", "old5", "current", "future"} {
+	for _, batch := range []string{"expired", "old4", "old5", "old7", "old8", "current", "future"} {
 		if err := h.RepairEndpoints(ctx, batch, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -121,7 +121,7 @@ func TestEndpointRevisionReplaysOlderWiredEvidenceUntilRepair(t *testing.T) {
 		t.Fatalf("repaired rows=%d err=%v", len(window), err)
 	}
 	var current int
-	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM hist_endpoint_revision WHERE revision=?", locate.EndpointRevision).Scan(&current); err != nil || current != 3 {
-		t.Fatalf("expected a new publication and two repaired at revision %d, got %d: %v", locate.EndpointRevision, current, err)
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM hist_endpoint_revision WHERE revision=?", locate.EndpointRevision).Scan(&current); err != nil || current != 5 {
+		t.Fatalf("expected a new publication and four repaired at revision %d, got %d: %v", locate.EndpointRevision, current, err)
 	}
 }

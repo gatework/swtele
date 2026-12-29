@@ -13,10 +13,10 @@ import (
 
 // StoredReceipt records the covered dimensions of an existing observation.
 func StoredReceipt(d *swtele.Device, source cache.Source, dims []evidence.Dimension) cache.Receipt {
-	r := cache.Receipt{Device: d.Identity, Source: source}
 	if len(dims) == 0 {
 		dims = d.Coverage.Dimensions()
 	}
+	r := cache.Receipt{Device: d.Identity.Clone(), Source: source, Dimensions: make([]cache.DimensionReceipt, 0, len(dims))}
 	for _, dim := range dims {
 		observation := observationFrom(d.Acquisition[dim], source)
 		observation.Dimension, observation.Status, observation.ObservedAt = dim, d.Coverage.Status(dim), d.Collected[dim]

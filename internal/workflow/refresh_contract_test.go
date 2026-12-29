@@ -122,8 +122,11 @@ func TestUntrustedReceiptCannotAuthorizeCheck(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			rc := cache.Receipt{Device: d.Identity, Stored: true, Source: cache.SourceCollected, Dimensions: []cache.DimensionReceipt{{Dimension: swtele.DimCPU, Status: evidence.StatusComplete, Source: cache.SourceCollected, Commands: []cache.CommandReceipt{{Command: "display cpu-usage", Source: cache.SourceCollected}}}}}
-			tc.change(&rc)
 			v := &View{Manifest: ledger.Manifest{Receipts: []cache.Receipt{rc}}}
+			if !observations(v).complete(d, swtele.DimCPU) {
+				t.Fatal("check ignored the valid receipt")
+			}
+			tc.change(&v.Manifest.Receipts[0])
 			if observations(v).complete(d, swtele.DimCPU) {
 				t.Error("check trusted a contradictory receipt")
 			}

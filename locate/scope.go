@@ -38,15 +38,20 @@ func (x *Locator) matches(r ledger.ARPRef) bool {
 }
 
 func matchesVRF(requested, observed string) bool {
-	return requested == "" || requested == observed || requested == "default" && observed == ""
+	return requested == "" || vrfKey(requested) == vrfKey(observed)
+}
+
+// Only filters treat the empty spelling as a wildcard.
+func vrfKey(vrf string) string {
+	if vrf == "default" {
+		return ""
+	}
+	return vrf
 }
 
 func arpVRF(r ledger.ARPRef) string {
-	if r.Entry.VRF == "default" {
-		return ""
-	}
 	if r.Entry.VRF != "" {
-		return r.Entry.VRF
+		return vrfKey(r.Entry.VRF)
 	}
 	if i := r.Device.Interfaces.Get(r.Entry.Interface); i != nil {
 		return i.VRF
@@ -96,7 +101,7 @@ func (x *Locator) ownedAddress(l *Location) bool {
 	case 0:
 		return false
 	case 1:
-		x.device(l, owner)
+		x.device(l, owner, owner.Interfaces.Get(l.Owners[0].Interface), owner.CollectedAt(swtele.DimAddresses))
 	default:
 		l.Confidence = Ambiguous
 		l.Notes = append(l.Notes, "多个接口或设备拥有此地址")
@@ -122,7 +127,7 @@ func (x *Locator) resolveMAC(l *Location) {
 		}
 		b := bindingOf(r)
 		l.Bindings = append(l.Bindings, b)
-		networks[domain{b.Site, b.VRF, b.VLAN}] = true
+		networks[domain{b.Site, vrfKey(b.VRF), b.VLAN}] = true
 		addrs[b.IP] = true
 		x.addGateway(l, r)
 	}
@@ -141,9 +146,13 @@ func (x *Locator) ownedMAC(l *Location) bool {
 		return false
 	}
 	if len(owners) == 1 {
-		l.Owners = []AddressOwner{{Mgmt: owners[0].Identity.Mgmt.String()}}
-		x.device(l, owners[0])
-		l.Owners[0].Interface = l.Interface
+		owner := owners[0]
+		match := x.macInterface(l, owner)
+		x.device(l, owner, match, owner.CollectedAt(swtele.DimInterfaces))
+		l.Owners = []AddressOwner{{Mgmt: owner.Identity.Mgmt.String(), Interface: l.Interface}}
+		if match != nil {
+			l.Owners[0].VRF = match.VRF
+		}
 		return true
 	}
 	l.Confidence = Ambiguous
@@ -152,6 +161,30 @@ func (x *Locator) ownedMAC(l *Location) bool {
 	}
 	l.Notes = append(l.Notes, "多台网络设备同时拥有该 MAC")
 	return true
+}
+
+// An IP inferred from ARP may be stale or proxied. It cannot identify
+// the interface owning the queried MAC, even on the same device.
+func (x *Locator) macInterface(l *Location, owner *swtele.Device) *swtele.Interface {
+	var match *swtele.Interface
+	multiple := false
+	for _, i := range owner.Interfaces.All() {
+		if !x.ownedInterface(i) {
+			continue
+		}
+		if i.MAC == l.MAC {
+			multiple = match != nil
+			match = i
+		} else if !i.MAC.IsZero() && l.IP.IsValid() && hasAddr(i, l.IP) {
+			l.IP = netip.Addr{}
+			l.Notes = append(l.Notes, "ARP 关联的 IP 属于本设备上其他 MAC 的接口，仅保留绑定记录")
+		}
+	}
+	if multiple {
+		l.Notes = append(l.Notes, "本设备多个接口使用该 MAC，无法确认唯一接口")
+		return nil
+	}
+	return match
 }
 
 func (x *Locator) macOwners(mac swtele.MAC) []*swtele.Device {
@@ -187,7 +220,7 @@ func (x *Locator) checkOwnedIP(l *Location) {
 		}
 		b := bindingOf(r)
 		l.Bindings = append(l.Bindings, b)
-		if b.VRF != owner.VRF || d.Identity.Site != "" && b.Site != "" && d.Identity.Site != b.Site || !l.MAC.IsZero() && l.MAC != b.MAC {
+		if vrfKey(b.VRF) != vrfKey(owner.VRF) || d.Identity.Site != "" && b.Site != "" && d.Identity.Site != b.Site || !l.MAC.IsZero() && l.MAC != b.MAC {
 			l.Confidence = Ambiguous
 		}
 	}

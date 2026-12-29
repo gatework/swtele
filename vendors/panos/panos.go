@@ -264,10 +264,15 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 		case blank(l.Text), clidoc.Rule(l.Text), xcvrInfo.MatchString(l.Text):
 		case xcvrRow.MatchString(l.Text):
 			m := xcvrRow.FindStringSubmatch(l.Text)
+			v, ok := clidoc.DOMValues(m[2:7]...)
+			if !ok {
+				doc.Degrade(swtele.DimOptics, clidoc.IssueValue, &l)
+				break
+			}
 			x := &swtele.Transceiver{Present: true, DOM: swtele.DOMSupported, Lanes: []swtele.Lane{{Index: 1}}}
-			x.Temp.Value, x.Voltage.Value = clidoc.Float(m[2]), clidoc.Float(m[3])
-			x.Lanes[0].Bias.Value = clidoc.Float(m[4])
-			x.Lanes[0].TxPower.Value, x.Lanes[0].RxPower.Value = mW(clidoc.Float(m[5])), mW(clidoc.Float(m[6]))
+			x.Temp.Value, x.Voltage.Value = v[0], v[1]
+			x.Lanes[0].Bias.Value = v[2]
+			x.Lanes[0].TxPower.Value, x.Lanes[0].RxPower.Value = mW(v[3]), mW(v[4])
 			x.NormalizeDOM()
 			port(st, m[1]).Optics = x
 		default:

@@ -182,7 +182,12 @@ func (t *Target) linkMeasurements(f assess.Finding, l topology.Link, a, b *swtel
 	case "link.allowed_vlans":
 		return trunksObserved(a, b)
 	case "optics.link_loss":
-		return t.confirmed(l, swtele.DimInterfaces, swtele.DimOptics) && opticalSignal(a, b)
+		if !t.confirmed(l, swtele.DimInterfaces, swtele.DimOptics) || !opticalSignal(a, b) {
+			return false
+		}
+		// Older findings did not identify the budget used for this direction.
+		budget := findingValue(f, "loss_budget")
+		return budget == "" || budget == t.lossBudget(a, b, l.B.Device)
 	case "link.mtu_mismatch":
 		return a.Kind == swtele.KindPhysical && b.Kind == swtele.KindPhysical && a.MTU.OK && b.MTU.OK
 	case "link.speed_mismatch":

@@ -28,15 +28,22 @@ func decodeTransceiver(doc *clidoc.Doc, st *state) {
 			port(st, xcvrEmpty.FindStringSubmatch(l.Text)[1]).Optics = &swtele.Transceiver{Present: false}
 		case xcvrRow.MatchString(l.Text):
 			m := xcvrRow.FindStringSubmatch(l.Text)
+			v, ok := clidoc.DOMValues(m[2:7]...)
+			if !ok {
+				doc.Degrade(swtele.DimOptics, clidoc.IssueValue, &l)
+			}
 			i := port(st, m[1])
 			if clidoc.Null(m[2]) && clidoc.Null(m[6]) {
 				i.Optics = &swtele.Transceiver{Present: false}
 				break
 			}
-			x := &swtele.Transceiver{Present: true, DOM: swtele.DOMSupported}
-			x.Temp.Value, x.Voltage.Value = clidoc.Float(m[2]), clidoc.Float(m[3])
-			x.Lanes = []swtele.Lane{{Index: 1}}
-			x.Lanes[0].Bias.Value, x.Lanes[0].TxPower.Value, x.Lanes[0].RxPower.Value = clidoc.Float(m[4]), clidoc.Float(m[5]), clidoc.Float(m[6])
+			x := &swtele.Transceiver{Present: true}
+			if ok {
+				x.DOM = swtele.DOMSupported
+				x.Temp.Value, x.Voltage.Value = v[0], v[1]
+				x.Lanes = []swtele.Lane{{Index: 1}}
+				x.Lanes[0].Bias.Value, x.Lanes[0].TxPower.Value, x.Lanes[0].RxPower.Value = v[2], v[3], v[4]
+			}
 			if f := strings.Fields(m[7]); len(f) >= 5 {
 				n := len(f)
 				x.Inventory.Date, x.Inventory.Serial, x.Inventory.PartNumber = f[n-1], f[n-2], f[n-4]

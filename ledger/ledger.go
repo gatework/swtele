@@ -38,6 +38,12 @@ var ErrNoDevice = errors.New("ledger: no such device")
 // ErrNoBatch reports a ledger without the requested batch.
 var ErrNoBatch = errors.New("ledger: no batch")
 
+// ErrInconsistentLatest reports a conflict between the publication pointer and retained batches.
+var ErrInconsistentLatest = errors.New("ledger: inconsistent LATEST and published batches")
+
+// ErrMissingLatest distinguishes a lost pointer from a store with no publications.
+var ErrMissingLatest = fmt.Errorf("%w: missing pointer", ErrInconsistentLatest)
+
 // ErrRebuildRequired identifies a ledger that predates the indexed evidence contract.
 var ErrRebuildRequired = errors.New("ledger: incompatible batch; rebuild with ledger build --snapshot ID")
 
@@ -106,8 +112,10 @@ type Manifest struct {
 	Failed []string `json:"failed,omitempty"`
 }
 
-// Ledger is the devices of one batch with their indexes. Build it with
-// New; it is immutable afterwards and safe for concurrent reads.
+// Ledger indexes one batch for concurrent reads. Constructors copy the
+// device list and borrow its observations, including their nested data.
+// Callers must treat input and returned devices as read-only while the
+// ledger or any derived view is in use.
 type Ledger struct {
 	Batch   string
 	At      time.Time

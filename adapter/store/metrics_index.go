@@ -98,17 +98,18 @@ func (s *Store) MetricsFor(ctx context.Context, batch string, hosts map[string]b
 		return metrics.Snapshot{}, err
 	}
 	defer lock.Close()
-	return s.metricsForLocked(ctx, batch, hosts)
-}
-
-func (s *Store) metricsForLocked(ctx context.Context, batch string, hosts map[string]bool) (metrics.Snapshot, error) {
-	if hosts == nil {
-		return s.metricsLocked(ctx, batch)
-	}
 	mf, err := s.readManifest(ctx, batch)
 	if err != nil {
 		return metrics.Snapshot{}, err
 	}
+	return s.metricsForLocked(ctx, mf, hosts)
+}
+
+func (s *Store) metricsForLocked(ctx context.Context, mf ledger.Manifest, hosts map[string]bool) (metrics.Snapshot, error) {
+	if hosts == nil {
+		return s.metricsLocked(ctx, mf)
+	}
+	batch := mf.Batch
 	path := s.batchDir + "/" + batch + "/"
 	b, err := s.root.Read(ctx, path+"metrics-index.json", manifestLimit)
 	if err == nil {

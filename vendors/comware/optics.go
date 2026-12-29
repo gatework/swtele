@@ -51,14 +51,16 @@ func decodeDiagnosis(doc *clidoc.Doc, st *state) {
 			case powerCols.MatchString(text):
 			case section == "current diagnostic parameters":
 				if !currentRow(x, mode, text) {
-					continue
+					doc.Degrade(swtele.DimOptics, clidoc.IssueValue, &l)
 				}
 			case strings.Contains(section, "thresholds"):
 				m := thRow.FindStringSubmatch(text)
 				if m == nil {
 					continue
 				}
-				thresholdRow(x, section, m[1] == "High", strings.Fields(m[2]))
+				if !thresholdRow(x, section, m[1] == "High", strings.Fields(m[2])) {
+					doc.Degrade(swtele.DimOptics, clidoc.IssueValue, &l)
+				}
 			default:
 				continue
 			}
@@ -81,20 +83,24 @@ func optics(i *swtele.Interface) *swtele.Transceiver {
 // currentRow reads one row of current values.
 func currentRow(x *swtele.Transceiver, mode, text string) bool {
 	f := strings.Fields(text)
+	v, ok := clidoc.DOMValues(f...)
+	if !ok {
+		return false
+	}
 	switch {
 	case mode == "single" && len(f) == 5:
-		x.Temp.Value, x.Voltage.Value = clidoc.Float(f[0]), clidoc.Float(f[1])
+		x.Temp.Value, x.Voltage.Value = v[0], v[1]
 		l := x.EnsureLane(1)
-		l.Bias.Value, l.RxPower.Value, l.TxPower.Value = clidoc.Float(f[2]), clidoc.Float(f[3]), clidoc.Float(f[4])
+		l.Bias.Value, l.RxPower.Value, l.TxPower.Value = v[2], v[3], v[4]
 	case mode == "module" && len(f) == 2:
-		x.Temp.Value, x.Voltage.Value = clidoc.Float(f[0]), clidoc.Float(f[1])
+		x.Temp.Value, x.Voltage.Value = v[0], v[1]
 	case mode == "lane" && len(f) == 4:
 		n := clidoc.Int(f[0])
 		if !n.OK || n.V < 1 || n.V > 16 {
 			return false
 		}
 		l := x.EnsureLane(n.V)
-		l.Bias.Value, l.RxPower.Value, l.TxPower.Value = clidoc.Float(f[1]), clidoc.Float(f[2]), clidoc.Float(f[3])
+		l.Bias.Value, l.RxPower.Value, l.TxPower.Value = v[1], v[2], v[3]
 	default:
 		return false
 	}
@@ -104,9 +110,10 @@ func currentRow(x *swtele.Transceiver, mode, text string) bool {
 // thresholdRow applies one High/Low row (Temp, Voltage, Bias, RX, TX) to
 // every lane. Alarm thresholds fill the alarm limits, warning ones the
 // warning limits; user-set power thresholds override the RX/TX alarms.
-func thresholdRow(x *swtele.Transceiver, section string, high bool, f []string) {
-	if len(f) < 2 {
-		return
+func thresholdRow(x *swtele.Transceiver, section string, high bool, f []string) bool {
+	v, ok := clidoc.DOMValues(f...)
+	if !ok {
+		return false
 	}
 	set := func(r *swtele.Reading, v swtele.Opt[float64]) {
 		switch {
@@ -122,27 +129,33 @@ func thresholdRow(x *swtele.Transceiver, section string, high bool, f []string) 
 	}
 	if strings.HasPrefix(section, "user-set") {
 		// "High/Low <rx> <tx>" power-only thresholds
-		if len(f) == 2 {
-			for n := range x.Lanes {
-				set(&x.Lanes[n].RxPower, clidoc.Float(f[0]))
-				set(&x.Lanes[n].TxPower, clidoc.Float(f[1]))
+		if len(f) != 2 {
+			return false
+		}
+		for n := range x.Lanes {
+			if v[0].OK {
+				set(&x.Lanes[n].RxPower, v[0])
+			}
+			if v[1].OK {
+				set(&x.Lanes[n].TxPower, v[1])
 			}
 		}
-		return
+		return true
 	}
 	if len(f) != 5 {
-		return
+		return false
 	}
-	set(&x.Temp, clidoc.Float(f[0]))
-	set(&x.Voltage, clidoc.Float(f[1]))
+	set(&x.Temp, v[0])
+	set(&x.Voltage, v[1])
 	if len(x.Lanes) == 0 {
 		x.EnsureLane(1)
 	}
 	for n := range x.Lanes {
-		set(&x.Lanes[n].Bias, clidoc.Float(f[2]))
-		set(&x.Lanes[n].RxPower, clidoc.Float(f[3]))
-		set(&x.Lanes[n].TxPower, clidoc.Float(f[4]))
+		set(&x.Lanes[n].Bias, v[2])
+		set(&x.Lanes[n].RxPower, v[3])
+		set(&x.Lanes[n].TxPower, v[4])
 	}
+	return true
 }
 
 func decodeManuinfo(doc *clidoc.Doc, st *state) {

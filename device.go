@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -86,9 +87,9 @@ type Device struct {
 	Issues []evidence.Issue `json:"issues,omitempty"`
 }
 
-// New returns an empty device for identity, observed at at.
+// New starts an observation with an independent copy of the inventory identity.
 func New(identity device.Device, at time.Time) *Device {
-	return &Device{Identity: identity, Observed: at.UTC()}
+	return &Device{Identity: identity.Clone(), Observed: at.UTC()}
 }
 
 // Name returns the best display name: the inventory name, else the
@@ -229,6 +230,7 @@ func (d *Device) ObserveAcquisition(observation cache.DimensionReceipt) evidence
 	if d.Acquisition == nil {
 		d.Acquisition = make(map[evidence.Dimension]cache.DimensionReceipt)
 	}
+	observation.Commands = slices.Clone(observation.Commands)
 	d.Acquisition[dim] = observation
 	status := evidence.Worse(d.Coverage.Status(dim), observation.Status)
 	if status != d.Coverage.Status(dim) {

@@ -13,6 +13,7 @@ import (
 
 	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/store"
 	"github.com/gatework/swtele/internal/cli"
@@ -35,8 +36,10 @@ func BenchmarkSingleDeviceTrend(b *testing.B) {
 		var devs []*swtele.Device
 		for n := range hosts {
 			d := swtele.New(device.Device{Mgmt: netip.AddrFrom4([4]byte{192, 0, 2, byte(n + 1)}), Name: fmt.Sprintf("leaf-%03d", n+1)}, at)
+			d.Observe(swtele.DimCPU, evidence.StatusComplete)
 			d.Collect(swtele.DimCPU, at)
 			d.System.CPU = []swtele.CPULoad{{Now: swtele.Some(float64(n%30 + round))}}
+			d.Observe(swtele.DimCounters, evidence.StatusComplete)
 			d.Collect(swtele.DimCounters, at)
 			for p := range ports {
 				i := d.Interfaces.Ensure(fmt.Sprintf("GE1/0/%d", p+1))

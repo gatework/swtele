@@ -122,6 +122,7 @@ type DeviceAssessment struct {
 	*check.Target
 	Assessment assess.Assessment
 	Lifecycle  lifecycle.Status
+	coverage   evidence.Coverage
 }
 
 // Assess runs the risk catalog under policy over every device matching
@@ -147,28 +148,30 @@ func (v *View) AssessWith(ctx context.Context, policy assess.Policy, keep func(*
 	previous := observations(v.previous)
 	var out []DeviceAssessment
 	for _, d := range v.Ledger.Devices() {
-		if keep != nil && !keep(d) || current.unavailable[d.Identity.Mgmt.String()] {
+		if keep != nil && !keep(d) {
 			continue
 		}
 		t := &check.Target{Ledger: v.Ledger, Graph: v.Graph, Device: d, Selected: keep, Observed: current.complete, MaxSkew: v.Manifest.ObservationSkew}
-		if v.Prev != nil && !previous.unavailable[d.Identity.Mgmt.String()] {
-			prior := v.Prev.ByMgmt(d.Identity.Mgmt)
-			if prior.SameObservation(d.Identity) {
-				t.Prev = prior
-			}
-			if t.Prev != nil && previous.receipts[d.Identity.Mgmt] != nil {
-				p := *t.Prev
-				p.Coverage = previous.coverage(&p)
+		// Keep a skipped outcome for explicitly selected but unobserved
+		// devices. Neither the baseline nor lifecycle policy can supply facts.
+		available := current.available(d)
+		if available && v.Prev != nil {
+			if prior := v.Prev.ByMgmt(d.Identity.Mgmt); prior.SameObservation(d.Identity) && previous.available(prior) {
+				p := *prior
+				p.Coverage = previous.coverage(prior)
 				t.Prev = &p
 			}
 		}
-		a, err := eng.Run(ctx, t, check.Coverage(current.coverage(d)))
+		coverage := current.coverage(d)
+		a, err := eng.Run(ctx, t, check.Coverage(coverage))
 		if err != nil {
 			return nil, fmt.Errorf("workflow: assess %s: %w", d.Name(), err)
 		}
-		da := DeviceAssessment{Target: t, Assessment: a}
-		if opts.Lifecycle != nil {
-			verdict := v.verdict(*opts.Lifecycle, d)
+		da := DeviceAssessment{Target: t, Assessment: a, coverage: coverage}
+		if available && opts.Lifecycle != nil && coverage.Status(swtele.DimVersion) != evidence.StatusNotRequested {
+			observed := *d
+			observed.Coverage = coverage
+			verdict := v.verdict(*opts.Lifecycle, &observed)
 			da.Lifecycle = verdict.Status
 			if !verdict.Compliant() {
 				f := lifecycleFinding(verdict)

@@ -82,12 +82,25 @@ func (t *Tracer) pathContemporaneous(r *Result) bool {
 func (t *Tracer) endpointWindow(win sampleWindow, end locate.Location) (sampleWindow, bool) {
 	if end.Confidence == locate.Device && len(end.Owners) == 1 {
 		d := t.l.Device(end.Owners[0].Mgmt)
-		at := d.CollectedAt(swtele.DimAddresses)
-		if at.IsZero() {
+		// ARP can associate an IP with a MAC query. Use the original
+		// query to identify the source of the ownership observation.
+		dim := swtele.DimAddresses
+		if _, err := swtele.ParseMAC(end.Query); err == nil {
+			dim = swtele.DimInterfaces
+		}
+		skew := t.x.ObservationSkew()
+		win, ok := win.Add(d.CollectedAt(dim), skew)
+		if !ok || len(end.Access) == 0 {
+			return win, ok
+		}
+		// A device attachment is outside the walked hops, including
+		// when both devices attach to the same switch.
+		win, ok = win.Add(d.CollectedAt(swtele.DimNeighbors), skew)
+		if !ok {
 			return win, false
 		}
-		win = win.With(at)
-		return win, true
+		peer := t.l.Device(end.Access[0].Mgmt)
+		return win.Add(peer.CollectedAt(swtele.DimNeighbors), skew)
 	}
 	for _, p := range end.Access {
 		if p.ObservedAt.IsZero() || p.RoleObservedAt.IsZero() {

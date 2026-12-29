@@ -1,29 +1,29 @@
-Go 1.27.4, Darwin arm64, Apple M5, 2026-12-02
+Go 1.27.5, Darwin arm64, Apple M5, 2026-12-29, GOMAXPROCS=2
 
-$ go test -run '^$' -bench '^BenchmarkSingleDeviceTrend$' -benchtime=5x -count=3 -benchmem ./internal/cli
+$ go test -run '^$' -bench '^BenchmarkSingleDeviceTrend$' -benchmem -benchtime=5x -count=3 ./internal/cli
 goos: darwin
 goarch: arm64
 pkg: github.com/gatework/swtele/internal/cli
 cpu: Apple M5
-BenchmarkSingleDeviceTrend/indexed-10         	       5	   7134817 ns/op	 2273584 B/op	   12219 allocs/op
-BenchmarkSingleDeviceTrend/indexed-10         	       5	  34835142 ns/op	 2277542 B/op	   12237 allocs/op
-BenchmarkSingleDeviceTrend/indexed-10         	       5	  11150000 ns/op	 2271408 B/op	   12193 allocs/op
-BenchmarkSingleDeviceTrend/unindexed-compact-10         	       5	  66726575 ns/op	 6309624 B/op	   36766 allocs/op
-BenchmarkSingleDeviceTrend/unindexed-compact-10         	       5	  80222892 ns/op	 6312313 B/op	   36778 allocs/op
-BenchmarkSingleDeviceTrend/unindexed-compact-10         	       5	  54711275 ns/op	 6313636 B/op	   36778 allocs/op
-BenchmarkSingleDeviceTrend/legacy-indented-10           	       5	  74447717 ns/op	 7835742 B/op	   36782 allocs/op
-BenchmarkSingleDeviceTrend/legacy-indented-10           	       5	  42370675 ns/op	 7841624 B/op	   36798 allocs/op
-BenchmarkSingleDeviceTrend/legacy-indented-10           	       5	  42561892 ns/op	 7840352 B/op	   36797 allocs/op
+BenchmarkSingleDeviceTrend/indexed-2         	       5	   6033183 ns/op	 2899827 B/op	   14547 allocs/op
+BenchmarkSingleDeviceTrend/indexed-2         	       5	   6289433 ns/op	 2894033 B/op	   14502 allocs/op
+BenchmarkSingleDeviceTrend/indexed-2         	       5	   4986475 ns/op	 2895064 B/op	   14517 allocs/op
+BenchmarkSingleDeviceTrend/unindexed-compact-2         	       5	  72933958 ns/op	 7380267 B/op	   44214 allocs/op
+BenchmarkSingleDeviceTrend/unindexed-compact-2         	       5	  60127800 ns/op	 7388516 B/op	   44299 allocs/op
+BenchmarkSingleDeviceTrend/unindexed-compact-2         	       5	  51210225 ns/op	 7381484 B/op	   44250 allocs/op
+BenchmarkSingleDeviceTrend/legacy-indented-2           	       5	  72719358 ns/op	 8929520 B/op	   44223 allocs/op
+BenchmarkSingleDeviceTrend/legacy-indented-2           	       5	  55136033 ns/op	 8928304 B/op	   44238 allocs/op
+BenchmarkSingleDeviceTrend/legacy-indented-2           	       5	  67111850 ns/op	 8936841 B/op	   44289 allocs/op
 PASS
-ok  	github.com/gatework/swtele/internal/cli	33.702s
+ok  	github.com/gatework/swtele/internal/cli	9.598s
 
 $ python3 qa/trend_reads.py
 goos: darwin
 goarch: arm64
 pkg: github.com/gatework/swtele/internal/cli
 cpu: Apple M5
-BenchmarkSingleDeviceTrend/indexed-10         	       1	   6325792 ns/op	        11.00 data-files/op	    126471 read-B/op	 2283248 B/op	   12309 allocs/op
-BenchmarkSingleDeviceTrend/unindexed-compact-10         	       1	  16627875 ns/op	         8.000 data-files/op	    330128 read-B/op	 6302984 B/op	   36758 allocs/op
-BenchmarkSingleDeviceTrend/legacy-indented-10           	       1	  21527625 ns/op	         8.000 data-files/op	    645452 read-B/op	 7848496 B/op	   36825 allocs/op
+BenchmarkSingleDeviceTrend/indexed-2         	       1	   3297458 ns/op	        11.00 data-files/op	    166864 read-B/op	 2900864 B/op	   14555 allocs/op
+BenchmarkSingleDeviceTrend/unindexed-compact-2         	       1	  16919000 ns/op	         8.000 data-files/op	    427713 read-B/op	 7376520 B/op	   44151 allocs/op
+BenchmarkSingleDeviceTrend/legacy-indented-2           	       1	  16942459 ns/op	         8.000 data-files/op	    762621 read-B/op	 8935144 B/op	   44248 allocs/op
 PASS
-ok  	github.com/gatework/swtele/internal/cli	16.946s
+ok  	github.com/gatework/swtele/internal/cli	31.860s

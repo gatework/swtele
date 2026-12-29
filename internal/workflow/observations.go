@@ -1,19 +1,16 @@
 package workflow
 
 import (
-	"net/netip"
-
-	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 )
 
-// An inherited device may still have a complete model after this round failed.
+// A transient view may have no manifest. Its decoder coverage is already
+// limited to the live response. Published views carry an acquisition scope.
 type batchObservations struct {
-	unavailable map[string]bool
-	receipts    map[netip.Addr]*cache.Receipt
+	round *ledger.Round
 }
 
 func observations(v *View) batchObservations {
@@ -21,45 +18,49 @@ func observations(v *View) batchObservations {
 		return batchObservations{}
 	}
 	m := v.Manifest
-	o := batchObservations{unavailable: make(map[string]bool), receipts: receiptIndex(m.Receipts)}
-	for _, h := range m.Failed {
-		o.unavailable[h] = true
-	}
-	if m.Refreshed != nil {
-		for _, h := range m.Refreshed.Failed {
-			o.unavailable[h] = true
+	if m.Refreshed == nil && m.SourceHosts == nil && m.Devices == nil {
+		if len(m.Receipts)+len(m.Failed)+len(m.Unsupported) == 0 {
+			return batchObservations{}
+		}
+		if v.Ledger != nil {
+			for _, d := range v.Ledger.Devices() {
+				m.Devices = append(m.Devices, d.Identity.Mgmt.String())
+			}
+		} else {
+			for _, rc := range m.Receipts {
+				m.Devices = append(m.Devices, rc.Device.Mgmt.String())
+			}
 		}
 	}
-	for _, rc := range m.Receipts {
-		if ledger.IdentityConflict(rc) || rc.Source == cache.SourceUnavailable {
-			o.unavailable[rc.Device.Mgmt.String()] = true
-		}
-	}
-	return o
+	round := m.Round()
+	return batchObservations{round: &round}
 }
 
+func (o batchObservations) available(d *swtele.Device) bool {
+	return d != nil && (o.round == nil || o.round.HostGap(d.Identity.Mgmt.String()) == "")
+}
+
+// Preserve the stored model. Only the coverage used to run rules and record
+// this round's assessment is restricted to the sampled dimensions.
 func (o batchObservations) coverage(d *swtele.Device) evidence.Coverage {
-	c := d.Coverage
-	if rc := o.receipts[d.Identity.Mgmt]; rc != nil {
-		if !receiptMatches(rc, d) {
-			return evidence.Coverage{}
-		}
-		for _, dim := range rc.Dimensions {
-			status := ledger.DimensionStatus(dim)
-			if status == evidence.StatusNotRequested {
-				c = c.With(dim.Dimension, evidence.StatusNotRequested)
-				continue
-			}
-			old := c.Status(dim.Dimension)
-			if merged := evidence.Worse(old, status); merged != old {
-				c = c.With(dim.Dimension, merged)
-			}
-		}
+	if o.round == nil {
+		return d.Coverage
 	}
-	return c
+	return o.round.Coverage(d)
 }
 
-// complete also consults this batch's receipt when checking another device on a link.
+// Check peer evidence without copying a device or changing its graph identity.
 func (o batchObservations) complete(d *swtele.Device, dims ...evidence.Dimension) bool {
-	return !o.unavailable[d.Identity.Mgmt.String()] && o.coverage(d).Complete(dims...)
+	if !o.available(d) {
+		return false
+	}
+	if o.round == nil {
+		return d.Coverage.Complete(dims...)
+	}
+	for _, dim := range dims {
+		if !o.round.Status(d, dim).Complete() {
+			return false
+		}
+	}
+	return true
 }

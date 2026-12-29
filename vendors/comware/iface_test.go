@@ -2,9 +2,11 @@ package comware_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/comware"
@@ -78,5 +80,47 @@ Port link-type: Hybrid
 	}
 	if p := switching("GE1/0/7"); p.Allowed == nil || p.Allowed.Compact() != "10-12" || p.Untagged != nil {
 		t.Errorf("tagged VLANs only = %+v", p)
+	}
+}
+
+func TestCounterClearUsesInterfaceClock(t *testing.T) {
+	t.Parallel()
+	const marker = "Last clearing of counters: 23:59:55 Thu 01/01/2026\n"
+	const clock = "Current system time:2026-01-02 00:00:05 beijing+08:00:00\n"
+	for _, tc := range []struct {
+		name, body string
+		age        swtele.Opt[time.Duration]
+		never      bool
+		loc        *time.Location
+	}{
+		{name: "absolute", body: marker + clock, age: swtele.Some(10 * time.Second)},
+		{name: "zero", body: clock + "Last clearing of counters: 00:00:05 Fri 01/02/2026\n", age: swtele.Some(time.Duration(0))},
+		{name: "configured zone", body: marker + "Current system time:2026-01-02 00:00:05 UTC\n", loc: time.UTC, age: swtele.Some(10 * time.Second)},
+		{name: "zone conflict", body: marker + "Current system time:2026-01-02 00:00:05 UTC\n"},
+		{name: "relative", body: "Last clearing of counters: 00:03:00\n", age: swtele.Some(3 * time.Minute)},
+		{name: "never", body: "Last clearing of counters: Never\n", never: true},
+		{name: "missing", body: marker + "GigabitEthernet1/0/2\n" + clock},
+		{name: "future", body: clock + "Last clearing of counters: 00:00:06 Fri 01/02/2026\n"},
+		{name: "weekday", body: clock + "Last clearing of counters: 23:59:55 Fri 01/01/2026\n"},
+		{name: "invalid", body: marker + "Current system time:unavailable\n"},
+		{name: "duplicate clock", body: marker + clock + clock},
+		{name: "duplicate clear", body: marker + marker + clock},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := capture.Capture{Outputs: []capture.Output{out("display interface", "GigabitEthernet1/0/1\nCurrent state: UP\n"+tc.body)}}
+			d, err := comware.Decode(t.Context(), device.Device{}, c, comware.Options{Location: tc.loc})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := evidence.StatusPartial
+			if tc.never || tc.age.OK {
+				want = evidence.StatusComplete
+			}
+			got := d.Interfaces.Get("GE1/0/1").Counters
+			if !d.Coverage.Complete(swtele.DimInterfaces) || d.Coverage.Status(swtele.DimCounters) != want || got.SinceClear != tc.age || got.NeverCleared != tc.never {
+				t.Fatalf("coverage=%v since=%v never=%v", d.Coverage, got.SinceClear, got.NeverCleared)
+			}
+		})
 	}
 }
