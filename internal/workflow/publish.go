@@ -148,7 +148,9 @@ func (pub *collectionBatch) consume(ctx context.Context, fresh capture.Capture, 
 		if old != nil {
 			identity = &swtele.Device{Identity: old.Identity}
 		}
-		if native.Backup != nil {
+		// A runtime-only round must be replayable without a previous
+		// configuration backup or an external configuration directory.
+		if native.NotRequested || native.Backup != nil {
 			inputConfig = nil
 		}
 	}
@@ -156,7 +158,7 @@ func (pub *collectionBatch) consume(ctx context.Context, fresh capture.Capture, 
 	if r.err == nil && !admitsCapture(rc, r.dev) {
 		r.err = ErrNoCaptures
 	}
-	if native != nil && r.err == nil {
+	if native != nil && !native.NotRequested && r.err == nil {
 		r.partial = pub.app.applyNativeBackup(ctx, r.dev, *native, load) || r.partial
 	}
 	if r.err == nil && !observed(r.dev, nil) {

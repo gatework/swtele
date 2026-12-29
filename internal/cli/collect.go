@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	nboot "github.com/gatework/netops/v2/bootstrap"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/collection"
 	"github.com/gatework/netops/v2/device"
@@ -147,6 +148,22 @@ func checkRefreshScope(selection device.Selector, targets, inventory int) error 
 	return nil
 }
 
+// Announce the resolved device limit once. The progress line counts workers
+// from dispatch through snapshot persistence, including local waits.
+func (a *app) foregroundLimits(cmd *cobra.Command, workers int) error {
+	ctx, err := a.env.CollectionLimits(cmd.Context(), workers)
+	if err != nil {
+		return err
+	}
+	cmd.SetContext(ctx)
+	if a.quiet || a.json {
+		return nil
+	}
+	out := ncli.CheckedWriter(cmd.ErrOrStderr())
+	fmt.Fprintf(out, "本机采集并发上限 %d 台。进行中含排队、执行命令和写缓存，整台处理结束后计入完成数。\n", workers)
+	return out.Err()
+}
+
 func (a *app) collectCmd() *cobra.Command {
 	var configs string
 	var maxAge time.Duration
@@ -166,17 +183,24 @@ func (a *app) collectCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			dims, err := requestedDimensions(cmd)
+			kind, dims, err := collectionScope(cmd, configs, maxAge)
 			if err != nil {
 				return err
 			}
-			if len(dims) > 0 && configs != "" {
-				return invalid("--dimension 只采集运行态，不能同时指定 --configs")
-			}
-			nativeOnly = nativeOnly || len(dims) > 0
-			r, err := a.openResources(cmd.Context(), bootstrap.Settings{Query: true, ReadOnly: dryRun, NativeOnly: nativeOnly})
+			r, err := a.openResources(cmd.Context(), bootstrap.Settings{Query: true, ReadOnly: dryRun, NativeOnly: nativeOnly, Kind: kind})
 			if err != nil {
 				return err
+			}
+			auto := !scoped && !cmd.Flags().Changed("max-age") && configs == "" && operator.DeviceAuthorization(cmd.Context()) == nil
+			if auto {
+				maxAge = automaticCollectionAge(r.Environment, kind, len(dims) > 0)
+			}
+			if !dryRun {
+				finish, err := a.beginCollection(cmd, r, scoped, maxAge > 0 || auto && r.Environment.AutomaticAge(true, false) > 0)
+				if err != nil {
+					return err
+				}
+				defer finish()
 			}
 			if len(dims) > 0 {
 				return a.collectDimensions(cmd, r, sel, dims, maxAge, dryRun, scoped)
@@ -184,14 +208,52 @@ func (a *app) collectCmd() *cobra.Command {
 			return a.collectDefault(cmd, r, sel, configs, maxAge, dryRun, scoped)
 		},
 	}
+	ncli.KindFlag(cmd)
 	cmd.Flags().Bool("all", false, "明确选择清单中的所有设备，仍可用 --exclude 排除设备")
 	cmd.Flags().StringArray("dimension", nil, "只采集指定运行维度及依赖，可重复，例如 cpu、memory、optics")
+	setDimensionChoices(cmd)
 	cmd.Flags().BoolVar(&nativeOnly, "native-only", false, "只采集本模块设备，跳过 Fabric 和 Wireless 外部来源")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "预览设备、配置命令及外部来源范围")
 	ncli.SetPreviewSchema(cmd, "swtele.collect.preview.v1")
 	ncli.CollectionFlags(cmd.Flags(), nil, &maxAge)
 	cmd.Flags().StringVar(&configs, "configs", "", flagConfigs)
 	return cmd
+}
+
+func collectionScope(cmd *cobra.Command, configs string, maxAge time.Duration) (string, []evidence.Dimension, error) {
+	kind, err := ncli.CollectionKind(cmd)
+	if err != nil {
+		return "", nil, err
+	}
+	if (kind == "running-config" || kind == "runtime") && (configs != "" || maxAge > 0) {
+		return "", nil, invalid("指定采集范围时不能混入外部配置或复用其他范围的快照")
+	}
+	dims, err := requestedDimensions(cmd)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(dims) > 0 {
+		if configs != "" {
+			return "", nil, invalid("--dimension 只采集运行态，不能同时指定 --configs")
+		}
+		kind = "runtime"
+	}
+	return kind, dims, nil
+}
+
+func (a *app) beginCollection(cmd *cobra.Command, r *bootstrap.Resources, scoped, automatic bool) (func(), error) {
+	ctx, finish, err := nboot.BeginRefresh(cmd.Context(), r.Environment, "swtele", r.Config.Parallel, automatic)
+	if err != nil {
+		return nil, err
+	}
+	cmd.SetContext(ctx)
+	if a.env.CollectionLimits != nil && !scoped {
+		if err = a.foregroundLimits(cmd, r.Config.Parallel); err != nil {
+			finish()
+			return nil, err
+		}
+	}
+	return finish, nil
 }
 
 func (a *app) collectDefault(cmd *cobra.Command, r *bootstrap.Resources, sel selection, configs string, maxAge time.Duration, dryRun, scoped bool) error {
@@ -207,7 +269,7 @@ func (a *app) collectDefault(cmd *cobra.Command, r *bootstrap.Resources, sel sel
 		if err != nil {
 			return err
 		}
-		return a.showCollectionPlan(plan)
+		return a.describeCollection(r, plan)
 	}
 	selectors, err := r.CollectionSelector(cmd.Context(), sel.positional, sel.flags)
 	if err != nil {
@@ -228,7 +290,7 @@ func (a *app) runCollection(cmd *cobra.Command, r *bootstrap.Resources, selector
 	if err != nil && ir.Manifest.Batch == "" && len(cr.Receipts) == 0 && errors.Is(err, ncli.ErrUsage) {
 		return errors.Join(err, finish(""))
 	}
-	return errors.Join(collectionDiagnostic(err), finish(ir.Manifest.Batch), a.writeCollection(cr, ir, r))
+	return errors.Join(collectionDiagnostic(err), finish(ir.Manifest.Batch), a.writeCollection(cmd.Context(), cr, ir, r))
 }
 
 func (a *app) useRecentCollection(cmd *cobra.Command, r *bootstrap.Resources, sel device.Selector, age time.Duration) (bool, error) {
@@ -243,7 +305,7 @@ func (a *app) useRecentCollection(cmd *cobra.Command, r *bootstrap.Resources, se
 	summary := a.collectionReadiness(v, r, sel)
 	sources := selectedSources(v.Manifest.CollectionSources, observedMembers(v.Ledger, v.Manifest, sel), sel)
 	if a.json {
-		return true, a.writeQuery(map[string]any{"path": r.Data, "batch": batch, "ledger_batch": batch, "collection_id": v.Manifest.CollectionID, "projection_status": "reused", "reused": true, "readiness": summary, "sources": sources})
+		return true, a.writeQuery(map[string]any{"kind": r.CollectionKind(), "path": r.Data, "batch": batch, "ledger_batch": batch, "collection_id": v.Manifest.CollectionID, "projection_status": "reused", "reused": true, "readiness": summary, "sources": sources})
 	}
 	if !a.quiet {
 		fmt.Fprintf(a.out(), "复用批次 %s\n", term.SingleLine(batch))
@@ -254,10 +316,19 @@ func (a *app) useRecentCollection(cmd *cobra.Command, r *bootstrap.Resources, se
 	return true, err
 }
 
-func (a *app) writeCollection(cr workflow.CollectResult, ir workflow.ImportResult, r *bootstrap.Resources) error {
+func (a *app) writeCollection(ctx context.Context, cr workflow.CollectResult, ir workflow.ImportResult, r *bootstrap.Resources) error {
 	summary := a.collectionReadiness(cr.View, r, device.Selector{})
 	if a.json {
-		if writeErr := a.invocation.WriteResult(map[string]any{"collection_id": cr.CollectionID, "ledger_batch": ir.Manifest.Batch, "projection_status": cr.ProjectionStatus, "collect": cr, "import": ir, "readiness": summary, "sources": ir.Manifest.CollectionSources}, nil); writeErr != nil {
+		policy, err := r.Environment.ResolveCollection("swtele", a.parallel)
+		if err != nil {
+			return err
+		}
+		policy.Limit(r.Config.Parallel, "caller")
+		policy.Limit(cr.Devices, "targets")
+		policy.Observe(ctx)
+		complete := max(0, cr.Collected-len(cr.Partial))
+		counts := map[string]int{"selected": cr.Devices, "complete": complete, "partial": len(cr.Partial), "failed": len(cr.Failed), "unsupported": len(cr.Unsupported)}
+		if writeErr := a.invocation.WriteResult(map[string]any{"kind": r.CollectionKind(), "counts": counts, "concurrency": policy, "collection_id": cr.CollectionID, "ledger_batch": ir.Manifest.Batch, "projection_status": cr.ProjectionStatus, "collect": cr, "import": ir, "readiness": summary, "sources": ir.Manifest.CollectionSources}, nil); writeErr != nil {
 			return writeErr
 		}
 	} else if cr.Devices > 0 {
@@ -277,6 +348,20 @@ func (a *app) writeCollection(cr workflow.CollectResult, ir workflow.ImportResul
 		}
 	}
 	return errors.Join(partialCollection(cr), sourceGaps(ir.Manifest.CollectionSources))
+}
+
+func (a *app) describeCollection(r *bootstrap.Resources, plan bootstrap.CollectionPlan) error {
+	if r.Environment != nil && r.Environment.Paths.Dir != "" {
+		policy, err := r.Environment.ResolveCollection("swtele", a.parallel)
+		if err != nil {
+			return err
+		}
+		policy.Limit(r.Config.Parallel, "caller")
+		policy.Limit(len(plan.Devices), "targets")
+		plan.Concurrency = &policy
+	}
+	plan.Kind = r.CollectionKind()
+	return a.showCollectionPlan(plan)
 }
 
 func (a *app) showCollectionPlan(p bootstrap.CollectionPlan) error {
@@ -362,13 +447,13 @@ func (a *app) collectDimensions(cmd *cobra.Command, r *bootstrap.Resources, sel 
 	}
 	plan, targets, err := r.DimensionPlan(ctx, base, dims, age, sel.positional, sel.flags)
 	if dry && errors.Is(err, bootstrap.ErrNoTargets) && ctx.Err() == nil {
-		return a.showCollectionPlan(plan)
+		return a.describeCollection(r, plan)
 	}
 	if err != nil {
 		return err
 	}
 	if dry {
-		return a.showCollectionPlan(plan)
+		return a.describeCollection(r, plan)
 	}
 	if scoped {
 		if err := checkRefreshScope(sel.flags, len(targets), r.Inventory.Len()); err != nil {
@@ -380,13 +465,13 @@ func (a *app) collectDimensions(cmd *cobra.Command, r *bootstrap.Resources, sel 
 	if res.ProjectionStatus == "reused" {
 		err = errors.Join(err, partialCollection(dimensionResult(len(targets), res, v)))
 		if a.json {
-			return errors.Join(err, finish(""), a.writeQuery(map[string]any{"reused": true, "dimensions": dims, "collection_id": res.CollectionID, "ledger_batch": base.Manifest.Batch, "projection_status": "reused", "receipts": res.Receipts}))
+			return errors.Join(err, finish(""), a.writeQuery(map[string]any{"kind": r.CollectionKind(), "reused": true, "dimensions": dims, "collection_id": res.CollectionID, "ledger_batch": base.Manifest.Batch, "projection_status": "reused", "receipts": res.Receipts}))
 		}
 		a.refreshNote(res, true, false)
 		return errors.Join(err, finish(""))
 	}
 	cr := dimensionResult(len(targets), res, v)
-	return errors.Join(collectionDiagnostic(err), finish(res.Batch), a.writeCollection(cr, res.Import, r))
+	return errors.Join(collectionDiagnostic(err), finish(res.Batch), a.writeCollection(ctx, cr, res.Import, r))
 }
 
 func dimensionResult(total int, res workflow.RefreshResult, v *workflow.View) workflow.CollectResult {
@@ -398,6 +483,7 @@ func dimensionResult(total int, res workflow.RefreshResult, v *workflow.View) wo
 }
 
 func (a *app) refreshAndPublish(ctx context.Context, r *bootstrap.Resources, app *workflow.App, base *workflow.View, req workflow.RefreshRequest) (workflow.RefreshResult, *workflow.View, error) {
+	req.MaxAge = r.ReuseAge(req.MaxAge, false)
 	local := *app
 	writer := a.bindPublication(ctx, r, &local, &req.Events)
 	res, next, err := local.Refresh(ctx, base, req)
@@ -427,4 +513,26 @@ func requestedDimensions(cmd *cobra.Command) ([]evidence.Dimension, error) {
 		return nil, invalid("设备运行维度无效：%w", err)
 	}
 	return out, nil
+}
+
+func setDimensionChoices(cmd *cobra.Command) {
+	var dims []string
+	for _, capability := range bootstrap.Capabilities() {
+		dims = append(dims, string(capability.ID))
+	}
+	ncli.SetChoices(cmd.Flags().Lookup("dimension"), dims...)
+}
+
+// A whole-batch reuse needs every native dimension. Scoped kind-only
+// collection cannot reuse an unrelated snapshot with a wider scope.
+func automaticCollectionAge(env *nboot.Environment, kind string, dimensions bool) time.Duration {
+	if dimensions {
+		return env.AutomaticAge(true, false)
+	}
+	if kind == "both" || kind == "" {
+		if age := env.AutomaticAge(true, true); age > 0 {
+			return min(age, env.FastAge())
+		}
+	}
+	return 0
 }

@@ -130,9 +130,34 @@ func buildNativeProfile(key planKey) *platformPlan {
 	return p
 }
 
+// forCollection derives an invocation-local view of the immutable vendor plan.
+// A configuration backup also records the device version for identity and
+// replay. Never put configuration commands in the runtime cache.
+func (c *collector) forCollection(d device.Device) *platformPlan {
+	p := nativeMemberProfile(d, c.extra)
+	if p == nil || c.kind == "" || c.kind == "both" {
+		return p
+	}
+	q := *p
+	q.conditional = nil
+	switch c.kind {
+	case "runtime":
+		q.config = nil
+	case "running-config":
+		q.runtime = slices.Clone(p.byDim[swtele.DimVersion])
+		if len(q.runtime) == 0 || len(p.config) == 0 {
+			return nil
+		}
+		q.dims = []evidence.Dimension{swtele.DimVersion}
+	default:
+		return nil
+	}
+	return &q
+}
+
 // Plan lists exactly the unconditional and conditional reads used by full collection.
 func (c *collector) Plan(d device.Device, previous *swtele.Device) workflow.NativePlan {
-	p := nativeMemberProfile(d, c.extra)
+	p := c.forCollection(d)
 	if p == nil {
 		return workflow.NativePlan{}
 	}
@@ -142,7 +167,7 @@ func (c *collector) Plan(d device.Device, previous *swtele.Device) workflow.Nati
 			out.Conditional = append(out.Conditional, probe.Command)
 		}
 	}
-	if previous != nil && cache.DeviceKey(d, d.Labels["view"]) == cache.DeviceKey(previous.Identity, previous.Identity.Labels["view"]) {
+	if len(p.conditional) > 0 && previous != nil && cache.DeviceKey(d, d.Labels["view"]) == cache.DeviceKey(previous.Identity, previous.Identity.Labels["view"]) {
 		out.PreviouslyApplicable = vendors.PreviouslyApplicableReads(previous, p.runtime)
 	}
 	return out

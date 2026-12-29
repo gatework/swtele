@@ -17,10 +17,21 @@ import (
 	"github.com/gatework/swtele/metrics"
 )
 
+// Store one complete observation per metric and generation, independent of
+// port count. Comparing this clock with a series detects missing fields and
+// entire missing ports without a dense matrix of per-port tombstones.
+const metricClockSchema = `
+CREATE TABLE IF NOT EXISTS hist_metric_clock (
+ metric TEXT NOT NULL, host TEXT NOT NULL, generation TEXT NOT NULL, at INTEGER NOT NULL,
+ PRIMARY KEY(metric,host,generation,at)
+) WITHOUT ROWID;`
+
 // A run is a consecutive set of samples with the same recorded selection identity.
 // Keep earlier runs so a daily query still honors selector gaps after raw expiry.
 type dayBucket struct {
 	dayRun
+	// Count only points indexed with the dimension clock, across all runs.
+	Clocked int      `json:"clocked,omitempty"`
 	Earlier []dayRun `json:"earlier,omitempty"`
 }
 
@@ -33,6 +44,7 @@ type dayRun struct {
 }
 
 type sample struct {
+	legacy                bool
 	generation, deviceID  string
 	identityBody          json.RawMessage
 	identity              string
@@ -50,6 +62,7 @@ func writeMetrics(ctx context.Context, tx *sql.Tx, p history.Projection) error {
 // A temporary read can restrict the metric, port and observation window while
 // retaining the writer's identity validation and refreshed-host semantics.
 type measurementWriter struct {
+	source   *History
 	selected []metrics.Metric
 	port     func(string) bool
 	save     func(context.Context, *sql.Tx, sample) error
@@ -77,16 +90,13 @@ func (w measurementWriter) write(ctx context.Context, tx *sql.Tx, p history.Proj
 		return err
 	}
 	for _, metric := range w.selected {
-		for host, d := range s.Devices {
-			if metric.Interrupted(d) {
-				if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO hist_metric_gap VALUES(?,?,?,?)", metric, host, d.DeviceKey, s.At.UnixNano()); err != nil {
-					return storageError("record metric gap", err)
-				}
-			}
+		legacy := map[string]bool{}
+		if err := w.recordMetricClocks(ctx, tx, s, metric, legacy); err != nil {
+			return err
 		}
 		for _, series := range metrics.Trend([]metrics.Snapshot{s}, metric, nil, w.port) {
 			for _, p := range series.Points {
-				x := sample{
+				x := sample{legacy: legacy[series.Mgmt],
 					generation: series.DeviceKey, deviceID: series.DeviceID, identityBody: identities[series.Mgmt], identity: string(evidence.DigestOf(identities[series.Mgmt])),
 					metric: metric, host: series.Mgmt, name: series.Device, port: series.Port, key: swtele.InterfaceKey(series.Port),
 					batch: s.Batch, at: p.At.UTC(), value: p.Value,
@@ -95,6 +105,61 @@ func (w measurementWriter) write(ctx context.Context, tx *sql.Tx, p history.Proj
 					return err
 				}
 			}
+		}
+	}
+	return nil
+}
+
+const (
+	insertMetricClock = "INSERT OR IGNORE INTO hist_metric_clock VALUES(?,?,?,?)"
+	insertMetricGap   = "INSERT OR IGNORE INTO hist_metric_gap VALUES(?,?,?,?)"
+)
+
+// Legacy raw samples carry no coverage clock. Replaying an already indexed
+// instant cannot retroactively assign coverage to other ports at that time.
+// Pending daily overlays load open-day samples lazily, so consult their source.
+func (w measurementWriter) legacyInstant(ctx context.Context, tx *sql.Tx, metric metrics.Metric, host, generation string, at int64) (bool, error) {
+	// A sealed bucket retains only the endpoints of each run. Never infer
+	// that a timestamp inside a run was itself a valid port measurement.
+	const raw = `SELECT EXISTS(SELECT 1 FROM hist_sample
+ WHERE metric=?1 AND sampled=?2 AND host=?3 AND generation=?4)
+ OR EXISTS(SELECT 1 FROM hist_day WHERE metric=?1 AND host=?3 AND generation=?4 AND day=?5 AND sealed=1
+ AND (?2 IN (summary->>'$.first_at',summary->>'$.last_at') OR EXISTS(
+ SELECT 1 FROM json_each(summary,'$.earlier') WHERE ?2 IN (value->>'$.first_at',value->>'$.last_at'))))`
+	var present bool
+	row := tx.QueryRowContext
+	if w.source != nil {
+		row = w.source.db.QueryRowContext
+	}
+	if err := row(ctx, raw, metric, at, host, generation, time.Unix(0, at).UTC().Truncate(24*time.Hour).UnixNano()).Scan(&present); err != nil || !present {
+		return false, storageError("find legacy metric instant", err)
+	}
+	var clocked bool
+	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM hist_metric_clock WHERE metric=? AND host=? AND generation=? AND at=?)", metric, host, generation, at).Scan(&clocked)
+	return !clocked, storageError("read metric clock", err)
+}
+
+func (w measurementWriter) recordMetricClocks(ctx context.Context, tx *sql.Tx, s metrics.Snapshot, metric metrics.Metric, legacy map[string]bool) error {
+	for host, d := range s.Devices {
+		at := metric.ObservationTime(d, s.At)
+		if at.IsZero() {
+			continue
+		}
+		insert := insertMetricClock
+		if metric.Interrupted(d) {
+			insert = insertMetricGap
+		} else {
+			old, err := w.legacyInstant(ctx, tx, metric, host, d.DeviceKey, at.UnixNano())
+			if err != nil {
+				return err
+			}
+			if old {
+				legacy[host] = true
+				continue
+			}
+		}
+		if _, err := tx.ExecContext(ctx, insert, metric, host, d.DeviceKey, at.UnixNano()); err != nil {
+			return storageError("record metric observation", err)
 		}
 	}
 	return nil
@@ -156,6 +221,10 @@ func writeSample(ctx context.Context, tx *sql.Tx, s sample) error {
 			return storageError("read metric bucket", err)
 		}
 	}
+	clocked := bucket.Clocked
+	if !s.legacy {
+		clocked++
+	}
 	if bucket.Count > 0 && s.at.UnixNano() < bucket.LastAt {
 		bucket = newBucket(s, day)
 		rows, err := tx.QueryContext(ctx, `SELECT sampled,value,name,port,i.identity FROM hist_sample s JOIN hist_identity i ON i.id=s.identity WHERE metric=? AND host=? AND generation=? AND port_key=? AND sampled>=? AND sampled<? ORDER BY sampled`, s.metric, s.host, s.generation, s.key, day.UnixNano(), day.Add(24*time.Hour).UnixNano())
@@ -179,6 +248,7 @@ func writeSample(ctx context.Context, tx *sql.Tx, s sample) error {
 	} else {
 		bucket.observe(s.at.UnixNano(), s.value, s.identityBody, s.name, s.port)
 	}
+	bucket.Clocked = clocked
 	b, err = json.Marshal(bucket)
 	if err != nil {
 		return storageError("store metric bucket", err)

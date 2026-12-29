@@ -34,11 +34,13 @@ func TestLocateAccessEquipment(t *testing.T) {
 		when        time.Time
 		multiport   bool
 		apDevice    bool
+		crossAC     bool
 	}{
 		{name: "AP uplink only", level: "ap_uplink"},
 		{name: "AP management IP", level: "ap_device", apDevice: true},
 		{name: "controller association", level: "wireless_ap", sessions: []string{"ap-west"}, when: at},
 		{name: "earlier session", level: "ap_uplink", sessions: []string{"ap-west"}, when: at.Add(-24 * time.Hour)},
+		{name: "same AP name on two controllers", level: "ambiguous", sessions: []string{"ap-west", "ap-west"}, when: at, crossAC: true},
 		{name: "two reported APs", level: "ambiguous", sessions: []string{"ap-west", "ap-east"}, when: at},
 		{name: "controller and switch disagree", level: "ambiguous", sessions: []string{"ap-east"}, when: at},
 		{name: "two wired ports", level: "ambiguous", multiport: true},
@@ -73,7 +75,10 @@ func TestLocateAccessEquipment(t *testing.T) {
 			if len(tc.sessions) > 0 {
 				ev := overlay.Evidence{Device: netip.MustParseAddr("198.51.100.1"), At: tc.when, Status: evidence.StatusComplete}
 				s := overlay.Snapshot{Kind: overlay.Wireless, Origin: "campus", At: tc.when}
-				for _, ap := range tc.sessions {
+				for i, ap := range tc.sessions {
+					if tc.crossAC && i > 0 {
+						ev.Device = netip.MustParseAddr("198.51.100.2")
+					}
 					s.Bindings = append(s.Bindings, overlay.Binding{Origin: s.Origin, Evidence: ev, IP: ip, MAC: mac.String(), AP: ap, SSID: "office"})
 				}
 				s.APs = []overlay.AccessPoint{
@@ -115,6 +120,25 @@ func TestLocateAccessEquipment(t *testing.T) {
 			if answer.Level != tc.level || len(answer.Access) == 0 {
 				t.Fatalf("level %q, want %q: %+v", answer.Level, tc.level, answer)
 			}
+			if tc.crossAC {
+				var macResult struct{ Result []located }
+				if err := json.Unmarshal([]byte(run("locate", mac.String(), "--json")), &macResult); err != nil || len(macResult.Result) != 1 || macResult.Result[0].Level != "ambiguous" {
+					t.Fatalf("cross-controller MAC lookup: %+v, %v", macResult, err)
+				}
+				writer, err := sqlite.OpenWriter(t.Context(), fixture.database())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = writer.ExecContext(t.Context(), "DELETE FROM hist_endpoint WHERE batch=?", m.Batch); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = writer.ExecContext(t.Context(), "UPDATE hist_endpoint_revision SET revision=7 WHERE batch=?", m.Batch); err != nil {
+					t.Fatal(err)
+				}
+				if err = writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			// Both-endpoint queries retain the same wired and wireless evidence
 			// whether they load just the address rows or the full detail view.
 			pathArgs := []string{"path", query.String(), d.Identity.Mgmt.String(), "--batch", m.Batch, "--json"}
@@ -144,6 +168,12 @@ func TestLocateAccessEquipment(t *testing.T) {
 				}
 				if tc.multiport && (len(history.Result[0].Place.Ports) != 2 || len(history.Result[0].Moves) != 0) {
 					t.Fatalf("competing ports must remain one observation: %+v", history.Result[0])
+				}
+			}
+			if tc.crossAC {
+				var repaired struct{ Result history.BackfillResult }
+				if err := json.Unmarshal([]byte(run("ledger", "backfill", "--json")), &repaired); err != nil || repaired.Result.Repaired != 1 {
+					t.Fatalf("expected exactly one revision 7 repair: %+v %v", repaired, err)
 				}
 			}
 			body := run("locate", query.String())

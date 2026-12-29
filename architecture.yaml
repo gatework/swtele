@@ -3,6 +3,7 @@
 # -> analyses (ledger, topology, locate, check) -> root model <- vendors.
 declared:
   - ./operator
+  - ./command
   - .
   - ./ledger
   - ./history
@@ -132,3 +133,7 @@ rules:
     packages: [./...]
     deny: [github.com/gatework/go-expect/..., github.com/gatework/go-netops/..., github.com/gatework/parser/...]
     transitive: true
+
+  - name: native and unified commands share one entry point
+    packages: [./command]
+    only_local: [./internal/cli]

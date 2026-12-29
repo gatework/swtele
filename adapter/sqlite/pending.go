@@ -166,7 +166,7 @@ func (m *metricWorkspace) project(ctx context.Context, w MetricWindow, source *H
 		}
 	}
 	return m.history.transaction(ctx, false, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, schema); err != nil {
+		if _, err := tx.ExecContext(ctx, schema+metricClockSchema); err != nil {
 			return storageError("prepare metric workspace", err)
 		}
 		if source != nil {
@@ -180,7 +180,7 @@ func (m *metricWorkspace) project(ctx context.Context, w MetricWindow, source *H
 
 func (w MetricWindow) appendFiles(ctx context.Context, tx *sql.Tx, source *History, indexed map[string]bool) error {
 	overlay := pendingMeasurements{MetricWindow: w, source: source}
-	writer := measurementWriter{selected: []metrics.Metric{w.Metric}, save: overlay.write}
+	writer := measurementWriter{source: source, selected: []metrics.Metric{w.Metric}, save: overlay.write}
 	if w.Filter.Port != "" {
 		key := swtele.InterfaceKey(w.Filter.Port)
 		writer.port = func(name string) bool { return swtele.InterfaceKey(name) == key }

@@ -232,3 +232,53 @@ func TestArchivedCounterGap(t *testing.T) {
 		t.Fatal(daily, err)
 	}
 }
+
+func TestPrunePreservesMetricInterruption(t *testing.T) {
+	t.Parallel()
+	for _, gap := range []string{"failed", "missing"} {
+		t.Run(gap, func(t *testing.T) {
+			t.Parallel()
+			ctx, h := t.Context(), archiveForTest(t)
+			day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+			id := device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1")}
+			for _, n := range []int{0, 2, 3, 1} {
+				p := counterBatch([]string{"a", "b", "c", "d"}[n], day.Add(time.Duration(n*2-3)*time.Hour), id, uint64(n+1))
+				d := p.Ledger.Devices()[0]
+				if n == 1 {
+					if gap == "failed" {
+						d.Observe(swtele.DimCounters, evidence.StatusFailed)
+					} else {
+						d.Interfaces.Ensure("GE1/0/1").Counters.CRC = swtele.Opt[uint64]{}
+					}
+				}
+				p.Snapshot = metrics.From(p.Manifest.Batch, p.Manifest.At, p.Ledger.Devices())
+				if err := h.Put(ctx, p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := h.Samples(ctx, metrics.CRC, time.Time{}, time.Time{}, history.MetricFilter{})
+			if err != nil || len(got) != 1 || len(got[0].Points) != 3 || got[0].Growth() != 1 || !got[0].Points[1].AfterGap {
+				t.Fatal(got, err)
+			}
+			policy := history.Retention{DetailDays: 2, SampleDays: 1, DailyDays: 2, EndpointDays: 2}
+			check := func() {
+				t.Helper()
+				daily, err := h.Daily(ctx, metrics.CRC, day, day.AddDate(0, 0, 1), history.MetricFilter{})
+				if err != nil || len(daily) != 1 || daily[0].Count != 2 || daily[0].Growth != "1" || daily[0].Intervals != 1 {
+					t.Fatalf("bridged missing evidence: %+v, %v", daily, err)
+				}
+			}
+			check()
+			for _, days := range []int{1, 2, 2} {
+				if _, err := h.Prune(ctx, day.AddDate(0, 0, days), policy, false); err != nil {
+					t.Fatal(err)
+				}
+				check()
+			}
+			if err := h.Put(ctx, counterBatch("late", day.Add(-2*time.Hour), id, 2)); err != nil {
+				t.Fatal(err)
+			}
+			check()
+		})
+	}
+}

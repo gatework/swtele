@@ -43,6 +43,11 @@ type invocationKey struct{}
 
 func operations(s scope) []op.Operation {
 	root := domain.OperatorCommands()
+	// Local recovery accepts an operator-supplied file. Keep these commands
+	// out of linked catalogs, including the automatic operator_cli fallback.
+	if recovery, _, err := root.Find([]string{"evidence"}); err == nil && recovery != root {
+		root.RemoveCommand(recovery)
+	}
 	items := op.Catalog(root, func(ctx context.Context, args []string, out, errOut io.Writer) int {
 		call, ok := ctx.Value(invocationKey{}).(*invocation)
 		if !ok {

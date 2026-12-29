@@ -42,6 +42,9 @@ type Env struct {
 	Environ        map[string]string
 	Home           string
 	Now            func() time.Time
+	// CollectionLimits is set only by the standalone foreground collect command.
+	WatchLimits      func(context.Context) (context.Context, error)
+	CollectionLimits func(context.Context, int) (context.Context, error)
 	// Linked invocations use the current inventory without synchronizing Netdisco.
 	existingInventory bool
 	boundEnvironment  *string
@@ -85,12 +88,13 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 	a := &app{env: env}
 	root := a.root() //nolint:contextcheck // cobra hands ctx to every command through cmd.Context()
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return fmt.Errorf("%w: %w", ncli.ErrUsage, err) })
-	ncli.ApplySections(root,
-		ncli.Section{ID: "data", Title: "证据与采集", Commands: []string{"cache", "snapshot", "ledger", "collect", "watch"}},
-		ncli.Section{ID: "network", Title: "网络与设备", Commands: []string{"inventory", "network", "assets", "devices", "device", "port", "locate", "history", "endpoints", "discover", "path", "route", "topology"}},
-		ncli.Section{ID: "inspection", Title: "运行检查", Commands: []string{"capacity", "errors", "flap", "health", "optics", "report", "risk", "trend"}},
-		ncli.Section{ID: "settings", Title: "工具设置", Commands: []string{"settings"}},
-	)
+	(ncli.Workflows{
+		Query:    []string{"inventory", "network", "assets", "devices", "device", "port", "locate", "endpoints", "discover", "path", "route", "topology"},
+		Inspect:  []string{"capacity", "errors", "flap", "health", "optics", "report", "risk", "trend"},
+		Collect:  []string{"collect", "watch"},
+		Evidence: []string{"cache", "snapshot", "evidence", "ledger", "history"},
+		Settings: []string{"settings"},
+	}).Apply(root)
 	a.invocation = ncli.Configure(root)
 	a.command = root
 	root.SetArgs(args)
@@ -193,7 +197,7 @@ func (a *app) root() *cobra.Command {
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	ledger := &cobra.Command{Use: "ledger", Short: "管理设备台账批次"}
 	ledger.AddCommand(a.buildCmd(), a.batchesCmd(), a.diffCmd())
-	root.AddCommand(a.settingsCommand())
+	root.AddCommand(a.settingsCommand(), a.evidenceCmd())
 	root.AddCommand(a.cacheCommand(cachecmd.Command), a.cacheCommand(cachecmd.Snapshots), ledger, a.inventoryCmd(), a.networkCmd(),
 		rf(a.devicesCmd(), dimsAll, nil), rf(a.deviceCmd(), dimsAll, nil),
 		rf(a.portCmd(), dimsPorts, nil), rf(a.errorsCmd(), dimsErrors, nil), rf(a.opticsCmd(), dimsOptics, nil),

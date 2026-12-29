@@ -19,7 +19,8 @@ import (
 // DimensionPlan freezes the inventory against a single parent ledger. Preview
 // and execution use the same identities, capabilities and command compiler.
 func (r *Resources) DimensionPlan(ctx context.Context, base *workflow.View, dims []evidence.Dimension, age time.Duration, positional, flags device.Selector) (CollectionPlan, []*swtele.Device, error) {
-	plan := CollectionPlan{InventorySize: r.Inventory.Len(), Devices: []PlannedDevice{}, Sources: []ledger.CollectionSource{}, Dimensions: dims}
+	age = r.ReuseAge(age, false)
+	plan := CollectionPlan{Kind: "runtime", InventorySize: r.Inventory.Len(), Devices: []PlannedDevice{}, Sources: []ledger.CollectionSource{}, Dimensions: dims}
 	if r.runtime == nil {
 		return plan, nil, workflow.ErrNoCollector
 	}

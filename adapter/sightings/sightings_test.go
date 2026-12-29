@@ -144,20 +144,21 @@ func TestOutdatedJournalRequiresReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "sightings", "endpoints.json")
-	// A previously current cursor was computed without receipt checks.
-	if err := os.WriteFile(path, []byte(`{"batch":"a","records":[]}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	for _, batch := range []string{"a", ""} {
-		if got, err := s.Records(ctx, batch, "", ""); err != nil || got != nil {
-			t.Fatalf("outdated cursor accepted for %q: %v", batch, err)
+	for _, data := range []string{`{"batch":"a","records":[]}`, `{"batch":"a","revision":7,"records":[]}`} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if err := s.Restore(ctx, m, nil, 0); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := s.Records(ctx, "a", "", ""); err != nil || got == nil {
-		t.Fatalf("could not replace outdated cursor: %v", err)
+		for _, batch := range []string{"a", ""} {
+			if got, err := s.Records(ctx, batch, "", ""); err != nil || got != nil {
+				t.Fatalf("outdated cursor accepted for %q: %v", batch, err)
+			}
+		}
+		if err := s.Restore(ctx, m, nil, 0); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Records(ctx, "a", "", ""); err != nil || got == nil {
+			t.Fatalf("could not replace outdated cursor: %v", err)
+		}
 	}
 }
 

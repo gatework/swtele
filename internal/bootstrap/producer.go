@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -96,6 +97,25 @@ func producerExecutable(src ObservationSource, search string) (string, error) {
 	return "", producerError("producer_executable_unavailable")
 }
 
+func (r *Resources) producerSettings(args []string, src ObservationSource) ([]string, error) {
+	if r.boot.Managed() && r.Environment != nil {
+		child := "wireless"
+		if src.Kind == overlay.Fabric {
+			child = "fabric"
+		}
+		policy, err := r.Environment.ResolveCollection(child, 0)
+		if err != nil {
+			return nil, err
+		}
+		if r.Config.Parallel > 0 && r.Config.Parallel < policy.Parallel {
+			args = append(args, "--parallel", strconv.Itoa(r.Config.Parallel))
+		}
+	} else if r.settings.EnvFile != "" {
+		args = append(args, "--env-file", r.settings.EnvFile)
+	}
+	return args, nil
+}
+
 // The result envelope can contain per-device receipts. Bound diagnostics and
 // discard device and authentication text; the batch records a stage reason.
 func (r *Resources) runProducer(ctx context.Context, src ObservationSource, output string, hosts []string) (producerResult, error) {
@@ -115,8 +135,9 @@ func (r *Resources) runProducer(ctx context.Context, src ObservationSource, outp
 	if r.Environment != nil || r.settings.BoundEnvironment {
 		args = append(args, "--environment", r.boot.EnvironmentName(r.Environment))
 	}
-	if r.settings.EnvFile != "" {
-		args = append(args, "--env-file", r.settings.EnvFile)
+	args, err = r.producerSettings(args, src)
+	if err != nil {
+		return producerResult{}, err
 	}
 	if output == "" {
 		args = append(args, "--dry-run")

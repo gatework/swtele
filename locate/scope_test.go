@@ -228,7 +228,7 @@ func TestHistoryRequiresComparableWirelessObservations(t *testing.T) {
 		{"first", "A", 10, false}, {"second", "B", 10, false}, {"second", "C", 20, false}, {"second", "D", 20, true},
 	} {
 		sighting.ObservedAt = sighting.ObservedAt.Add(time.Minute)
-		sighting.Associations = []locate.Association{{Source: sample.source, AP: sample.ap, VNI: sample.vni}}
+		sighting.Associations = []locate.Association{{Source: sample.source, Device: netip.MustParseAddr("192.0.2.2"), AP: sample.ap, VNI: sample.vni}}
 		if moved := history.Observe(sighting, "batch"); moved != sample.moved {
 			t.Fatalf("%+v: moved=%v", sample, moved)
 		}
@@ -284,5 +284,42 @@ func TestMACOnOnePortInMultipleVLANs(t *testing.T) {
 	}
 	if got := locateClient(20); len(got.Access) != 1 || got.Access[0].VLAN != 20 {
 		t.Fatalf("selected VLAN lost: %+v", got)
+	}
+}
+
+func TestWirelessControllerChangeBreaksContinuity(t *testing.T) {
+	t.Parallel()
+	s := locate.Sighting{IP: netip.MustParseAddr("192.0.2.10"), MAC: mac("0200.0000.0001"), Level: "wireless_ap", ObservedAt: time.Unix(1700000000, 0), Ports: []locate.Port{{Mgmt: "192.0.2.1", Interface: "Eth1/1"}}}
+	var h locate.Record
+	for i, tc := range []struct {
+		ac, ap      string
+		carry, move bool
+	}{
+		{"192.0.2.2", "west", false, false},
+		{"192.0.2.3", "west", false, false},
+		{"192.0.2.3", "west", true, false},
+		{"192.0.2.2", "east", false, false},
+		{"192.0.2.2", "north", false, true},
+	} {
+		s.ObservedAt = s.ObservedAt.Add(time.Minute)
+		s.Associations = []locate.Association{{Source: "campus", Device: netip.MustParseAddr(tc.ac), AP: tc.ap}}
+		before := h.Place.Since
+		moved := h.Observe(s, "batch")
+		if moved != tc.move || h.Place.Since.Equal(before) != tc.carry || !tc.carry && !h.Place.Since.Equal(s.ObservedAt) {
+			t.Errorf("sample %d, move=%t since=%v at=%v", i, moved, h.Place.Since, s.ObservedAt)
+		}
+	}
+}
+
+func TestMissingWirelessControllerCannotEstablishIdentity(t *testing.T) {
+	t.Parallel()
+	s := locate.Sighting{IP: netip.MustParseAddr("192.0.2.10"), MAC: mac("0200.0000.0001"), Level: "wireless_ap", ObservedAt: time.Unix(1700000000, 0)}
+	var h locate.Record
+	for _, ap := range []string{"west", "west", "north"} {
+		s.ObservedAt = s.ObservedAt.Add(time.Minute)
+		s.Associations = []locate.Association{{Source: "campus", AP: ap}}
+		if moved := h.Observe(s, "sample"); moved || !h.Place.Since.Equal(s.ObservedAt) {
+			t.Errorf("unidentified controller: moved=%v since=%v observed=%v", moved, h.Place.Since, s.ObservedAt)
+		}
 	}
 }

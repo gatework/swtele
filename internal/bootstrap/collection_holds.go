@@ -3,15 +3,14 @@ package bootstrap
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/gatework/netops/v2/store/environment"
 	"github.com/gatework/swtele/ledger"
 )
 
 // Collection holds move from a transaction identity to a ledger identity.
-// Acquire the new ownership before releasing the old one. If a process stops
-// in between, replaying the same publication is safe.
+// A pending reference protects a committed acquisition across crashes and
+// projection conflicts, until ledger ownership replaces it atomically.
 func collectionHolds(m ledger.Manifest, kind, owner string) []environment.Hold {
 	if owner == "" {
 		return nil
@@ -32,16 +31,10 @@ func collectionHolds(m ledger.Manifest, kind, owner string) []environment.Hold {
 	return holds
 }
 
-// ProtectPending preserves a committed acquisition when a later ledger
-// compare-and-swap or projection fails. Do not dial devices to retry storage.
-func ProtectPending(ctx context.Context, path string, m ledger.Manifest) error {
-	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	return updateHolds(persist, path, collectionHolds(m, "swtele_pending", m.CollectionID), nil)
-}
-
-func (r *Resources) protectPublication(ctx context.Context, m ledger.Manifest) error {
-	return updateHolds(ctx, r.database(), collectionHolds(m, "swtele_ledger", m.Batch), collectionHolds(m, "swtele_pending", m.CollectionID))
+// PendingHolds includes all verified references in the acquisition commit.
+func PendingHolds(id string, m ledger.Manifest) []environment.Hold {
+	m.CollectionID = id
+	return collectionHolds(m, "swtele_pending", id)
 }
 
 func updateHolds(ctx context.Context, path string, acquire, release []environment.Hold) (err error) {
@@ -57,8 +50,5 @@ func updateHolds(ctx context.Context, path string, acquire, release []environmen
 		return err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	if err = db.SetHolds(ctx, acquire, true); err != nil {
-		return err
-	}
-	return db.SetHolds(ctx, release, false)
+	return db.ExchangeHolds(ctx, acquire, release)
 }

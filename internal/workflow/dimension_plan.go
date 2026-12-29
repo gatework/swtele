@@ -64,7 +64,11 @@ func (a *App) pendingDimensions(v *View, req RefreshRequest) map[netip.Addr][]ev
 		var pending []evidence.Dimension
 		for _, dim := range supported {
 			one := []evidence.Dimension{dim}
-			if !freshEnough(d, one, age, now, legacy) || !reusableReceipt(rcs[host], d, one) {
+			window := age
+			if ttl := a.DimensionTTL[dim]; ttl > 0 {
+				window = min(window, ttl)
+			}
+			if !freshEnough(d, one, window, now, legacy) || !reusableReceipt(rcs[host], d, one) {
 				pending = append(pending, dim)
 			}
 		}

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
@@ -388,6 +389,8 @@ func (round *CollectionRound) readProducerMember(ctx context.Context, snap *over
 
 // CollectionPlan is the read-only projection of the selectors and producer inventories.
 type CollectionPlan struct {
+	Kind        string                    `json:"kind,omitempty"`
+	Concurrency *nboot.ResolvedCollection `json:"concurrency,omitempty"`
 	// InventorySize counts the frozen inventory before selection, including
 	// unsupported members, exactly as the runtime scope check does.
 	InventorySize int                       `json:"inventory_size"`
@@ -469,9 +472,14 @@ func (r *Resources) collectionTargets(
 	return targets, m.Batch, ctx.Err()
 }
 
+// CollectionKind returns the effective scope of the current invocation.
+func (r *Resources) CollectionKind() string {
+	return cmp.Or(r.settings.Kind, "both")
+}
+
 // PlanCollection resolves native reads and configured source memberships without opening a device.
 func (r *Resources) PlanCollection(ctx context.Context, selectors ...device.Selector) (CollectionPlan, error) {
-	plan := CollectionPlan{InventorySize: r.Inventory.Len(), Devices: []PlannedDevice{}, Sources: []ledger.CollectionSource{}}
+	plan := CollectionPlan{Kind: r.CollectionKind(), InventorySize: r.Inventory.Len(), Devices: []PlannedDevice{}, Sources: []ledger.CollectionSource{}}
 	if r.syncsInventory() && (r.runtime == nil || len(r.runtime.inv.all) == 0) {
 		plan.Sources = append(plan.Sources, ledger.CollectionSource{Name: "netdisco", Kind: "inventory", Status: "planned", Reason: "inventory_sync"})
 		sources := r.producerSources()
@@ -479,6 +487,9 @@ func (r *Resources) PlanCollection(ctx context.Context, selectors ...device.Sele
 			plan.Sources = append(plan.Sources, ledger.CollectionSource{Name: src.Name, Kind: string(src.Kind), Status: "planned", Reason: "inventory_pending"})
 		}
 		plan.Sources = appendUnconfigured(plan.Sources, sources)
+		return plan, ctx.Err()
+	}
+	if r.runtime == nil && r.Environment != nil && r.Environment.Inventory != "" && plan.InventorySize == 0 {
 		return plan, ctx.Err()
 	}
 	targets, batch, err := r.collectionTargets(ctx, selectors...)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/gatework/netops/v2/assess"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/environment"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/ledger"
@@ -24,7 +25,10 @@ var schema string
 const historySchemaVersion = 8
 
 // History shares the caller's database and does not close it.
-type History struct{ db *sql.DB }
+type History struct {
+	db            *sql.DB
+	legacyMetrics bool
+}
 
 // NewHistory installs the initial schema, leaving incompatible databases untouched.
 func NewHistory(ctx context.Context, db *sql.DB) (*History, error) {
@@ -81,6 +85,12 @@ func (h *History) Has(ctx context.Context, batch string) (bool, error) {
 
 // Put indexes one batch atomically. Replaying an indexed batch has no effect.
 func (h *History) Put(ctx context.Context, p history.Projection) error {
+	return h.PutWithHolds(ctx, p, nil, nil)
+}
+
+// PutWithHolds commits a verified projection and the transition from pending
+// acquisition ownership to ledger ownership in the same SQLite transaction.
+func (h *History) PutWithHolds(ctx context.Context, p history.Projection, acquire, release []environment.Hold) error {
 	m, err := verifiedManifest(ctx, p.Manifest, p.Ledger)
 	if err != nil {
 		return err
@@ -89,6 +99,9 @@ func (h *History) Put(ctx context.Context, p history.Projection) error {
 	return h.transaction(ctx, false, func(tx *sql.Tx) error {
 		created, err := createPublication(ctx, tx, m)
 		if err != nil || !created {
+			return err
+		}
+		if err := environment.ExchangeHoldsIn(ctx, tx, acquire, release); err != nil {
 			return err
 		}
 		// Version 7 has mandatory address foreign keys. Preserve that writer
@@ -461,11 +474,19 @@ func storageError(operation string, err error) error {
 
 // InstallArchiveSchema initializes history in the caller's transaction.
 func InstallArchiveSchema(ctx context.Context, tx *sql.Tx) error {
-	if installed, err := checkHistorySchema(ctx, tx); installed || err != nil {
+	installed, err := checkHistorySchema(ctx, tx)
+	if err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, schema)
-	return storageError("initialize history schema", err)
+	if !installed {
+		if _, err := tx.ExecContext(ctx, schema); err != nil {
+			return storageError("initialize history schema", err)
+		}
+	}
+	// This additive index starts with new observations. Older summaries
+	// cannot prove which missing fields were actually requested.
+	_, err = tx.ExecContext(ctx, metricClockSchema)
+	return storageError("initialize metric clocks", err)
 }
 
 // A missing projection means a probe was never requested. An observed empty

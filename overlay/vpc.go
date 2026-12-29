@@ -35,7 +35,7 @@ func (proof *VPCProof) include(skew time.Duration, times ...time.Time) bool {
 }
 
 func (proof *VPCProof) binding(b Binding, skew time.Duration) bool {
-	return b.Status.Complete() && !strings.Contains(b.Flags, "Dup") && !strings.Contains(b.Flags, "PF") &&
+	return b.Status.Complete() && !conflictedMAC(b) &&
 		proof.include(skew, b.At) && (b.VNI == 0 || proof.include(skew, b.VNIAt)) && (b.VRF == "" || proof.include(skew, b.VRFAt))
 }
 

@@ -19,7 +19,11 @@ func ReadHistory(ctx context.Context, root string, visit func(*History) error) e
 			return err
 		}
 		visited = true
-		return visit(&History{db: db})
+		var clocks bool
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hist_metric_clock')").Scan(&clocks); err != nil {
+			return storageError("inspect metric clocks", err)
+		}
+		return visit(&History{db: db, legacyMetrics: !clocks})
 	})
 }
 

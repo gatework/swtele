@@ -224,3 +224,59 @@ func TestStageInputsClosePreservesReplacement(t *testing.T) {
 		t.Fatalf("replacement stage was removed: %v", err)
 	}
 }
+
+func TestStagePreparationFailurePreservesLiveInput(t *testing.T) {
+	t.Parallel()
+	ctx, root := t.Context(), t.TempDir()
+	original := stagedCapture(t, root)
+	defer original.Close()
+	m, err := original.Publish(ctx, "", ledger.Manifest{At: time.Unix(1000, 0)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := original.store.StageInputs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Close()
+	next := stageCapture()
+	next.Outputs[0].Raw = "replacement"
+	if err := stage.Put(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	next.Host = next.Host.Next()
+	if err := stage.Put(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	// Fail the second private move after the first host has left the stage.
+	if err := os.RemoveAll(filepath.Join(stage.dir, next.Host.String())); err != nil {
+		t.Fatal(err)
+	}
+	_, err = stage.Publish(ctx, m.Batch, ledger.Manifest{At: time.Unix(1001, 0)}, nil)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing second input: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stage.dir, stageCapture().Host.String())); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("first input should already have moved: %v", err)
+	}
+	s, err := OpenContext(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest, err := s.Latest(ctx); err != nil || latest != m.Batch {
+		t.Fatalf("latest=%q, want %q: %v", latest, m.Batch, err)
+	}
+	assertStagedCapture(t, filepath.Join(root, "raw"))
+}
+
+func TestCancelledPreparationPreservesStage(t *testing.T) {
+	t.Parallel()
+	stage := stagedCapture(t, t.TempDir())
+	defer stage.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := stage.prepare(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled preparation: %v", err)
+	}
+	assertStagedCapture(t, stage.dir)
+}

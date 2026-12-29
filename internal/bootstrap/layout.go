@@ -88,6 +88,9 @@ func ValidateDocument(env nboot.Env, doc nboot.SettingsFile) error {
 	if !env.Managed() {
 		return ValidateSettings(doc.Body)
 	}
+	if err := nboot.CheckModuleSettings(doc.Body); err != nil {
+		return errors.Join(nboot.ErrConfig, err)
+	}
 	var cfg Config
 	if err := nboot.DecodeYAML(doc.Body, &cfg); err != nil {
 		return err

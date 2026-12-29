@@ -14,7 +14,10 @@ import (
 	"github.com/spf13/cobra"
 
 	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/job"
+
+	"github.com/gatework/swtele"
 )
 
 func TestBoundedWatchSchedule(t *testing.T) {
@@ -124,5 +127,25 @@ func TestCancelledWatchPreservesCompletedReceipts(t *testing.T) {
 	receipts := doc.Result.Receipts
 	if doc.Result.Rounds != 1 || len(receipts) != 1 || receipts[0].Summary != "finished" {
 		t.Fatalf("cancelled watch lost receipts: %s", &out)
+	}
+}
+
+func TestDefaultWatchPeriod(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		kind string
+		dims []evidence.Dimension
+		want time.Duration
+	}{
+		{"running-config", nil, 48 * time.Hour},
+		{"both", nil, 2 * time.Hour},
+		{"runtime", nil, 2 * time.Hour},
+		{"runtime", []evidence.Dimension{swtele.DimCPU}, 30 * time.Minute},
+		{"runtime", []evidence.Dimension{swtele.DimInterfaces}, 2 * time.Hour},
+		{"runtime", []evidence.Dimension{swtele.DimInterfaces, swtele.DimCPU}, 30 * time.Minute},
+	} {
+		if got := watchPeriod(tc.kind, tc.dims); got != tc.want {
+			t.Errorf("watch %s %v: got %s, want %s", tc.kind, tc.dims, got, tc.want)
+		}
 	}
 }
