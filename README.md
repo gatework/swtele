@@ -15,6 +15,12 @@ swtele 是网络设备运行态台账。它解析 H3C Comware、Cisco NX-OS、Ci
 
 [六平台解析能力与已知边界](docs/vendor-coverage.md) · [设计](docs/design.md) · [缺陷与回归用例](docs/review-v0.md) · [联调验证与运行手册](docs/operations.md) · [MCP 操作、权限与固定批次示例](docs/mcp-readiness.md)
 
+## 每日巡检
+
+`swtele patrol` 离线查看台账中的冻结风险，`--changes` 仅列已证变化，`--detail` 显示规则和证据。可用 `swtele ledger list` 选取两次发布，执行 `swtele patrol --before "$OLD" --after "$NEW" --json`。MCP 的 `swtele.patrol` 需要全环境读权限，避免把跨设备链路裁成单端结论。
+
+常规两轮需有可核验的调度回执。缺回执只展示最新发布并标明待核。缺明细、未建索引、继承或重放数据、策略变化、设备身份不符、采样时钟未推进及端口缺测均不能证明恢复。历史回填缺少发布时策略也会标记缺口。查询不会补建索引、连接设备或关闭风险。
+
 ## 安装
 
 使用 Go 1.27 或更高版本，在仓库根目录独立构建。

@@ -2,6 +2,7 @@
 package operator
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"maps"
@@ -12,6 +13,7 @@ import (
 
 	op "github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/operator/replay"
+	"github.com/gatework/netops/v2/patrol"
 	"github.com/gatework/swtele/internal/bootstrap"
 	domain "github.com/gatework/swtele/internal/cli"
 	"github.com/gatework/swtele/internal/workflow"
@@ -48,6 +50,9 @@ func operations(s scope) []op.Operation {
 	if recovery, _, err := root.Find([]string{"evidence"}); err == nil && recovery != root {
 		root.RemoveCommand(recovery)
 	}
+	if cmd, _, err := root.Find([]string{"patrol"}); err == nil && cmd != root {
+		root.RemoveCommand(cmd)
+	}
 	items := op.Catalog(root, func(ctx context.Context, args []string, out, errOut io.Writer) int {
 		call, ok := ctx.Value(invocationKey{}).(*invocation)
 		if !ok {
@@ -64,6 +69,11 @@ func operations(s scope) []op.Operation {
 	for _, item := range extra {
 		items = append(items, item.WithResultVersions(1))
 	}
+	bound := ""
+	if s.bound {
+		bound = cmp.Or(s.environment, "default")
+	}
+	items = patrol.Bind(items, "swtele", ReadPatrol, bound)
 	if s.bound {
 		return managedAccess(items)
 	}
@@ -174,4 +184,9 @@ func invalid(id string, args fields) fields {
 	}
 	version := domain.ResultVersion(operation, detail, args["rule"] != nil)
 	return term.OperationDocument(operation, "", fields{"schema": operation + ".v" + strconv.Itoa(version), "status": "invalid", "result": nil, "evidence": []any{}, "issues": []any{fields{"code": "invalid_arguments"}}, "next_actions": []any{}})
+}
+
+// ReadPatrol provides the same offline view for the suite and the module.
+func ReadPatrol(ctx context.Context, q patrol.Query) (patrol.Report, error) {
+	return domain.Patrol(ctx, q)
 }

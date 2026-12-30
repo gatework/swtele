@@ -11,6 +11,7 @@ import (
 
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/cli/cachecmd"
+	"github.com/gatework/netops/v2/patrol"
 
 	"github.com/spf13/cobra"
 
@@ -90,7 +91,7 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return fmt.Errorf("%w: %w", ncli.ErrUsage, err) })
 	(ncli.Workflows{
 		Query:    []string{"inventory", "network", "assets", "devices", "device", "port", "locate", "endpoints", "discover", "path", "route", "topology"},
-		Inspect:  []string{"capacity", "errors", "flap", "health", "optics", "report", "risk", "trend"},
+		Inspect:  []string{"patrol", "capacity", "errors", "flap", "health", "optics", "report", "risk", "trend"},
 		Collect:  []string{"collect", "watch"},
 		Evidence: []string{"cache", "snapshot", "evidence", "ledger", "history"},
 		Settings: []string{"settings"},
@@ -101,6 +102,9 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 	root.SetOut(env.Stdout)
 	root.SetErr(env.Stderr)
 	cmd, err := ncli.Execute(ctx, root)
+	if code, ok := patrol.ExitCode(err); ok {
+		return code
+	}
 	// Flag and positional errors skip PersistentPreRunE.
 	if err != nil {
 		configureListResult(cmd)
@@ -147,6 +151,18 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 	}
 }
 
+func validatePatrolFlags(cmd *cobra.Command) error {
+	if cmd.Name() != "patrol" {
+		return nil
+	}
+	for _, name := range []string{"batch", "settings", "no-settings", "env-file", "parallel", "fail-on"} {
+		if cmd.Flags().Changed(name) {
+			return fmt.Errorf("%w: patrol 不支持 --%s，请用 --environment 并按需指定 --before、--after", ncli.ErrUsage, name)
+		}
+	}
+	return nil
+}
+
 func (a *app) root() *cobra.Command {
 	root := &cobra.Command{
 		Use: "swtele", Short: shortRoot, Long: longRoot, Example: rootExamples, Version: ncli.Version(),
@@ -155,6 +171,9 @@ func (a *app) root() *cobra.Command {
 	root.PersistentFlags().IntVar(&a.parallel, "parallel", 0, "在线采集并发设备数")
 	root.PersistentFlags().BoolVar(&a.offline, "offline", false, "只读取本地证据")
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if err := validatePatrolFlags(cmd); err != nil {
+			return err
+		}
 		configureListResult(cmd)
 		if err := validateQuery(cmd, args); err != nil {
 			return err
@@ -197,7 +216,7 @@ func (a *app) root() *cobra.Command {
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	ledger := &cobra.Command{Use: "ledger", Short: "管理设备台账批次"}
 	ledger.AddCommand(a.buildCmd(), a.batchesCmd(), a.diffCmd())
-	root.AddCommand(a.settingsCommand(), a.evidenceCmd())
+	root.AddCommand(a.settingsCommand(), patrol.Command("swtele", Patrol, nboot.Env{App: "swtele", Home: a.env.Home, Environ: a.env.Environ}), a.evidenceCmd())
 	root.AddCommand(a.cacheCommand(cachecmd.Command), a.cacheCommand(cachecmd.Snapshots), ledger, a.inventoryCmd(), a.networkCmd(),
 		rf(a.devicesCmd(), dimsAll, nil), rf(a.deviceCmd(), dimsAll, nil),
 		rf(a.portCmd(), dimsPorts, nil), rf(a.errorsCmd(), dimsErrors, nil), rf(a.opticsCmd(), dimsOptics, nil),
