@@ -3,88 +3,41 @@ package metrics
 import (
 	"cmp"
 	"encoding/json"
-	"fmt"
+	"math"
 	"math/big"
 	"slices"
 	"strconv"
 	"time"
 
-	"github.com/gatework/netops/v2/evidence"
-
 	"github.com/gatework/swtele"
 )
-
-// Metric names a trended number.
-type Metric string
-
-// Metrics: counters grow and are trended by their deltas; gauges are
-// trended by value.
-const (
-	CRC      Metric = "crc"
-	Errors   Metric = "errors"
-	Discards Metric = "discards"
-	Util     Metric = "util"
-	Rx       Metric = "rx"
-	CPU      Metric = "cpu"
-	Memory   Metric = "mem"
-	Temp     Metric = "temp"
-)
-
-// Metrics lists the known metrics.
-func Metrics() []Metric { return []Metric{CRC, Errors, Discards, Util, Rx, CPU, Memory, Temp} }
-
-type measurement struct {
-	dimension   evidence.Dimension
-	counter     func(Port) swtele.Opt[uint64]
-	portGauge   func(Port) swtele.Opt[float64]
-	deviceGauge func(Device) swtele.Opt[float64]
-}
-
-// Each metric reads its value and timestamp from the same dimension.
-var measurements = map[Metric]measurement{
-	CRC:      {dimension: swtele.DimCounters, counter: func(p Port) swtele.Opt[uint64] { return p.CRC }},
-	Errors:   {dimension: swtele.DimCounters, counter: func(p Port) swtele.Opt[uint64] { return p.InErrors }},
-	Discards: {dimension: swtele.DimCounters, counter: func(p Port) swtele.Opt[uint64] { return p.OutDiscards }},
-	Util:     {dimension: swtele.DimRates, portGauge: func(p Port) swtele.Opt[float64] { return p.Util }},
-	Rx:       {dimension: swtele.DimOptics, portGauge: func(p Port) swtele.Opt[float64] { return p.Rx }},
-	CPU:      {dimension: swtele.DimCPU, deviceGauge: func(d Device) swtele.Opt[float64] { return d.CPU }},
-	Memory:   {dimension: swtele.DimMemory, deviceGauge: func(d Device) swtele.Opt[float64] { return d.Memory }},
-	Temp:     {dimension: swtele.DimEnvironment, deviceGauge: func(d Device) swtele.Opt[float64] { return d.Temp }},
-}
-
-// Interrupted reports an explicit failure or partial observation, independent
-// of a timestamp carried by older evidence. An unrequested probe is neutral.
-func (m Metric) Interrupted(d Device) bool {
-	st := d.Coverage.Status(measurements[m].dimension)
-	return st == evidence.StatusFailed || st == evidence.StatusPartial
-}
-
-// Counter reports whether m is a cumulative counter.
-func (m Metric) Counter() bool { return measurements[m].counter != nil }
-
-// PortLevel reports whether m is measured per port.
-func (m Metric) PortLevel() bool {
-	def, ok := measurements[m]
-	return ok && def.deviceGauge == nil
-}
-
-// ParseMetric validates a metric name.
-func ParseMetric(s string) (Metric, error) {
-	if m := Metric(s); slices.Contains(Metrics(), m) {
-		return m, nil
-	}
-	return "", fmt.Errorf("metrics: unknown metric %q", s)
-}
 
 // Point holds one observation. Value keeps the original integer or decimal
 // representation in JSON. A counter's first point and a reset have no delta.
 type Point struct {
 	swtele.CounterChange
-	AfterGap bool                `json:"after_gap,omitempty"`
-	Batch    string              `json:"batch"`
-	At       time.Time           `json:"at"`
-	Value    json.Number         `json:"value"`
-	PerHour  swtele.Opt[float64] `json:"per_hour,omitzero"`
+	SinceClear    swtele.Opt[time.Duration] `json:"-"`
+	WindowSeconds float64                   `json:"window_seconds,omitempty"`
+	AfterGap      bool                      `json:"after_gap,omitempty"`
+	Batch         string                    `json:"batch"`
+	At            time.Time                 `json:"at"`
+	Value         json.Number               `json:"value"`
+	PerHour       swtele.Opt[float64]       `json:"per_hour,omitzero"`
+}
+
+// CompareCounter computes the change and rate using the sample's own
+// clock. A clear can be visible even when the new total exceeds the old.
+func (p *Point) CompareCounter(previous, current swtele.Opt[uint64], elapsed time.Duration) {
+	p.CounterChange = swtele.CounterDelta(previous, current, elapsed)
+	p.PerHour = swtele.Opt[float64]{}
+	if !p.Delta.OK {
+		return
+	}
+	if (swtele.Counters{SinceClear: p.SinceClear}).ClearedDuring(elapsed) {
+		p.CounterChange = swtele.CounterChange{Reset: true}
+		return
+	}
+	p.PerHour = swtele.Some(float64(p.Delta.V) / elapsed.Hours())
 }
 
 // Series is one device or port over the batches.
@@ -137,7 +90,7 @@ func (s Series) Sustained() bool {
 	}
 	for n := 1; n < len(s.Points); n++ {
 		p, q := s.Points[n-1], s.Points[n]
-		if q.AfterGap {
+		if q.AfterGap || !s.Metric.WindowsComparable(p.WindowSeconds, q.WindowSeconds) {
 			return false
 		}
 		switch {
@@ -269,8 +222,12 @@ func (w Window) Trend(m Metric, keep map[string]bool, port func(string) bool) []
 			var gauge swtele.Opt[float64]
 			if def.counter != nil {
 				counter = def.counter(p)
+				sample.SinceClear = p.SinceClear
 			} else {
 				gauge = def.portGauge(p)
+				if m.Windowed() {
+					sample.WindowSeconds = p.Window.Seconds()
+				}
 			}
 			key.port = name
 			addPoint(by, key, d.Name, m, sample, gap, excluded, counter, gauge)
@@ -299,7 +256,7 @@ type observations struct {
 }
 
 func addPoint(by map[seriesKey]*observations, key seriesKey, device string, metric Metric, p Point, gap time.Time, excluded bool, counter swtele.Opt[uint64], gauge swtele.Opt[float64]) {
-	if !counter.OK && !gauge.OK {
+	if !counter.OK && (!gauge.OK || math.IsNaN(gauge.V) || math.IsInf(gauge.V, 0) || metric.Windowed() && gauge.V < 0) {
 		return
 	}
 	portName := key.port
@@ -328,19 +285,16 @@ func addPoint(by map[seriesKey]*observations, key seriesKey, device string, metr
 	}
 	var elapsed time.Duration
 	if n := len(h.series.Points); n > 0 {
-		previous := h.series.Points[n-1].At
-		elapsed = p.At.Sub(previous)
-		if gap.After(previous) {
+		previous := h.series.Points[n-1]
+		elapsed = p.At.Sub(previous.At)
+		if gap.After(previous.At) || !metric.WindowsComparable(previous.WindowSeconds, p.WindowSeconds) {
 			p.AfterGap = true
 			h.last = swtele.Opt[uint64]{}
 		}
 	}
 	if counter.OK {
 		p.Value = json.Number(strconv.FormatUint(counter.V, 10))
-		p.CounterChange = swtele.CounterDelta(h.last, counter, elapsed)
-		if p.Delta.OK {
-			p.PerHour = swtele.Some(float64(p.Delta.V) / elapsed.Hours())
-		}
+		p.CompareCounter(h.last, counter, elapsed)
 		h.last = counter
 	} else {
 		p.Value = json.Number(strconv.FormatFloat(gauge.V, 'g', -1, 64))

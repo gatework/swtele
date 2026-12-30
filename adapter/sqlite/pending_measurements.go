@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"time"
+
+	"github.com/gatework/swtele/metrics"
 )
 
 type pendingMeasurements struct {
@@ -35,7 +37,7 @@ func (w pendingMeasurements) write(ctx context.Context, tx *sql.Tx, s sample) er
 func (w pendingMeasurements) baseline(ctx context.Context, tx *sql.Tx, s sample) error {
 	day := s.at.UTC().Truncate(24 * time.Hour)
 	b := newBucket(s, day)
-	b.observe(s.at.UnixNano(), s.value, s.identityBody, s.name, s.port)
+	b.observe(s.at.UnixNano(), s.value, s.identityBody, s.name, s.port, s.sinceClear, s.windowSeconds)
 	body, err := json.Marshal(b)
 	if err != nil {
 		return storageError("encode pending counter baseline", err)
@@ -59,6 +61,12 @@ func (w pendingMeasurements) baseline(ctx context.Context, tx *sql.Tx, s sample)
 const (
 	sampleRows = `SELECT s.metric,s.host,s.generation,s.port_key,s.sampled,s.batch,s.name,s.port,s.value,s.identity,
 		i.id,i.device_id,i.identity FROM hist_sample s JOIN hist_identity i ON i.id=s.identity WHERE metric=? AND sampled>=? AND sampled<?`
+	clearRows = `SELECT c.metric,c.host,c.generation,c.port_key,c.sampled,c.age_ns,i.id,i.device_id,i.identity
+ FROM hist_counter_clear c JOIN hist_sample s USING(metric,host,generation,port_key,sampled)
+ JOIN hist_identity i ON i.id=s.identity WHERE metric=? AND sampled>=? AND sampled<?`
+	windowRows = `SELECT w.metric,w.host,w.generation,w.port_key,w.sampled,w.window_seconds,i.id,i.device_id,i.identity
+ FROM hist_rate_window w JOIN hist_sample s USING(metric,host,generation,port_key,sampled)
+ JOIN hist_identity i ON i.id=s.identity WHERE metric=? AND sampled>=? AND sampled<?`
 	insertSample = "INSERT INTO hist_sample VALUES(?,?,?,?,?,?,?,?,?,?)"
 	dayRows      = `SELECT d.metric,d.host,d.generation,d.port_key,d.day,d.summary,d.carry,d.identity,d.sealed,
 		i.id,i.device_id,i.identity FROM hist_day d JOIN hist_identity i ON i.id=d.identity WHERE metric=? AND day>=? AND day<?`
@@ -72,8 +80,8 @@ func (h *History) copyMetrics(ctx context.Context, tx *sql.Tx, w MetricWindow) e
 		return err
 	}
 	if !w.Daily {
-		query, args := metricQuery(sampleRows, "", w.Metric, w.From, w.To, w.Filter)
-		if err := h.copyMetricRows(ctx, tx, query, args, insertSample); err != nil {
+		query, args := metricQuery("", "", w.Metric, w.From, w.To, w.Filter)
+		if err := h.copySamples(ctx, tx, query, args, w.Metric); err != nil {
 			return err
 		}
 	}
@@ -144,8 +152,22 @@ func (h *History) copyOpenDay(ctx context.Context, tx *sql.Tx, s sample) error {
 	if !needed {
 		return nil
 	}
-	query := sampleRows + " AND host=? AND generation=? AND port_key=?"
-	return h.copyMetricRows(ctx, tx, query, []any{s.metric, lo, hi, s.host, s.generation, s.key}, insertSample)
+	return h.copySamples(ctx, tx, " AND host=? AND generation=? AND port_key=?", []any{s.metric, lo, hi, s.host, s.generation, s.key}, s.metric)
+}
+
+// The overlay must carry reset evidence from existing points as well as
+// newly indexed ones, particularly when rebuilding a day out of order.
+func (h *History) copySamples(ctx context.Context, tx *sql.Tx, where string, args []any, m metrics.Metric) error {
+	if err := h.copyMetricRows(ctx, tx, sampleRows+where, args, insertSample); err != nil {
+		return err
+	}
+	if m.Windowed() && !h.legacyWindows {
+		return h.copyMetricRows(ctx, tx, windowRows+where, args, insertWindow)
+	}
+	if m.Counter() && !h.legacyClears {
+		return h.copyMetricRows(ctx, tx, clearRows+where, args, insertClear)
+	}
+	return nil
 }
 
 func (h *History) copyMetricRows(ctx context.Context, tx *sql.Tx, query string, args []any, insert string) error {

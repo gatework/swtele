@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/catalog"
@@ -19,23 +20,37 @@ type Terminal struct {
 
 // Segment describes the evidence for one hop. Carriage is separate from wiring.
 type Segment struct {
-	From     Terminal `json:"from"`
-	To       Terminal `json:"to"`
-	Kind     string   `json:"kind"`
-	Evidence string   `json:"evidence"`
-	Carriage string   `json:"vlan_carriage,omitempty"`
-	Members  []string `json:"members,omitempty"`
+	window          sampleWindow
+	From            Terminal `json:"from"`
+	To              Terminal `json:"to"`
+	Kind            string   `json:"kind"`
+	Evidence        string   `json:"evidence"`
+	Carriage        string   `json:"vlan_carriage,omitempty"`
+	ReverseCarriage string   `json:"reverse_vlan_carriage,omitempty"`
+	// Confirmed distinguishes bilateral observation from manual corroboration.
+	Confirmed bool     `json:"confirmed,omitempty"`
+	Members   []string `json:"members,omitempty"`
+}
+
+// TargetOutcome summarizes only the shortest physical branches shown for
+// one target. A permitted branch says nothing about failure independence.
+type TargetOutcome struct {
+	Target   string `json:"target"`
+	Physical bool   `json:"physical"`
+	Carriage string `json:"vlan_carriage,omitempty"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 // AccessTree contains paths to targets and links which could not be followed.
 type AccessTree struct {
 	// StartEvidence identifies the declaration behind a manual starting point.
-	Reason        string      `json:"reason,omitempty"`
-	Targets       []string    `json:"suggested_targets,omitempty"`
-	StartEvidence string      `json:"start_evidence,omitempty"`
-	Scope         string      `json:"scope,omitempty"`
-	Start         string      `json:"start"`
-	Branches      [][]Segment `json:"branches,omitempty"`
+	Reason        string          `json:"reason,omitempty"`
+	Targets       []string        `json:"suggested_targets,omitempty"`
+	StartEvidence string          `json:"start_evidence,omitempty"`
+	Scope         string          `json:"scope,omitempty"`
+	Start         string          `json:"start"`
+	Outcomes      []TargetOutcome `json:"outcomes,omitempty"`
+	Branches      [][]Segment     `json:"branches,omitempty"`
 	// Partial contains observed or declared physical branches when the target is unreachable.
 	Partial   [][]Segment `json:"partial_branches,omitempty"`
 	Gaps      []Segment   `json:"gaps,omitempty"`
@@ -44,6 +59,7 @@ type AccessTree struct {
 
 // AccessMap indexes observed and declared cabling. Keys use management addresses for ledger nodes.
 type AccessMap struct {
+	skew      time.Duration
 	edges     map[string][]Segment
 	aliases   map[string]string
 	ambiguous map[string][]string
@@ -63,54 +79,15 @@ func nodeEnd(e topology.End) Terminal {
 	return Terminal{Node: e.Name, Port: e.Port}
 }
 
-func linkCarriage(a, b topology.End, vlan int) string {
-	oa, ka := portCarriage(a, vlan)
-	ob, kb := portCarriage(b, vlan)
-	if !oa || !ob {
-		return "blocked"
-	}
-	if !ka || !kb {
-		return "unknown"
-	}
-	return "allowed"
-}
-
-func portCarriage(e topology.End, vlan int) (ok, known bool) {
-	if e.Device == nil {
-		return true, false
-	}
-	ok, known = carries(e.Device, e.Port, vlan)
-	if !ok {
-		return false, true
-	}
-	stp := &e.Device.L2.STP
-	checked := !stp.Enabled.Or(true)
-	portKey := swtele.InterfaceKey(e.Port)
-	var aggKey string
-	if i := e.Device.Interfaces.Get(e.Port); i != nil && i.Aggregate != "" {
-		aggKey = swtele.InterfaceKey(i.Aggregate)
-	}
-	for _, p := range stp.Ports {
-		key := swtele.InterfaceKey(p.Port)
-		if key != portKey && (aggKey == "" || key != aggKey) {
-			continue
-		}
-		if p.Down {
-			return false, true
-		}
-		switch strings.ToLower(strings.TrimSpace(p.State)) {
-		case "blocking", "discarding", "blocked", "learning", "listening", "disabled":
-			return false, true
-		case "forwarding":
-			checked = true
-		}
-	}
-	return true, known && checked
-}
-
 // BuildAccessMap indexes a single time-consistent view for tracing access paths.
 func BuildAccessMap(l *ledger.Ledger, g *topology.Graph, c catalog.Snapshot, site, scope string, vlan int) *AccessMap {
-	m := &AccessMap{edges: map[string][]Segment{}, aliases: map[string]string{}, ambiguous: map[string][]string{}}
+	return BuildAccessMapWithin(l, g, c, site, scope, vlan, 0)
+}
+
+// BuildAccessMapWithin keeps physical links when samples cannot establish a
+// forwarding path. A positive skew additionally bounds the whole branch.
+func BuildAccessMapWithin(l *ledger.Ledger, g *topology.Graph, c catalog.Snapshot, site, scope string, vlan int, skew time.Duration) *AccessMap {
+	m := &AccessMap{skew: skew, edges: map[string][]Segment{}, aliases: map[string]string{}, ambiguous: map[string][]string{}}
 	b := selectScope(c, site, scope)
 	if !b.valid {
 		return m
@@ -121,7 +98,14 @@ func BuildAccessMap(l *ledger.Ledger, g *topology.Graph, c catalog.Snapshot, sit
 		if !b.link(link) {
 			continue
 		}
-		s := Segment{From: nodeEnd(link.A), To: nodeEnd(link.B), Kind: "physical", Evidence: string(link.State), Carriage: linkCarriage(link.A, link.B, vlan)}
+		s := Segment{
+			From: nodeEnd(link.A), To: nodeEnd(link.B), Kind: "physical", Evidence: string(link.State),
+			Confirmed: link.State == topology.Confirmed,
+			Carriage:  LinkCarriage(link.A, link.B, vlan), ReverseCarriage: LinkCarriage(link.B, link.A, vlan),
+		}
+		if !s.Confirmed || !segmentEvidence(&s.window, link, skew) {
+			s.Carriage, s.ReverseCarriage = "unknown", "unknown"
+		}
 		if link.A.Device == nil {
 			link = link.Reversed()
 		}
@@ -150,6 +134,14 @@ func BuildAccessMap(l *ledger.Ledger, g *topology.Graph, c catalog.Snapshot, sit
 	m.links = list
 	m.indexEdges(l, list)
 	return m
+}
+
+func segmentEvidence(win *sampleWindow, link topology.Link, skew time.Duration) bool {
+	if link.A.Device == nil || link.B.Device == nil {
+		return false
+	}
+	hops := []Hop{{Device: link.A.Device, Out: link.A.Port}, {Device: link.B.Device, In: link.B.Port}}
+	return includeLinks(win, hops) && win.Within(skew)
 }
 
 // accessScope binds a catalog scope to observed switches through its declared
@@ -310,14 +302,81 @@ func (m *AccessMap) Trace(start, to string) AccessTree {
 		return t
 	}
 	// Walk shortest paths independently to each core. Equal-cost uplinks survive.
+	missing := false
 	for _, target := range targets {
+		startIndex := len(t.Branches)
 		m.traceTarget(&t, target)
+		outcome := targetOutcome(target, t.Branches[startIndex:], t.Truncated, m.skew)
+		t.Outcomes = append(t.Outcomes, outcome)
+		missing = missing || !outcome.Physical
 	}
-	if len(t.Branches) == 0 {
-		t.Gaps = nil
+	if missing {
 		m.tracePartial(&t)
 	}
 	return t
+}
+
+func targetOutcome(target string, branches [][]Segment, truncated bool, skew time.Duration) TargetOutcome {
+	r := TargetOutcome{Target: target, Physical: len(branches) > 0}
+	switch {
+	case truncated:
+		r.Reason = "达到路径展开上限，未完成核对"
+	case !r.Physical:
+		r.Reason = "未找到连续物理路径，请核对邻居和接线"
+	case len(branches[0]) == 0:
+		r.Reason = "起点即目标，无需跨设备"
+	default:
+		r.Carriage = "blocked"
+		for _, branch := range branches {
+			switch branchCarriage(branch, skew) {
+			case "allowed":
+				r.Carriage = "allowed"
+				return r
+			case "unknown":
+				r.Carriage = "unknown"
+			}
+		}
+		if r.Carriage == "blocked" {
+			r.Reason = "所列物理路径均有阻断，请核对端口、VLAN 和生成树"
+		} else {
+			r.Reason = "已找到物理路径，VLAN 转发证据不足"
+		}
+	}
+	return r
+}
+
+func branchCarriage(branch []Segment, skew time.Duration) string {
+	status := "allowed"
+	var win sampleWindow
+	for _, s := range branch {
+		win = win.With(s.window.First).With(s.window.Last)
+		switch {
+		case !s.Confirmed:
+			status = "unknown"
+		case s.Carriage == "blocked":
+			return "blocked"
+		case s.Carriage != "allowed":
+			status = "unknown"
+		}
+	}
+	if !win.Within(skew) {
+		return "unknown"
+	}
+	return status
+}
+
+// ResultStatus reports whether each requested target has at least one
+// evidenced forward path. Local targets need no inter-switch links.
+func (t AccessTree) ResultStatus() string {
+	if t.Truncated || len(t.Outcomes) == 0 || t.StartEvidence != "" || t.Reason != "" {
+		return "partial"
+	}
+	for _, target := range t.Outcomes {
+		if !target.Physical || target.Target != t.Start && target.Carriage != "allowed" {
+			return "partial"
+		}
+	}
+	return "ok"
 }
 
 func (m *AccessMap) neighborTargets(node string) []string {
@@ -386,9 +445,10 @@ func (m *AccessMap) tracePartial(t *AccessTree) {
 			}
 		}
 	}
+	leaves := 0
 	var walk func(string, []Segment)
 	walk = func(n string, branch []Segment) {
-		if len(t.Partial) >= 64 {
+		if leaves >= 64 {
 			t.Truncated = true
 			return
 		}
@@ -409,7 +469,12 @@ func (m *AccessMap) tracePartial(t *AccessTree) {
 			hasNext = true
 			walk(e.To.Node, append(branch, e))
 		}
-		if !hasNext && len(branch) > 0 {
+		if !hasNext {
+			leaves++
+		}
+		if !hasNext && len(branch) > 0 && !slices.ContainsFunc(t.Outcomes, func(o TargetOutcome) bool {
+			return o.Physical && o.Target == n
+		}) {
 			t.Partial = append(t.Partial, slices.Clone(branch))
 		}
 	}

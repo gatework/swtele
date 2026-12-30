@@ -18,8 +18,8 @@ github.com/gatework/fabric v0.35.0 h1:tCdcTeuccscHysRf99yVSPLslGoWhi49j9t9qUO5KZ
 github.com/gatework/fabric v0.35.0/go.mod h1:ga4QLDAxBA/2Yq+mUHFB7wTLyIyD4VecaG8l3KCrHBM=
 github.com/gatework/net-connector v0.32.0 h1:LU99cvnyEMg4T1dHVGqFcWV4FBFUtiarlscyFRLjZcQ=
 github.com/gatework/net-connector v0.32.0/go.mod h1:kx1KN3iK4eAXSuQhwtQHYnSNkJBW0bRU+mZMPlzj8PA=
-github.com/gatework/netops/v2 v2.13.0 h1:S/SBXcLDR0jded7DJvoujo+U9x8c3RZhfr6DDqYcxAo=
-github.com/gatework/netops/v2 v2.13.0/go.mod h1:DAqw7fU2RkBxaTRtdcweHUl1BmdHXS0tpS80EUN23Ew=
+github.com/gatework/netops/v2 v2.14.0 h1:Arh+Tpoo0odQc41nwPJSUERulZ9e5hq6MX/w2bruaJo=
+github.com/gatework/netops/v2 v2.14.0/go.mod h1:DAqw7fU2RkBxaTRtdcweHUl1BmdHXS0tpS80EUN23Ew=
 github.com/gatework/netparse v0.6.0 h1:8wpeCNfQNHvcI4cdMAuE5zT0vise1s81FmR8omMvfEQ=
 github.com/gatework/netparse v0.6.0/go.mod h1:D/xNQj0CPW8xjXNNQ/36sgw3MDpjFTH20KP/aAjF5yI=
 github.com/gatework/wireless v0.32.0 h1:BMKrSqp26BAgQHwfCuDrrEJ4OWG8DZdGwrHDnwIAuxY=

@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/gatework/netops/v2/parse"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/vendors/internal/clidoc"
 )
@@ -12,6 +13,8 @@ import (
 // ifHeader: "Ethernet1/1 is up", "Ethernet1/14 is down (XCVR not
 // inserted)", "Vlan2 is up, line protocol is up, autostate enabled".
 var ifHeader = regexp.MustCompile(`^(\S+) is (up|down|admin down|administratively down)(?:\s*\((.*)\))?(?:, line protocol is (up|down))?`)
+
+var minimumLinks = regexp.MustCompile(`(?i)^minimum links(?:\s+is|:)?\s+([0-9]+)(?:\s+\(default\))?$`)
 
 type ifRule struct {
 	re *regexp.Regexp
@@ -101,7 +104,7 @@ var ifIgnored = regexp.MustCompile(`^(?:` + strings.Join([]string{
 	`Keepalive .*`, `ARP type: .*`, `L3 in Switched:`, `L3 out Switched:`, `ucast: .*`, `mcast: .*`,
 	`Last link flapped never`, `\d+ seconds input rate .*`, `Hardware(?: is|:) .*`, `admin state is .*`,
 	`Dedicated Interface`, `Port-Channel`, `Lacp .*`, `LACP .*`, `Down Reason: .*`, `Belongs to .*`,
-	`Active members in this channel: .*`, `Members in this channel: .*`, `minimum links .*`,
+	`Active members in this channel: .*`, `Members in this channel: .*`,
 	`Last \d+ seconds? .*`, `(?:Rx|Tx) pause .*`, `Rx\s+\d+.*`, `Tx\s+\d+.*`, `Internet Address is .*`,
 	`MTU \d+ bytes.*`, `Port mode is .*`, `Auto-Negotiation .*`, `FEC mode is .*`, `Lane .*`,
 	`Debounce Time .*`, `Link Down count .*`, `Last link down .*`, `Last link up .*`, `Rx Down .*`,
@@ -160,7 +163,7 @@ func decodeInterface(doc *clidoc.Doc, st *state) {
 		doc.Mark(block[0])
 		b := &ifBlock{}
 		for _, l := range block[1:] {
-			if doc.CounterClear(l, &i.Counters) || doc.CiscoRate(l, &i.Rates) || decodeIfLine(l.Text, i, b) {
+			if decodeMinLinks(st, doc, l, i) || doc.CounterClear(l, &i.Counters) || doc.CiscoRate(l, &i.Rates) || decodeIfLine(l.Text, i, b) {
 				doc.Mark(l)
 			}
 		}
@@ -168,6 +171,26 @@ func decodeInterface(doc *clidoc.Doc, st *state) {
 			i.Admin = swtele.StateUp
 		}
 	}
+}
+
+func decodeMinLinks(st *state, doc *clidoc.Doc, l parse.Line, i *swtele.Interface) bool {
+	if i.Kind != swtele.KindAggregate {
+		return false
+	}
+	match := minimumLinks.FindStringSubmatch(strings.TrimSpace(l.Text))
+	if match == nil {
+		return false
+	}
+	if st.minLinks == nil {
+		st.minLinks = map[string]swtele.Opt[int]{}
+	}
+	n := clidoc.Int(match[1])
+	if prior, seen := st.minLinks[i.Key()]; !n.OK || seen && prior != n {
+		doc.Degrade(swtele.DimInterfaces, clidoc.IssueValue, &l)
+		n = swtele.Opt[int]{}
+	}
+	st.minLinks[i.Key()] = n
+	return true
 }
 
 func decodeIfLine(raw string, i *swtele.Interface, b *ifBlock) bool {

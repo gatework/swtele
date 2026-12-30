@@ -8,6 +8,7 @@ import (
 
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/set"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
 	"github.com/gatework/swtele/delta"
@@ -174,6 +175,48 @@ func TestAddressTablesIncludeObservationIdentity(t *testing.T) {
 	var tables, devices int
 	if err := db.QueryRowContext(ctx, "SELECT count(DISTINCT arp), count(DISTINCT t.device_id) FROM hist_member m JOIN hist_table t ON t.id=m.arp").Scan(&tables, &devices); err != nil || tables != 2 || devices != 1 {
 		t.Fatalf("address generations %d, operator IDs %d: %v", tables, devices, err)
+	}
+}
+
+func TestConfigPortChangePersistsAfterDetailExpiry(t *testing.T) {
+	t.Parallel()
+	ctx, h := t.Context(), archiveForTest(t)
+	at := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	id := device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1")}
+	var prior delta.Batch
+	for i, batch := range []string{"first", "next"} {
+		p := counterBatch(batch, at.Add(time.Duration(i)*time.Hour), id, 1)
+		d := p.Ledger.ByMgmt(id.Mgmt)
+		collected := d.Observed.Add(-time.Minute)
+		d.Observe(swtele.DimConfig, evidence.StatusComplete)
+		d.Collect(swtele.DimConfig, collected)
+		d.Config = &swtele.DeviceConfig{At: collected, TimeBasis: "observation", Source: ledger.ConfigSourceSnapshot,
+			Ports: map[string]*swtele.PortConfig{"GE1/0/1": {
+				Mode: swtele.ModeTrunk, Allowed: new(set.New(set.Range[int]{Min: 10 + i, Max: 20 + i})),
+			}}}
+		current := delta.Batch{Ledger: p.Ledger, Manifest: p.Manifest}
+		if i > 0 {
+			result := delta.Compare(prior, current, nil, nil)
+			p.Previous, p.Changes, p.Gaps = result.From, result.Changes, result.Gaps
+		}
+		if err := h.Put(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		prior = current
+	}
+	expired, err := h.Prune(ctx, at.AddDate(0, 0, 40), history.DefaultRetention(), false)
+	if err != nil || expired.Details != 2 || expired.Changes != 0 {
+		t.Fatalf("detail expiry: %+v %v", expired, err)
+	}
+	rows, err := h.Changes(ctx, at, at.Add(2*time.Hour))
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows=%+v err=%v", rows, err)
+	}
+	r := rows[0]
+	if r.Kind != delta.ConfigPort || r.DeviceID != "edge" || r.Previous != "first" || r.Batch != "next" ||
+		r.Port != swtele.InterfaceKey("GE1/0/1") || r.Field != "allowed" || r.Added != "21" || r.Removed != "10" ||
+		r.Before != "10-20" || r.After != "11-21" || !r.BeforeAt.Equal(at.Add(-time.Minute)) || !r.AfterAt.Equal(at.Add(59*time.Minute)) {
+		t.Fatalf("lost structured configuration history: %+v", r)
 	}
 }
 

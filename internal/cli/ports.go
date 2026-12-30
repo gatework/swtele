@@ -10,9 +10,12 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/report"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/query"
 	"github.com/gatework/swtele/topology"
 )
@@ -50,9 +53,9 @@ func (f *portFilters) add(cmd *cobra.Command) {
 }
 
 // portStateText distinguishes observed operating modes from a missing state.
-func portStateText(i *swtele.Interface, cfg *swtele.PortConfig) string {
-	if i.Disabled(cfg) {
-		return stateText(i, cfg)
+func portStateText(i *swtele.Interface) string {
+	if i.Admin == swtele.StateDown {
+		return stateText(i)
 	}
 	switch i.Oper {
 	case swtele.StateStandby:
@@ -62,7 +65,7 @@ func portStateText(i *swtele.Interface, cfg *swtele.PortConfig) string {
 	case swtele.StateMonitoring:
 		return "镜像监控"
 	case swtele.StateUp, swtele.StateDown:
-		return stateText(i, cfg)
+		return stateText(i)
 	case swtele.StateUnknown:
 		return "未知"
 	}
@@ -144,53 +147,231 @@ func (f *portFilters) predicate(cmd *cobra.Command) (query.Port, error) {
 	return query.All(ps...), nil
 }
 
+func (s *session) ports() []query.PortRow {
+	q := s.q
+	q.MaxSkew = s.v.Manifest.ObservationSkew
+	if !s.runtime {
+		round := s.v.Manifest.Round()
+		q.Round = &round
+	}
+	return q.Ports(s.devs)
+}
+
 func (a *app) portCmd() *cobra.Command {
 	var f portFilters
 	var o outFlags
+	var detail bool
 	cmd := &cobra.Command{
-		Use: "port [选择器...]", Aliases: []string{"端口"}, Short: shortPort,
+		Use: "port [设备 端口 | 选择器...]", Aliases: []string{"端口"}, Short: shortPort,
 		Example: "  swtele port SW01                       # 一台设备的端口台账\n" +
-			"  swtele port SW01 --port GE1/0/1        # 单个端口详情\n" +
-			"  swtele port role=access --idle 30d     # 可回收的闲置口\n" +
+			"  swtele port SW01 GE1/0/1               # 查看端口结论和维护核查入口\n" +
+			"  swtele port SW01 GE1/0/1 --detail      # 展开单个端口详情\n" +
+			"  swtele port role=access --idle 30d     # 列出回收候选及待核实项\n" +
 			"  swtele port --role edge --macs-above 5 # 疑似私接交换机的接入口\n" +
 			"  swtele port --no-desc                  # up 但缺描述的端口",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			selectors, exact, err := f.portArgs(cmd, args)
+			if err != nil {
+				return err
+			}
+			if detail && f.port == "" {
+				return invalid("--detail 需要指定一个端口，例如 port SW01 GE1/0/1 --detail")
+			}
 			pred, err := f.predicate(cmd)
 			if err != nil {
 				return err
 			}
-			s, err := a.portTopologySession(cmd, args, f.growing || f.port != "", 1)
+			if exact && a.refresh[cmd].needsTargets() {
+				selectors, err = a.singlePortTarget(cmd, selectors)
+				if err != nil {
+					return err
+				}
+			}
+			s, err := a.portTopologySession(cmd, selectors, f.growing || f.port != "", 1)
 			if err != nil {
 				return err
 			}
-			a.requirePreviousSample(f.growing && s.v.Prev == nil)
-			all := s.q.Ports(s.devs)
-			rows := query.Filter(all, pred)
-			if f.port != "" && len(rows) == 1 && a.human(&o) && o.sort == "" && !o.paged() {
-				return a.printPort(cmd, s, rows[0])
-			}
-			t := &report.Table{Columns: []string{"设备", "端口", "状态", "速率", "模式", "VLAN", "描述", "聚合", "角色", "邻居", "终端", "CRC"}}
-			for _, r := range rows {
-				i := r.Port
-				mode := "-"
-				if i.Switching != nil {
-					mode = dash(modeText[i.Switching.Mode])
+			if exact {
+				if len(s.devs) != 1 {
+					return invalid("当前范围匹配 %d 台设备，请改用唯一的管理 IP", len(s.devs))
 				}
-				t.Add(r.Device.Name(), i.Name, portStateText(i, r.Config), speed(i.Speed), mode, vlanText(i), dash(i.Desc), dash(i.Aggregate),
-					dash(roleText[r.Role]), peerText(r.Peer, r.HasPeer), strconv.Itoa(r.MACs), count(i.Counters.CRC))
+				i := s.devs[0].Interfaces.Get(f.port)
+				if i == nil {
+					return invalid("该设备未观测到端口 %s，请核对端口名和接口采集记录", f.port)
+				}
+				if i.Kind != swtele.KindPhysical && i.Kind != swtele.KindAggregate && i.Kind != swtele.KindMgmt {
+					return invalid("端口查询支持物理口、聚合口和管理口，请核对 %s 的接口类型", f.port)
+				}
 			}
-			return emitProjected(a, &o, "端口台账", t, rows, summarizePort, matched(len(rows), len(all), "个端口"), s.dataNote())
+			return a.listPorts(cmd, s, &o, f, pred, exact && !detail)
 		},
 	}
 	f.add(cmd)
+	cmd.Flags().BoolVar(&detail, "detail", false, "展开单个端口的流量、错包、配置和风险证据")
 	o.add(cmd, 200)
 	return cmd
+}
+
+func (a *app) listPorts(cmd *cobra.Command, s *session, o *outFlags, f portFilters, pred query.Port, brief bool) error {
+	a.requirePreviousSample(f.growing && s.v.Prev == nil)
+	all := s.ports()
+	rows := query.Filter(all, pred)
+	if f.port != "" && len(rows) == 1 && a.human(o) && o.sort == "" && !o.paged() {
+		r := rows[0]
+		if brief {
+			a.printPortSummary(s, r)
+		} else if err := a.printPort(cmd, s, r); err != nil {
+			return err
+		}
+		if f.idle != "" {
+			fmt.Fprintln(a.out(), "回收候选，待核实", idleReviewText(query.IdleGaps(r)))
+		}
+		return a.maintenanceFollowUp(cmd, s, r.Device, r.Port)
+	}
+	if f.idle != "" {
+		return a.idlePorts(o, s, rows, len(all))
+	}
+	t := &report.Table{Columns: []string{"设备", "端口", "状态", "速率", "模式", "VLAN", "描述", "聚合", "角色", "邻居", "终端", "CRC"}}
+	for _, r := range rows {
+		i := r.Port
+		mode := "-"
+		if i.Switching != nil {
+			mode = dash(modeText[i.Switching.Mode])
+		}
+		t.Add(r.Device.Name(), i.Name, portStateText(i), speed(i.Speed), mode, vlanText(i), dash(i.Desc), dash(i.Aggregate),
+			dash(roleText[r.Role]), peerText(r.Peer, r.HasPeer), strconv.Itoa(r.MACs), count(i.Counters.CRC))
+	}
+	err := emitProjected(a, o, "端口台账", t, rows, s.portProjection(), matched(len(rows), len(all), "个端口"), s.dataNote())
+	if f.port != "" {
+		return err
+	}
+	return a.followUp(cmd, s, err)
+}
+
+// Positional shorthand is an exact identity lookup. Never pass an interface
+// name to the selector parser, which would OR it with the device expression.
+func (f *portFilters) portArgs(cmd *cobra.Command, args []string) ([]string, bool, error) {
+	if len(args) != 2 || !swtele.ValidPortName(args[1]) {
+		if len(args) == 2 && strings.Contains(args[1], "/") && !strings.Contains(args[1], "=") {
+			if _, err := netip.ParsePrefix(args[1]); err != nil {
+				return nil, false, invalid("请指定准确的接口名，例如 GE1/0/1")
+			}
+		}
+		return args, false, nil
+	}
+	if cmd.Flags().Changed("port") {
+		return nil, false, invalid("位置参数和 --port 不能同时指定端口")
+	}
+	host := strings.TrimSpace(args[0])
+	if host == "" || strings.ContainsAny(host, "*?[]=, /\t\r\n") {
+		return nil, false, invalid("单口查询请指定唯一设备名、ID 或管理 IP，按选择器筛选请用 --port")
+	}
+	f.port = args[1]
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []string{"ip=" + ip.Unmap().String()}, true, nil
+	}
+	return []string{"hostname=" + host, "id=" + host}, true, nil
+}
+
+// Resolve before any live operation. Freeze the one selected management
+// address so a stored hostname alias cannot expand the dial list.
+func (a *app) singlePortTarget(cmd *cobra.Command, selectors []string) ([]string, error) {
+	sel, err := selectDevices(cmd, selectors)
+	if err != nil {
+		return nil, err
+	}
+	r, err := a.queryResources(cmd.Context(), a.refresh[cmd])
+	if err != nil {
+		return nil, err
+	}
+	if r.Inventory == nil {
+		return nil, invalid("单口在线查询需要设备清单")
+	}
+	ids := sel.inventory(r.Inventory)
+	if len(ids) != 1 {
+		return nil, invalid("清单匹配 %d 台设备，请改用唯一的管理 IP", len(ids))
+	}
+	return []string{"ip=" + ids[0].Mgmt.String()}, nil
+}
+
+func (a *app) printPortSummary(s *session, r query.PortRow) {
+	d, i := r.Device, r.Port
+	line := func(format string, args ...any) { fmt.Fprintln(a.out(), term.SingleLine(fmt.Sprintf(format, args...))) }
+	role := roleText[r.Role]
+	if r.Role == topology.RoleUnused {
+		role = "用途待核实"
+	}
+	line("%s %s　%s，%s，速率 %s", d.Name(), i.Name, portStateText(i), role, speed(i.Speed))
+	if i.Desc != "" {
+		line("描述 %s", i.Desc)
+	}
+	logical := i
+	group := i.Aggregate
+	if group != "" {
+		logical = d.Interfaces.Get(group)
+	} else if i.Kind == swtele.KindAggregate {
+		group = i.Name
+	}
+	if group != "" {
+		active := "选中状态待核实"
+		if !s.runtime {
+			if b := s.v.MaintenanceBundle(d, group, i.Name); b.ActiveBefore != nil {
+				active = fmt.Sprintf("已核实 %d 个活动成员", *b.ActiveBefore)
+				if b.ActiveAfter != nil && *b.ActiveAfter == 0 {
+					active += "，移除后无活动成员"
+				} else if slices.Contains(b.Risks, "min_links") {
+					active += "，移除后低于最小活动成员数"
+				}
+			}
+		}
+		line("聚合 %s　%s", group, active)
+	}
+	if logical != nil && logical.Switching != nil {
+		line("模式 %s，PVID %s，VLAN %s", dash(modeText[logical.Switching.Mode]), dash(optInt(logical.Switching.PVID)), vlanText(logical))
+	}
+	peer := peerText(r.Peer, r.HasPeer)
+	if r.Peer.Ambiguous {
+		peer = "多个邻居，待核实"
+	} else if !r.HasPeer {
+		peer = "未观测到邻居"
+	}
+	macs := "MAC 数待核实"
+	if s.runtime && d.Coverage.Complete(swtele.DimMAC) || !s.runtime && s.v.Measurements().Ref(d, i.Name, swtele.DimMAC).Gap == "" {
+		macs = fmt.Sprintf("学习到 %d 个 MAC", r.MACs)
+	}
+	line("邻居 %s，%s", peer, macs)
+	if diff := query.Drift(r); len(diff) > 0 {
+		line("配置和运行态不一致　%s", strings.Join(driftText(diff), "、"))
+	}
+	if growth, ok := query.Growth(r); ok && growth > 0 {
+		line("输入错误较上一批次增长 %d", growth)
+	}
+	line("%s", s.dataNote())
+}
+
+func (a *app) idlePorts(o *outFlags, s *session, rows []query.PortRow, total int) error {
+	t := &report.Table{Columns: []string{"设备", "端口", "状态", "断开记录", "描述", "待核实"}}
+	for _, r := range rows {
+		duration, never, _ := query.DownFor(r)
+		when := since(duration)
+		if never {
+			when = "设备未记录链路变化"
+		}
+		t.Add(r.Device.Name(), r.Port.Name, portStateText(r.Port), when, dash(r.Port.Desc), idleReviewText(query.IdleGaps(r)))
+	}
+	project := s.portProjection()
+	return emitProjected(a, o, "端口回收候选", t, rows, func(r query.PortRow) observedPort {
+		p := project(r)
+		duration, never, _ := query.DownFor(r)
+		p.Idle = &idleCandidate{ReviewRequired: true, DownSeconds: int64(duration.Seconds()), Never: never, Gaps: query.IdleGaps(r)}
+		return p
+	}, matched(len(rows), total, "个端口"), "仅列回收候选，请先核对业务预留和接线", s.dataNote())
 }
 
 // printPort is the detail view of one port.
 func (a *app) printPort(cmd *cobra.Command, s *session, r query.PortRow) error {
 	w, d, i := a.out(), r.Device, r.Port
-	fmt.Fprintf(w, "%s %s：%s，速率 %s %s，MTU %s\n", d.Name(), i.Name, portStateText(i, r.Config), speed(i.Speed), dash(duplexText[i.Duplex]), dash(optInt(i.MTU)))
+	fmt.Fprintf(w, "%s %s：%s，速率 %s %s，MTU %s\n", d.Name(), i.Name, portStateText(i), speed(i.Speed), dash(duplexText[i.Duplex]), dash(optInt(i.MTU)))
 	fmt.Fprintf(w, "描述：%s\n", dash(i.Desc))
 	fmt.Fprintf(w, "类型：%s，介质 %s，MAC %s，拓扑角色 %s", dash(kindText[i.Kind]), dash(i.Media), dash(i.MAC.String()), dash(roleText[r.Role]))
 	if i.Aggregate != "" {
@@ -203,15 +384,19 @@ func (a *app) printPort(cmd *cobra.Command, s *session, r query.PortRow) error {
 	for _, ad := range i.Addresses {
 		fmt.Fprintf(w, "地址：%s %s\n", ad.Prefix, dash(i.VRF))
 	}
-	if c := r.Config; c != nil {
+	if r.Config != nil {
+		c := r.Config.Intent()
 		cfg := fmt.Sprintf("配置意图：模式 %s", dash(modeText[c.Mode]))
-		if c.Allowed != nil && !c.Allowed.IsEmpty() {
-			cfg += "，VLAN " + c.Allowed.Compact()
+		if c.PVID > 0 {
+			cfg += "，PVID " + strconv.Itoa(c.PVID)
 		}
-		if c.Aggregate != "" {
+		if c.Allowed != "" {
+			cfg += "，VLAN " + c.Allowed
+		}
+		if c.Aggregate != "" && c.Aggregate != "none" {
 			cfg += "，聚合 " + c.Aggregate
 		}
-		if shut, ok := c.Shutdown.Get(); ok && shut {
+		if c.Admin == swtele.StateDown {
 			cfg += "，shutdown"
 		}
 		fmt.Fprintln(w, cfg)
@@ -250,7 +435,7 @@ func printCounters(a *app, r query.PortRow) {
 			fmt.Fprintf(w, " 出 %.1f Mb/s", rt.OutBps.V/1e6)
 		}
 	}
-	if load := r.Port.Utilization(r.Config).Peak(); load.OK {
+	if load := r.Port.Utilization(nil).Peak(); load.OK {
 		fmt.Fprintf(w, "（利用率 %s）", percent(load.V))
 	}
 	fmt.Fprintln(w)
@@ -305,7 +490,7 @@ func (s *session) attachedIPs(d *swtele.Device, e swtele.MACEntry) []string {
 	return ips
 }
 
-var driftNames = map[string]string{"mode": "端口模式", "vlans": "允许 VLAN", "admin": "管理状态", "aggregate": "聚合归属"}
+var driftNames = map[string]string{"mode": "端口模式", "pvid": "PVID", "vlans": "允许 VLAN", "admin": "管理状态", "aggregate": "聚合归属"}
 
 func driftText(kinds []string) []string {
 	out := make([]string, len(kinds))
@@ -342,7 +527,7 @@ func (a *app) errorsCmd() *cobra.Command {
 				return err
 			}
 			a.requirePreviousSample(f.growing && s.v.Prev == nil)
-			all := s.q.Ports(s.devs)
+			all := s.ports()
 			rows := query.Filter(all, pred)
 			// Up ports first: errors on a dead port are history; then the
 			// growing ones, then the worst share of errored packets.
@@ -353,7 +538,7 @@ func (a *app) errorsCmd() *cobra.Command {
 					cmp.Compare(y.Port.Counters.InboundErrorRate().Or(-1), x.Port.Counters.InboundErrorRate().Or(-1)))
 			})
 			if f.kind != "" {
-				return a.emitCounterKind(&o, s, rows, f.kind, len(all))
+				return a.errorFollowUp(cmd, s, rows, a.emitCounterKind(&o, s, rows, f.kind, len(all)))
 			}
 
 			t := &report.Table{Columns: []string{"设备", "端口", "状态", "CRC", "输入错误", "入包", "错误率", "较上批增长", "描述", "邻居"}}
@@ -362,14 +547,14 @@ func (a *app) errorsCmd() *cobra.Command {
 				if g, ok := query.Growth(r); ok {
 					grow = strconv.FormatUint(g, 10)
 				}
-				t.Add(r.Device.Name(), i.Name, portStateText(i, r.Config), count(i.Counters.CRC), count(i.Counters.In.Errors), count(i.Counters.In.Packets),
+				t.Add(r.Device.Name(), i.Name, portStateText(i), count(i.Counters.CRC), count(i.Counters.In.Errors), count(i.Counters.In.Packets),
 					rateText(i.Counters.InboundErrorRate()), grow, dash(i.Desc), peerText(r.Peer, r.HasPeer))
 			}
 			notes := []string{matched(len(rows), len(all), "个端口"), s.dataNote()}
 			if s.v.Prev == nil {
 				notes = append(notes, "提示：没有上一批次，无法判断错包是否仍在增长")
 			}
-			return emitProjected(a, &o, "错包端口", t, rows, summarizePort, notes...)
+			return a.errorFollowUp(cmd, s, rows, emitProjected(a, &o, "错包端口", t, rows, s.portProjection(), notes...))
 		},
 	}
 	f.add(cmd)
@@ -393,7 +578,7 @@ func (a *app) emitCounterKind(o *outFlags, s *session, rows []query.PortRow, kin
 		t.Columns = append(t.Columns, label, label+"增长")
 	}
 	for _, r := range rows {
-		cells := []string{r.Device.Name(), r.Port.Name, portStateText(r.Port, r.Config)}
+		cells := []string{r.Device.Name(), r.Port.Name, portStateText(r.Port)}
 		for _, v := range query.ReadCounters(r, kind) {
 			delta := count(v.Delta)
 			if v.Reset {
@@ -408,11 +593,12 @@ func (a *app) emitCounterKind(o *outFlags, s *session, rows []query.PortRow, kin
 		notes = append(notes, "提示：没有上一批次，无法判断计数是否仍在增长")
 	}
 	type entry struct {
-		portSummary
+		observedPort
 		Counters []query.CounterReading `json:"counters"`
 	}
+	project := s.portProjection()
 	return emitProjected(a, o, "端口计数", t, rows, func(r query.PortRow) entry {
-		return entry{summarizePort(r), query.ReadCounters(r, kind)}
+		return entry{project(r), query.ReadCounters(r, kind)}
 	}, notes...)
 }
 
@@ -429,6 +615,39 @@ func observedEnd(e topology.End) portEnd {
 		p.Mgmt = e.Device.Identity.Mgmt
 	}
 	return p
+}
+
+type idleCandidate struct {
+	ReviewRequired bool     `json:"review_required"`
+	DownSeconds    int64    `json:"down_seconds,omitempty"`
+	Never          bool     `json:"never_flapped,omitempty"`
+	Gaps           []string `json:"gaps,omitempty"`
+}
+
+type observedPort struct {
+	portSummary
+	Idle         *idleCandidate            `json:"idle,omitempty"`
+	DeviceKey    string                    `json:"device_key"`
+	Observations []workflow.ObservationRef `json:"observations,omitempty"`
+}
+
+// Keep a read tied to its original publication, even for an inherited port.
+// Live results have no stable batch and deliberately omit observation links.
+func (s *session) portProjection() func(query.PortRow) observedPort {
+	var index *workflow.MeasurementIndex
+	return func(r query.PortRow) observedPort {
+		o := observedPort{portSummary: summarizePort(r), DeviceKey: swtele.ObservationKey(r.Device.Identity)}
+		if s.runtime || s.v.Ledger.Batch == "" {
+			return o
+		}
+		if index == nil {
+			index = s.v.Measurements()
+		}
+		for _, dim := range []evidence.Dimension{swtele.DimInterfaces, swtele.DimCounters} {
+			o.Observations = append(o.Observations, index.Ref(r.Device, r.Port.Name, dim))
+		}
+		return o
+	}
 }
 
 type portSummary struct {
@@ -461,4 +680,23 @@ func summarizePort(r query.PortRow) portSummary {
 		s.Peer = &p
 	}
 	return s
+}
+
+func (a *app) errorFollowUp(cmd *cobra.Command, s *session, rows []query.PortRow, err error) error {
+	if len(rows) == 1 {
+		return a.portFollowUp(cmd, s, err, rows[0].Device.Identity.Mgmt.String(), rows[0].Port.Name)
+	}
+	return a.followUp(cmd, s, err)
+}
+
+func idleReviewText(gaps []string) string {
+	labels := map[string]string{
+		"interfaces": "接口状态", "flap": "链路变动", "neighbors": "邻居", "mac": "MAC 表", "aggregates": "聚合",
+		"stp": "生成树", "config": "配置", "sample_window": "采样时间", "uptime": "开机时长", "port_mode": "端口模式", "description": "端口描述",
+	}
+	names := []string{"业务预留和接线"}
+	for _, gap := range gaps {
+		names = append(names, cmp.Or(labels[gap], gap))
+	}
+	return strings.Join(names, "、")
 }

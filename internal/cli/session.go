@@ -23,6 +23,7 @@ import (
 	"github.com/gatework/swtele/internal/bootstrap"
 	"github.com/gatework/swtele/internal/workflow"
 	"github.com/gatework/swtele/ledger"
+	"github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/query"
 	"github.com/gatework/swtele/topology"
 )
@@ -99,7 +100,12 @@ func (a *app) writeQuery(result any) error {
 
 func (a *app) writeQueryEvidence(result, evidence any) error {
 	state, ok := result.(interface{ ResultStatus() string })
-	if !ok || state.ResultStatus() != "partial" || a.batch != "" || a.freshness == nil || len(a.freshness.Devices) == 0 || len(a.freshness.Devices) > maxRefresh {
+	if !ok || state.ResultStatus() != "partial" || a.historicalQuery || a.batch != "" || a.freshness == nil || len(a.freshness.Devices) == 0 || len(a.freshness.Devices) > maxRefresh {
+		return a.invocation.WriteResult(result, evidence)
+	}
+	if rows, ok := result.(locations); ok && slices.ContainsFunc(rows, func(row located) bool {
+		return row.ScopeAmbiguous || row.Confidence == locate.Ambiguous
+	}) {
 		return a.invocation.WriteResult(result, evidence)
 	}
 	// Keep previews inside the observed scope. A historical query or an
@@ -214,7 +220,9 @@ func (a *app) querySession(cmd *cobra.Command, args []string, withPrev bool, tar
 		return s, nil
 	}
 	a.recordLedgerGaps(s, sp, len(gaps))
-	if a.json && (sp == nil || !sp.live) {
+	if cmd.Name() == "duty" {
+		a.freshness = &queryFreshness{Batch: v.Ledger.Batch}
+	} else if a.json && (sp == nil || !sp.live) {
 		a.freshness = ledgerFreshness(s, s.devs, sp)
 		a.freshness.Devices = append(a.freshness.Devices, gaps...)
 	}

@@ -389,6 +389,7 @@ func (round *CollectionRound) readProducerMember(ctx context.Context, snap *over
 
 // CollectionPlan is the read-only projection of the selectors and producer inventories.
 type CollectionPlan struct {
+	EmptyReason string                    `json:"empty_reason,omitempty"`
 	Kind        string                    `json:"kind,omitempty"`
 	Concurrency *nboot.ResolvedCollection `json:"concurrency,omitempty"`
 	// InventorySize counts the frozen inventory before selection, including
@@ -489,7 +490,9 @@ func (r *Resources) PlanCollection(ctx context.Context, selectors ...device.Sele
 		plan.Sources = appendUnconfigured(plan.Sources, sources)
 		return plan, ctx.Err()
 	}
-	if r.runtime == nil && r.Environment != nil && r.Environment.Inventory != "" && plan.InventorySize == 0 {
+	// An initialized empty inventory is a valid preview even without a
+	// named environment. A missing collector on a populated scope still fails.
+	if r.runtime == nil && plan.InventorySize == 0 && (r.Inventory != nil || r.Environment != nil && r.Environment.Inventory != "") {
 		return plan, ctx.Err()
 	}
 	targets, batch, err := r.collectionTargets(ctx, selectors...)

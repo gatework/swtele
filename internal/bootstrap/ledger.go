@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
-	"time"
 
+	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
 	nsnap "github.com/gatework/netops/v2/store/snapshot"
 
 	"github.com/gatework/swtele"
@@ -38,7 +40,7 @@ func (r *Resources) BuildLedger(ctx context.Context, id, configID, forwardingFil
 		if err != nil {
 			return workflow.ImportResult{}, err
 		}
-		overlay := &configSet{set: configs, runtime: inv, members: map[netip.Addr]nsnap.Member{}}
+		overlay := &configSet{set: configs, members: map[netip.Addr]nsnap.Member{}}
 		for _, m := range configs.Manifest.Members {
 			overlay.members[m.Device.Mgmt] = m
 		}
@@ -87,21 +89,23 @@ func (s *runtimeSet) Load(ctx context.Context, h netip.Addr) (capture.Capture, e
 
 type configSet struct {
 	set     *nsnap.Set
-	runtime *device.Inventory
 	members map[netip.Addr]nsnap.Member
 }
 
-func (s *configSet) TimeBasis(h netip.Addr) string { return s.members[h].TimeBasis }
-
-func (s *configSet) Config(ctx context.Context, h netip.Addr) (string, time.Time, bool, error) {
-	m, ok := s.members[h]
-	id, _ := s.runtime.ByAddr(h)
-	if !ok || m.Status != "available" || !ledger.SameMember(m.Device, id) {
-		return "", time.Time{}, false, fmt.Errorf("snapshot: missing or conflicting configuration for %s", h)
+func (s *configSet) ConfigFor(ctx context.Context, id device.Device) (config.Backup, string, error) {
+	m, ok := s.members[id.Mgmt]
+	if !ok {
+		return config.Backup{}, "", failure.New(failure.CodeIncomplete, "configuration snapshot")
 	}
-	body, _, err := s.set.ReadConfig(ctx, h)
+	if !ledger.SameMember(m.Device, id) || m.Identity == cache.IdentityMismatch || m.Status == "identity_conflict" {
+		return config.Backup{}, "", failure.New(failure.CodeDrifted, "configuration snapshot")
+	}
+	if m.Status != "available" || m.Source == cache.SourceFallback || m.Source != "" && !m.Source.Available() {
+		return config.Backup{}, "", failure.New(failure.CodeIncomplete, "configuration snapshot")
+	}
+	body, _, err := s.set.ReadConfig(ctx, id.Mgmt)
 	if err != nil {
-		return "", time.Time{}, false, err
+		return config.Backup{}, "", err
 	}
-	return body, m.ObservedAt, true, nil
+	return config.Backup{Device: swtele.ObservationKey(m.Device), Source: ledger.ConfigSourceSnapshot, Text: body, At: m.ObservedAt}, m.TimeBasis, nil
 }

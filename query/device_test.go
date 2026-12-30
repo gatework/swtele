@@ -42,3 +42,29 @@ func TestStaleConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestUplinksAreDirectionalLogicalAttachments(t *testing.T) {
+	t.Parallel()
+	local, core, access, peer := routeDevice("192.0.2.1"), routeDevice("192.0.2.2"), routeDevice("192.0.2.3"), routeDevice("192.0.2.4")
+	local.Identity.Role, core.Identity.Role, access.Identity.Role, peer.Identity.Role = "distribution", "core", "access", "distribution"
+	for _, d := range []*swtele.Device{local, core, access, peer} {
+		d.Identity.Name = d.Identity.Mgmt.String()
+		d.Observe(swtele.DimNeighbors, evidence.StatusComplete)
+		d.Collect(swtele.DimNeighbors, d.Observed)
+	}
+	for name, d := range map[string]*swtele.Device{"GE1/0/1": core, "GE1/0/2": core, "GE1/0/3": access, "GE1/0/4": peer} {
+		p := local.Interfaces.Ensure(name)
+		p.Kind = swtele.KindPhysical
+		if d == core {
+			p.Aggregate = "Po1"
+		}
+		d.Interfaces.Ensure(name).Kind = swtele.KindPhysical
+		local.Neighbors = append(local.Neighbors, swtele.Neighbor{LocalPort: name, Protocol: "lldp", System: d.Name(), Port: name})
+		d.Neighbors = append(d.Neighbors, swtele.Neighbor{LocalPort: name, Protocol: "lldp", System: local.Name(), Port: name})
+	}
+	ctx := routeContext(local, core, access, peer)
+	rows := ctx.DeviceRows([]*swtele.Device{local, core})
+	if rows[0].ConfirmedLinks != 4 || rows[0].UpstreamPeers != 1 || rows[0].UnknownDirection != 1 || !query.SingleUplink()(rows[0]) || rows[1].Uplinks != 0 {
+		t.Fatal(rows)
+	}
+}

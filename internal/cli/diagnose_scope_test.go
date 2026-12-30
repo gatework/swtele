@@ -1,0 +1,107 @@
+package cli
+
+import (
+	"bytes"
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/diagnosis"
+	"github.com/gatework/swtele/locate"
+	"github.com/gatework/swtele/path"
+)
+
+func TestDiagnosticScopePreservesRouteBranches(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(10, 0)
+	a := swtele.New(device.Device{Name: "edge", Mgmt: netip.MustParseAddr("192.0.2.1")}, at)
+	b := swtele.New(device.Device{Name: "edge", Mgmt: netip.MustParseAddr("192.0.2.2")}, at)
+	middle := netip.MustParseAddr("192.0.2.3")
+	via := swtele.NextHop{Action: "via", Interface: "Ethernet8", Address: netip.MustParseAddr("203.0.113.3")}
+	route := path.RouteBranch{
+		Steps: []path.RouteStep{{
+			Device: "transit", Mgmt: middle, VRF: "red", Lookup: netip.MustParseAddr("198.51.100.2"),
+			Prefix: netip.MustParsePrefix("198.51.100.0/24"), ObservedAt: at,
+			NextHop: via,
+		}},
+		Stop:      path.RouteStop{Device: "edge", Mgmt: b.Identity.Mgmt, VRF: "blue", Reason: "到达目的网关的直连接口"},
+		Delivered: true,
+	}
+	trace := path.Result{Status: path.Found,
+		FromBranches: []path.Branch{{Hops: []path.Hop{{Device: a, Name: a.Name(), In: "GE1/0/1", Out: "Vlan10"}}}},
+		ToBranches:   []path.Branch{{Hops: []path.Hop{{Device: b, Name: b.Name(), In: "Vlan20", Out: "GE1/0/2"}}}},
+		Routes:       []path.RouteBranch{route},
+	}
+	d := diagnosticSnapshot{scope: map[string][]string{}}
+	d.traceScope(trace)
+	if !slices.Equal(d.scope["192.0.2.1"], []string{"GE1/0/1", "Vlan10"}) ||
+		!slices.Equal(d.scope["192.0.2.2"], []string{"Vlan20", "GE1/0/2"}) ||
+		!slices.Equal(d.scope["192.0.2.3"], []string{"Ethernet8"}) {
+		t.Fatalf("missing ports in routed diagnosis: %v", d.scope)
+	}
+	var text bytes.Buffer
+	app := app{env: Env{Stdout: &text}}
+	app.printDiagnosis(d.result, true)
+	for _, field := range []string{"三层路径", "源端 1", "目的端 1", "transit red", "198.51.100.0/24"} {
+		if !strings.Contains(text.String(), field) || strings.Contains(text.String(), "0 跳") {
+			t.Fatalf("route display missing %q: %s", field, text.String())
+		}
+	}
+	trace.Routes = append(trace.Routes, route)
+	trace.Status = path.Partial
+	d = diagnosticSnapshot{scope: map[string][]string{}}
+	d.traceScope(trace)
+	if len(d.scope) != 0 || len(d.result.Path.Routes) != 2 || len(d.result.Gaps) == 0 {
+		t.Fatalf("ambiguous branches changed collection scope or lost evidence: %+v", d)
+	}
+}
+
+func TestDiagnosticNextStepIsPinnedAndUnambiguous(t *testing.T) {
+	t.Parallel()
+	l, batch := diagnosticLedger(t)
+	args := []string{"diag", "edge", "--port", "GE1/0/1", "--symptom", "loss", "--batch", batch, "--offline"}
+	body := diagnosticCLI(t, l.home, 0, args...)
+	if strings.Count(body, "下一步 ") != 1 || !strings.Contains(body, "--batch "+batch) || strings.Contains(body, "--collect") {
+		t.Fatalf("unbounded primary action: %s", body)
+	}
+	if body := diagnosticCLI(t, l.home, 0, append(args, "--detail")...); strings.Count(body, "下一步 ") < 2 {
+		t.Fatalf("missing detailed follow-ups: %s", body)
+	}
+	var out bytes.Buffer
+	a := app{env: Env{Stdout: &out, Suite: true}, envFile: "network.env"}
+	if cmd := a.diagnosticCommand(nil, batch, "locate", "192.0.2.1"); !strings.HasPrefix(cmd, "netops swtele locate ") || !strings.Contains(cmd, "--env-file network.env") {
+		t.Fatalf("suite or environment lost: %s", cmd)
+	}
+	d := diagnosticSnapshot{ambiguous: true}
+	d.result.Locations = []diagnosticEnd{{Confidence: locate.Ambiguous, Candidates: []diagnosis.Subject{{Device: "edge", Mgmt: "192.0.2.1", Port: "GE1/0/1"}}}}
+	d.result.Commands, d.result.Actions = a.diagnosticCommands(nil, &d, diagnosticOptions{})
+	a.printDiagnosis(d.result, false)
+	if !strings.Contains(out.String(), "候选 edge 192.0.2.1 GE1/0/1") || strings.Contains(out.String(), "下一步") || len(d.result.Actions) != 0 {
+		t.Fatalf("ambiguous follow-up: %s", out.String())
+	}
+}
+
+func TestDiagnosticDeviceAmbiguityKeepsSelection(t *testing.T) {
+	t.Parallel()
+	l := newRiskLedger(t)
+	at := time.Unix(200, 0)
+	a, b, hidden := counterSwitch(at, 1), counterSwitch(at, 2), counterSwitch(at, 3)
+	a.Identity.Site, b.Identity.Site, hidden.Identity.Site = "east", "east", "west"
+	b.Identity.Mgmt, hidden.Identity.Mgmt = netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.3")
+	batch := l.save(t, hidden, b, a)
+	args := []string{"diag", "edge", "--site", "east", "--batch", batch}
+	text := diagnosticCLI(t, l.home, 0, args...)
+	if strings.Count(text, "候选 edge") != 2 || !strings.Contains(text, "192.0.2.1") || !strings.Contains(text, "192.0.2.2") ||
+		strings.Contains(text, "192.0.2.3") || strings.Contains(text, "下一步") || strings.Contains(text, "--vrf") {
+		t.Fatalf("incorrectly scoped candidates: %s", text)
+	}
+	var r diagnosticResult
+	l.run(t, 1, &r, args...)
+	if len(r.Locations) != 1 || len(r.Locations[0].Candidates) != 2 || len(r.Commands)+len(r.Actions)+len(r.Checks) != 0 {
+		t.Fatalf("ambiguous device inspected: %+v", r)
+	}
+}

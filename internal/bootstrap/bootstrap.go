@@ -31,6 +31,7 @@ import (
 	"github.com/gatework/swtele/adapter/snapshot"
 	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/priority"
 	"github.com/gatework/swtele/vendors"
 )
 
@@ -42,6 +43,8 @@ const App = "swtele"
 
 // Config describes the selected environment’s config/swtele.yml. Every field is optional.
 type Config struct {
+	Priority           string              `yaml:"priority,omitempty"`
+	Alerts             AlertSettings       `yaml:"alerts,omitempty"`
 	ObservationSources []ObservationSource `yaml:"observation_sources,omitempty"`
 	ObservationSkew    time.Duration       `yaml:"observation_skew,omitempty"`
 	HistoryRetention   history.Retention   `yaml:"history_retention,omitempty"`
@@ -66,7 +69,7 @@ type Config struct {
 	HistoryDays int `yaml:"history_days"`
 	// RetentionBatches is how many ledger batches to keep (default 30).
 	RetentionBatches *int `yaml:"retention_batches"`
-	// Configs supplies configuration backups for online collection.
+	// Configs is the optional backup directory for collectors without a native configuration read.
 	Configs string `yaml:"configs"`
 	// Online collection: SSH settings, concurrency, per-device timeout,
 	// and whether to collect the decoded but not yet lab-verified extra
@@ -109,6 +112,8 @@ type Webhook struct {
 
 // Resources are the wired dependencies of one run.
 type Resources struct {
+	Priority      priority.Policy
+	Alerts        AlertStore
 	Logger        *slog.Logger
 	boot          nboot.Env
 	settings      Settings
@@ -202,10 +207,7 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 
 	r := &Resources{Logger: opts.Logger, boot: env, settings: opts, Environment: profile, Config: cfg, Path: path, Data: data, ConfigsDir: resolve(cfg.Configs), EventsFile: resolve(cfg.EventsFile),
 		Location: cfg.location()}
-	if err := r.bindStorePaths(); err != nil {
-		return nil, err
-	}
-	if err := r.openApp(ctx, opts.ReadOnly); err != nil {
+	if err := r.prepareStore(ctx, resolve(cfg.Priority), opts.ReadOnly); err != nil {
 		return nil, err
 	}
 	credentials := r.roundCredentials(ctx)
@@ -250,6 +252,15 @@ func LoadSettings(ctx context.Context, env nboot.Env, opts Settings) (*Resources
 	return r, nil
 }
 
+// CollectionConfigDir selects an overlay only for legacy collectors. The
+// native collector proves or fails its own configuration read for every target.
+func (r *Resources) CollectionConfigDir(override string) string {
+	if _, native := r.App.Collector.(*collector); native || r.App.Collector == nil {
+		return ""
+	}
+	return cmp.Or(override, r.ConfigsDir)
+}
+
 // Credentials are memoized only for the duration of one collection.
 func (r *Resources) roundCredentials(ctx context.Context) credentialSource {
 	env, opts, profile, path := r.boot, r.settings, r.Environment, r.Path
@@ -264,6 +275,20 @@ func (r *Resources) roundCredentials(ctx context.Context) credentialSource {
 		}
 		return values, nil
 	})
+}
+
+func (r *Resources) prepareStore(ctx context.Context, priorityPath string, readOnly bool) error {
+	if err := r.bindStorePaths(); err != nil {
+		return err
+	}
+	if err := r.loadPriority(ctx, priorityPath); err != nil {
+		return fmt.Errorf("%w: %w", nboot.ErrConfig, err)
+	}
+	if err := r.openApp(ctx, readOnly); err != nil {
+		return err
+	}
+	r.Alerts = r.alertStore()
+	return nil
 }
 
 // FastDimensions identifies short-lived measurements independently of the

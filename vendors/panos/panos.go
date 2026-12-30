@@ -142,8 +142,11 @@ func decodeInterfaces(doc *clidoc.Doc, st *state) {
 			if m[5] == "up" {
 				i.Oper = swtele.StateUp
 			}
-			if sp := clidoc.Int(m[3]); sp.OK {
-				i.Speed = swtele.Some(uint64(sp.V) * 1_000_000)
+			if sp := m[3]; !clidoc.Null(sp) && !strings.EqualFold(sp, "ukn") && !strings.EqualFold(sp, "auto") {
+				i.Speed = clidoc.Speed(sp)
+				if !i.Speed.OK {
+					doc.Degrade(swtele.DimInterfaces, clidoc.IssueValue, &l)
+				}
 			}
 			switch m[4] {
 			case "full":

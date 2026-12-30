@@ -198,12 +198,18 @@ func (a *app) refreshSelection(cmd *cobra.Command, s *session, sel selection, di
 	if err != nil {
 		return nil, err
 	}
-	targets, err := refreshTargets(ctx, app, base, sel)
+	triage, _ := cmd.Flags().GetBool("triage")
+	var targets []*swtele.Device
+	if triage {
+		_, targets, err = triagePlan(ctx, s.r, base, dims, age, sel)
+	} else {
+		targets, err = refreshTargets(ctx, app, base, sel)
+	}
 	if err != nil {
 		return nil, err
 	}
 	events, finish := a.collectionProgress(cmd)
-	res, v, err := a.refreshAndPublish(ctx, s.r, app, base, workflow.RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, Inventory: true, Events: events})
+	res, v, err := a.refreshAndPublish(ctx, s.r, app, base, workflow.RefreshRequest{Devices: targets, Dims: dims, MaxAge: age, Inventory: true, Events: events, StrictReuse: triage})
 	if errors.Is(err, workflow.ErrRefreshLimit) {
 		return nil, errors.Join(invalid("查询补采超过 %d 台上限，请缩小选择范围或用 swtele collect --all 全量采集", maxRefresh), finish(""))
 	}

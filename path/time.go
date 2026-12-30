@@ -24,11 +24,14 @@ func accessWindow(win sampleWindow, end locate.Location, gw locate.Gateway) samp
 }
 
 func includeLinks(w *sampleWindow, hops []Hop) bool {
-	if len(hops) < 2 {
-		return true
-	}
 	for _, h := range hops {
-		dims := []evidence.Dimension{swtele.DimNeighbors, swtele.DimInterfaces, swtele.DimSTP}
+		if len(hops) == 1 && h.VLAN == 0 {
+			continue // A local router address has no L2 terminal.
+		}
+		dims := []evidence.Dimension{swtele.DimInterfaces, swtele.DimSTP}
+		if len(hops) > 1 {
+			dims = append(dims, swtele.DimNeighbors)
+		}
 		for _, port := range []string{h.In, h.Out} {
 			i := h.Device.Interfaces.Get(port)
 			if i != nil && (i.Aggregate != "" || i.Kind == swtele.KindAggregate) || h.Device.Aggregate(port) != nil {

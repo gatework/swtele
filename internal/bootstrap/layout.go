@@ -56,7 +56,7 @@ func checkManagedSettings(env nboot.Env, cfg Config, path string) error {
 			return err
 		}
 	}
-	for _, p := range []string{cfg.Inventory, cfg.Policy, cfg.Lifecycle, cfg.OUIFile} {
+	for _, p := range []string{cfg.Inventory, cfg.Priority, cfg.Policy, cfg.Lifecycle, cfg.OUIFile} {
 		if p != "" {
 			if err := env.CheckConfigPath(resolve(p)); err != nil {
 				return err

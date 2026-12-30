@@ -245,3 +245,27 @@ func TestStoneOSPercentageOnly(t *testing.T) {
 		t.Errorf("memory usage = %v, %v", got, ok)
 	}
 }
+
+func TestPANOSHardwareSpeed(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		speed  string
+		bps    swtele.Opt[uint64]
+		status evidence.Status
+	}{
+		{"1000", swtele.Some(uint64(1_000_000_000)), evidence.StatusComplete},
+		{"auto", swtele.Opt[uint64]{}, evidence.StatusComplete},
+		{"ukn", swtele.Opt[uint64]{}, evidence.StatusComplete},
+		{"--", swtele.Opt[uint64]{}, evidence.StatusComplete},
+		{"unknown", swtele.Opt[uint64]{}, evidence.StatusComplete},
+		{"-1", swtele.Opt[uint64]{}, evidence.StatusPartial},
+		{"18446744073710", swtele.Opt[uint64]{}, evidence.StatusPartial},
+		{"18446744073709551616", swtele.Opt[uint64]{}, evidence.StatusPartial},
+	} {
+		d, r := decodeResponse(t, vendors.PANOS, capture.Output{Command: "show interface all", Raw: "ethernet1/1 10 " + tc.speed + "/full/up 00:11:22:33:44:55\n"})
+		i := d.Interfaces.Get("ethernet1/1")
+		if i == nil || !i.Up() || i.Speed != tc.bps || r.Status != tc.status || d.Coverage.Status(swtele.DimInterfaces) != tc.status || !d.Coverage.Status(swtele.DimAddresses).Complete() {
+			t.Errorf("speed %q: interface %+v, report %+v", tc.speed, i, r)
+		}
+	}
+}

@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/gatework/fabric v0.35.0
 	github.com/gatework/net-connector v0.32.0
-	github.com/gatework/netops/v2 v2.13.0
+	github.com/gatework/netops/v2 v2.14.0
 	github.com/gatework/netparse v0.6.0
 	github.com/gatework/wireless v0.32.0
 	github.com/gofrs/flock v0.13.2

@@ -1,5 +1,5 @@
 // Package capacity summarizes the port capacity of devices: how many
-// ports are in use, which have been idle long enough to reclaim, and
+// ports are in use, which merit an idle-port review, and
 // which run hot.
 package capacity
 
@@ -17,17 +17,21 @@ type Options struct {
 	// IdleDays is how long a down port must have been down to count as
 	// idle (default 30).
 	IdleDays int
+	MaxSkew  time.Duration
+	// Coverage limits reviews to evidence included in the current publication.
+	Coverage *evidence.Coverage
 	// HotPercent is the utilization of a hot port (default 70).
 	HotPercent float64
 }
 
-// Idle is a port that can be reclaimed.
+// Idle is a candidate requiring ownership and reservation checks.
 type Idle struct {
 	Port string `json:"port"`
 	Desc string `json:"description,omitempty"`
 	// Since is how long the port has been down; zero when it never came up.
 	Since time.Duration `json:"since,omitempty"`
 	Never bool          `json:"never_up,omitempty"`
+	Gaps  []string      `json:"gaps,omitempty"`
 }
 
 // Hot is a port running above the threshold.
@@ -68,31 +72,41 @@ func Device(d *swtele.Device, o Options) Summary {
 		s := d.Coverage.Status(dim)
 		return s.Complete() || s == evidence.StatusNotRequested
 	}
+	coverage := d.Coverage
+	if o.Coverage != nil {
+		coverage = *o.Coverage
+	}
 	measured := available(swtele.DimInterfaces) && available(swtele.DimRates)
 	downtime := available(swtele.DimFlap)
 	s := Summary{Device: d.Name(), Mgmt: d.Identity.Mgmt.String()}
+	intent := d.Config.PortIndex()
+	occupied := occupiedPorts(d)
 	for _, i := range d.Interfaces.All() {
 		if i.Kind != swtele.KindPhysical {
 			continue
 		}
 		s.Physical++
-		cfg := d.Config.Port(i.Name)
 		switch {
-		case i.Disabled(cfg):
+		case i.Admin == swtele.StateDown:
 			s.Disabled++ // shut down on purpose: not a port to reclaim
 		case i.Up():
 			s.Up++
-			if load := i.Utilization(cfg).Peak(); measured && load.OK && load.V >= o.HotPercent {
+			if load := i.Utilization(nil).Peak(); measured && load.OK && load.V >= o.HotPercent {
 				s.Hot = append(s.Hot, Hot{Port: i.Name, Desc: i.Desc, Percent: load.V, Speed: i.Speed.V})
 			}
 		case i.Oper == swtele.StateDown:
 			s.Down++
-			if !d.SparePort(i, cfg) {
+			cfg, present := intent[i.Key()]
+			if occupied[i.Key()] || present && cfg == nil || !d.SparePort(i, cfg) {
 				continue
 			}
 			s.Spare++
-			if since, never, ok := i.DownFor(cfg, d.CollectedAt(swtele.DimFlap)); downtime && ok && (never || int(since/(24*time.Hour)) >= o.IdleDays) {
-				s.Idle = append(s.Idle, Idle{Port: i.Name, Desc: i.Desc, Since: since, Never: never})
+			since, never, ok := i.DownFor(cfg, d.CollectedAt(swtele.DimFlap))
+			if never && d.System.Uptime.OK && int(d.System.Uptime.V/(24*time.Hour)) < o.IdleDays {
+				continue
+			}
+			if downtime && ok && (never || int(since/(24*time.Hour)) >= o.IdleDays) {
+				s.Idle = append(s.Idle, Idle{Port: i.Name, Desc: i.Desc, Since: since, Never: never, Gaps: d.IdleGaps(i, coverage, o.MaxSkew)})
 			}
 		default:
 			s.Other++
@@ -100,4 +114,19 @@ func Device(d *swtele.Device, o Options) Summary {
 	}
 	slices.SortFunc(s.Hot, func(a, b Hot) int { return cmp.Or(cmp.Compare(b.Percent, a.Percent), cmp.Compare(a.Port, b.Port)) })
 	return s
+}
+
+// Build once per device. A large forwarding table should not be scanned
+// again for every disconnected access port.
+func occupiedPorts(d *swtele.Device) map[string]bool {
+	occupied := map[string]bool{}
+	for _, m := range d.L2.MACs {
+		if m.OnPort() {
+			occupied[swtele.InterfaceKey(m.Port)] = true
+		}
+	}
+	for _, n := range d.Neighbors {
+		occupied[swtele.InterfaceKey(n.LocalPort)] = true
+	}
+	return occupied
 }

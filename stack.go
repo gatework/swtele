@@ -14,12 +14,13 @@ const (
 
 // Stack is a multi-member system: an IRF fabric, a vPC pair or an HA pair.
 type Stack struct {
-	Kind    StackKind   `json:"kind"`
-	Domain  string      `json:"domain,omitempty"`
-	MAC     MAC         `json:"mac,omitzero"`
-	Members []Member    `json:"members,omitempty"`
-	Links   []StackLink `json:"links,omitempty"`
-	MAD     *MAD        `json:"mad,omitempty"`
+	Kind     StackKind        `json:"kind"`
+	Domain   string           `json:"domain,omitempty"`
+	MAC      MAC              `json:"mac,omitzero"`
+	Members  []Member         `json:"members,omitempty"`
+	Links    []StackLink      `json:"links,omitempty"`
+	Topology []StackAdjacency `json:"topology,omitempty"`
+	MAD      *MAD             `json:"mad,omitempty"`
 }
 
 // Member is one stack member.
@@ -33,7 +34,18 @@ type Member struct {
 	Desc string `json:"description,omitempty"`
 }
 
+// StackAdjacency describes one logical IRF port as seen by its member.
+// A physical cable is not a second logical edge. The peer port is not
+// inferred from port numbering, especially in a two-member ring.
+type StackAdjacency struct {
+	Member   int      `json:"member"`
+	Port     int      `json:"port"`
+	State    State    `json:"state,omitempty"`
+	Neighbor Opt[int] `json:"neighbor,omitzero"`
+}
+
 // StackLink is one physical port bound to a stack port.
+// Port is zero when the device supplied only the member and interface.
 type StackLink struct {
 	Member    int    `json:"member"`
 	Port      int    `json:"port"`

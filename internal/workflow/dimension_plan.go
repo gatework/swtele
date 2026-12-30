@@ -60,7 +60,7 @@ func (a *App) pendingDimensions(v *View, req RefreshRequest) map[netip.Addr][]ev
 		// A file-only import can attest its model using the input digest
 		// without per-command receipts. Never use this compatibility path
 		// for explicit collection, including dry-run.
-		legacy := !req.ExplicitDimensions && v.Manifest.CollectionID == "" && v.Manifest.Inputs[host.String()].Valid()
+		legacy := !req.StrictReuse && !req.ExplicitDimensions && v.Manifest.CollectionID == "" && v.Manifest.Inputs[host.String()].Valid()
 		var pending []evidence.Dimension
 		for _, dim := range supported {
 			one := []evidence.Dimension{dim}

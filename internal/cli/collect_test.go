@@ -485,3 +485,28 @@ func TestCollectionScopeReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectionLegacyConfigDirectory(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	a := &app{env: Env{Home: t.TempDir(), Now: time.Now, Stdout: io.Discard, Stderr: io.Discard}}
+	r, err := a.load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	online := refreshInputs(t, time.Now().UTC())
+	r.App.Collector = online
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, online.input.Host.String()+".cfg"), []byte("sysname leaf\nreturn"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.ConfigsDir = filepath.Join(dir, "missing")
+	cr, ir, err := a.collectOnce(ctx, r, device.Selector{}, dir, workflow.CollectionEvents{}, nil)
+	if err != nil || ir.Configured != 1 {
+		t.Fatalf("legacy collector overlay: configured=%d err=%v", ir.Configured, err)
+	}
+	d := cr.View.Ledger.ByMgmt(online.input.Host)
+	if d.Config == nil || d.Config.Source != ledger.ConfigSourceExternal || !d.CollectedAt(swtele.DimConfig).IsZero() {
+		t.Fatal("legacy configuration lost its origin")
+	}
+}

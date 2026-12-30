@@ -1,6 +1,7 @@
 package swtele
 
 import (
+	"net/netip"
 	"regexp"
 	"strings"
 	"sync"
@@ -83,4 +84,26 @@ func interfaceKey(name string) string {
 		}
 	}
 	return profiles.Interfaces().Key(name)
+}
+
+// InterfaceKey normalizes vendor aliases but passes unknown text through.
+// Only known families with a bounded numeric suffix can cross this boundary.
+var portToken = regexp.MustCompile(`^[a-zA-Z0-9./:-]+$`)
+var modelPort = regexp.MustCompile(`^(?:(?:hundred|forty|twentyfive|ten|m-)?gigabitethernet|(?:fast|smartrate-)?ethernet|bridge-aggregation|route-aggregation|aggregate|port-channel|trunk|loopback|inloopback|tunnel|register-tunnel|vlan|mgmt|management|ae|if|null|nve|port|mgt|vswitchif|redundant|ha|hsci)?[0-9]+(?:[./:-][0-9]+)*$`)
+
+// ValidPortName accepts bounded, recognized interface names for structured output.
+func ValidPortName(name string) bool {
+	if len(name) > 64 || !portToken.MatchString(name) {
+		return false
+	}
+	// Numeric port families overlap with bare address and prefix syntax.
+	if strings.Count(name, ".") >= 3 || strings.Count(name, ":") >= 2 {
+		if _, err := netip.ParseAddr(name); err == nil {
+			return false
+		}
+		if _, err := netip.ParsePrefix(name); err == nil {
+			return false
+		}
+	}
+	return modelPort.MatchString(InterfaceKey(name))
 }

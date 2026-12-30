@@ -41,7 +41,10 @@ type RefreshRequest struct {
 	// ExplicitDimensions records unsupported requested dimensions as gaps.
 	// Analysis commands may instead declare platform-specific alternatives.
 	ExplicitDimensions bool
-	pending            map[netip.Addr][]evidence.Dimension
+	// StrictReuse requires per-command proof as in PendingDimensions, while
+	// still allowing platform-specific analysis to omit unsupported probes.
+	StrictReuse bool
+	pending     map[netip.Addr][]evidence.Dimension
 	// Devices are devices of the view to refresh.
 	Devices []*swtele.Device
 	// Dims are the dimensions the analysis reads; empty means all.
@@ -539,6 +542,7 @@ func (v *View) ForDevices(devs []*swtele.Device, inventory []device.Device) *Vie
 	l, known := v.Ledger.Scope(devs, inventory)
 	out := *v
 	out.Ledger, out.Graph = l, topology.Build(l)
+	out.restrictedTopology = v.restrictedTopology || l.Len() < v.Ledger.Len() || l.Len() < len(inventory)
 	out.Graph.MarkUnobserved(known)
 	return &out
 }
@@ -552,5 +556,5 @@ func (v *View) Transient(devs []*swtele.Device) *View {
 		}
 	}
 	l := ledger.New("", at, devs)
-	return &View{Manifest: ledger.Manifest{ObservationSkew: v.Manifest.ObservationSkew, TrunkLimit: v.Manifest.TrunkLimit}, Ledger: l, Graph: topology.Build(l), Prev: v.Ledger, previous: v, withPrev: v.withPrev, latestAtOpen: v.latestAtOpen}
+	return &View{restrictedTopology: true, Manifest: ledger.Manifest{ObservationSkew: v.Manifest.ObservationSkew, TrunkLimit: v.Manifest.TrunkLimit}, Ledger: l, Graph: topology.Build(l), Prev: v.Ledger, previous: v, withPrev: v.withPrev, latestAtOpen: v.latestAtOpen}
 }

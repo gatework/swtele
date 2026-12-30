@@ -73,3 +73,19 @@ func TestDeviceRejectsUnmeasuredIdleAndHotPorts(t *testing.T) {
 		t.Fatalf("unknown aggregate membership claimed as spare: %+v", got)
 	}
 }
+
+func TestAmbiguousReservationIsNotSpare(t *testing.T) {
+	t.Parallel()
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, time.Unix(3600, 0))
+	i := d.Interfaces.Ensure("GE1/0/2")
+	i.Kind, i.Admin, i.Oper, i.Flap.Never = swtele.KindPhysical, swtele.StateUp, swtele.StateDown, true
+	d.Config = &swtele.DeviceConfig{Ports: map[string]*swtele.PortConfig{
+		"GE1/0/2":              {Shutdown: swtele.Some(false)},
+		"GigabitEthernet1/0/2": {Shutdown: swtele.Some(true)},
+	}}
+	d.Observe(swtele.DimConfig, evidence.StatusComplete)
+	s := capacity.Device(d, capacity.Options{})
+	if s.Down != 1 || s.Spare != 0 || len(s.Idle) != 0 {
+		t.Fatalf("unverified spare capacity: %+v", s)
+	}
+}

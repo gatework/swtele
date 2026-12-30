@@ -136,7 +136,9 @@ func TestRiskRequiresMeasuredHistoryAndDirection(t *testing.T) {
 	for n := range 3 {
 		d := counterSwitch(at.Add(time.Duration(n)*time.Hour), 1200)
 		d.Observe(swtele.DimRates, evidence.StatusComplete)
+		d.Collect(swtele.DimRates, d.Observed)
 		i := d.Interfaces.Get("GE1/0/1")
+		i.Rates.Window = 5 * time.Minute
 		i.Speed = swtele.Some[uint64](1000)
 		switch n {
 		case 0:
@@ -167,6 +169,7 @@ func TestRiskRequiresMeasuredHistoryAndDirection(t *testing.T) {
 func cpuSwitch(at time.Time, mgmt, name string, cpu float64) *swtele.Device {
 	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr(mgmt), Name: name}, at)
 	d.Observe(swtele.DimCPU, evidence.StatusComplete)
+	d.Collect(swtele.DimCPU, at)
 	d.System.CPU = []swtele.CPULoad{{Now: swtele.Some(cpu)}}
 	return d
 }

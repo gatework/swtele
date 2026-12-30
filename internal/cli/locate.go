@@ -34,6 +34,9 @@ func (a *app) locateCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if s.selected && l.Confidence == locate.Unknown {
+					l.Notes = append(l.Notes, "仅查询所选设备。设备筛选可能排除了网关的 ARP 记录，当前范围内无法确认接入位置。")
+				}
 				if exactOnly && l.Level != string(locate.Exact) {
 					continue
 				}
@@ -41,6 +44,9 @@ func (a *app) locateCmd() *cobra.Command {
 			}
 			if len(all) == 1 && !o.paged() && (o.format == "table" || o.format == "text") && !a.json {
 				a.printLocation(s, all[0], why)
+				if len(args) == 1 {
+					return a.endpointFollowUp(cmd, s, nil, args...)
+				}
 				return nil
 			}
 			t := locationTable(all, s, why)

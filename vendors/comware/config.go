@@ -11,7 +11,6 @@ import (
 	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/config"
-	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/parse"
 	"github.com/gatework/netops/v2/set"
 
@@ -28,15 +27,15 @@ func Overlay(ctx context.Context, dev *swtele.Device, text string, at time.Time)
 		return capture.ParseError("comware: config", err)
 	}
 	c := &swtele.DeviceConfig{At: at.UTC(), Source: "backup", Ports: map[string]*swtele.PortConfig{}, IRFPriority: map[int]int{}}
+	var review clidoc.ConfigReview
 	for n := range doc.Root().Children() {
-		globalLine(c, n)
+		globalLine(&review, c, n)
 	}
-	dev.Config = c
-	dev.Observe(swtele.DimConfig, evidence.StatusComplete)
+	review.Apply(dev, c)
 	return nil
 }
 
-func globalLine(c *swtele.DeviceConfig, n *parse.Node) {
+func globalLine(review *clidoc.ConfigReview, c *swtele.DeviceConfig, n *parse.Node) {
 	f := strings.Fields(n.Text())
 	if len(f) == 0 {
 		return
@@ -47,14 +46,16 @@ func globalLine(c *swtele.DeviceConfig, n *parse.Node) {
 	case f[0] == "sysname" && len(f) > 1:
 		c.Hostname = f[1]
 	case f[0] == "interface" && len(f) == 2:
-		c.Ports[f[1]] = portConfig(c, f[1], n)
+		review.AddPort(c, n, f[1], portConfig(review, c, f[1], n))
 	case f[0] == "vlan" && len(f) == 2:
-		if id := clidoc.Int(f[1]); id.OK {
+		if id := clidoc.VLANID(f[1]); id.OK {
 			v := swtele.VLAN{ID: id.V}
 			for _, ch := range n.ChildrenWithPrefix("name") {
 				v.Name = strings.TrimSpace(strings.TrimPrefix(ch.Text(), "name"))
 			}
 			c.VLANs = append(c.VLANs, v)
+		} else {
+			review.Invalid(n, "config_invalid_vlan")
 		}
 	case n.Text() == "stp global enable":
 		c.STPEnabled = swtele.Some(true)
@@ -125,23 +126,27 @@ func prefix(addr, mask string) (netip.Prefix, bool) {
 	return netip.PrefixFrom(a, ones), netip.PrefixFrom(m, ones).Masked().Addr() == m
 }
 
-func portConfig(c *swtele.DeviceConfig, name string, n *parse.Node) *swtele.PortConfig {
+func portConfig(review *clidoc.ConfigReview, c *swtele.DeviceConfig, name string, n *parse.Node) *swtele.PortConfig {
 	p := &swtele.PortConfig{}
 	ps := &portState{trunk: set.New[int](set.Range[int]{Min: 1, Max: 1})} // Comware trunks permit VLAN 1 by default
 	for ch := range n.Children() {
-		portLine(c, name, p, ps, ch.Text())
+		portLine(review, c, name, p, ps, ch)
 	}
 	finishPort(name, p, ps)
+	ps.fields.Finish(p)
 	return p
 }
 
 // portState carries what an interface section accumulates.
 type portState struct {
-	route bool
-	trunk set.Set[int]
+	fields          clidoc.ConfigPort
+	explicitAllowed bool
+	route           bool
+	trunk           set.Set[int]
 }
 
-func portLine(c *swtele.DeviceConfig, name string, p *swtele.PortConfig, ps *portState, text string) {
+func portLine(review *clidoc.ConfigReview, c *swtele.DeviceConfig, name string, p *swtele.PortConfig, ps *portState, ch *parse.Node) {
+	text := ch.Text()
 	f := strings.Fields(text)
 	switch {
 	case len(f) == 0:
@@ -149,22 +154,34 @@ func portLine(c *swtele.DeviceConfig, name string, p *swtele.PortConfig, ps *por
 		p.Desc = strings.TrimSpace(strings.TrimPrefix(text, "description"))
 	case text == "shutdown":
 		p.Shutdown = swtele.Some(true)
-	case text == "port link-mode route":
-		ps.route = true
-	case len(f) == 3 && f[0] == "port" && f[1] == "link-type":
-		p.Mode = swtele.PortMode(f[2])
-	case len(f) == 4 && f[0] == "port" && f[1] == "access" && f[2] == "vlan":
-		p.PVID = clidoc.Int(f[3])
-	case len(f) == 5 && f[0] == "port" && (f[1] == "trunk" || f[1] == "hybrid") && f[2] == "pvid":
-		p.PVID = clidoc.Int(f[4])
-	case len(f) >= 5 && f[0] == "port" && f[1] == "trunk" && f[2] == "permit" && f[3] == "vlan":
-		ps.trunk = ps.trunk.Union(vlanWords(f[4:]))
-	case len(f) >= 6 && f[0] == "undo" && f[1] == "port" && f[2] == "trunk" && f[3] == "permit":
-		ps.trunk = ps.trunk.Difference(vlanWords(f[5:]))
-	case len(f) >= 5 && f[0] == "port" && f[1] == "hybrid" && f[2] == "vlan":
-		ps.trunk = ps.trunk.Union(vlanWords(f[3:]))
-	case len(f) == 4 && f[0] == "port" && f[1] == "link-aggregation" && f[2] == "group":
-		p.Aggregate = "Bridge-Aggregation" + f[3]
+	case len(f) >= 2 && f[0] == "port" && f[1] == "link-mode":
+		ps.linkMode(review, ch, f[2:])
+	case text == "undo shutdown":
+		p.Shutdown = swtele.Some(false)
+	case len(f) >= 2 && f[0] == "port" && f[1] == "link-type":
+		ps.fields.Mode(review, ch, p, f[2:], swtele.ModeAccess, swtele.ModeTrunk, swtele.ModeHybrid)
+	case len(f) >= 3 && f[0] == "port" && f[1] == "access" && f[2] == "vlan":
+		ps.fields.PVID(review, ch, p, f[3:])
+	case len(f) >= 4 && f[0] == "port" && (f[1] == "trunk" || f[1] == "hybrid") && f[2] == "pvid" && f[3] == "vlan":
+		ps.fields.PVID(review, ch, p, f[4:])
+	case len(f) >= 4 && f[0] == "port" && f[1] == "trunk" && f[2] == "permit" && f[3] == "vlan":
+		ps.vlans(review, ch, f[4:], false)
+	case len(f) >= 5 && f[0] == "undo" && f[1] == "port" && f[2] == "trunk" && f[3] == "permit" && f[4] == "vlan":
+		ps.vlans(review, ch, f[5:], true)
+	case len(f) >= 3 && f[0] == "port" && f[1] == "hybrid" && f[2] == "vlan":
+		var args []string
+		if last := f[len(f)-1]; last == "tagged" || last == "untagged" {
+			args = f[3 : len(f)-1]
+		}
+		ps.vlans(review, ch, args, false)
+	case len(f) >= 4 && f[0] == "undo" && f[1] == "port" && f[2] == "hybrid" && f[3] == "vlan":
+		ps.vlans(review, ch, f[4:], true)
+	case len(f) >= 3 && f[0] == "port" && f[1] == "link-aggregation" && f[2] == "group":
+		if len(f) != 4 || !swtele.ValidAggregateName("Bridge-Aggregation"+f[3]) {
+			review.Invalid(ch, "config_invalid_aggregate")
+		} else {
+			p.Aggregate = "Bridge-Aggregation" + f[3]
+		}
 	case len(f) == 3 && f[0] == "link-aggregation" && f[1] == "mode":
 		p.LACP = swtele.Some(f[2] == "dynamic")
 	case len(f) == 4 && f[0] == "ip" && f[1] == "binding" && f[2] == "vpn-instance":
@@ -184,57 +201,85 @@ func portLine(c *swtele.DeviceConfig, name string, p *swtele.PortConfig, ps *por
 	}
 }
 
+func (ps *portState) linkMode(review *clidoc.ConfigReview, n *parse.Node, args []string) {
+	if len(args) != 1 || args[0] != "route" && args[0] != "bridge" {
+		ps.fields.InvalidMode = true
+		review.Invalid(n, "config_invalid_mode")
+		return
+	}
+	ps.route = args[0] == "route"
+}
+
 func finishPort(name string, p *swtele.PortConfig, ps *portState) {
 	route, trunk := ps.route, ps.trunk
 	if !p.Shutdown.OK {
+		p.Defaulted = append(p.Defaulted, "admin")
 		p.Shutdown = swtele.Some(false) // Comware ports are enabled unless shut down
 	}
-	physical := kindOf(name) == swtele.KindPhysical || kindOf(name) == swtele.KindAggregate
+	kind := kindOf(name)
+	physical := kind == swtele.KindPhysical || kind == swtele.KindAggregate
 	switch {
-	case route || strings.HasPrefix(name, "Route-Aggregation"):
+	case route || strings.HasPrefix(swtele.InterfaceKey(name), "route-aggregation"):
 		p.Mode = swtele.ModeRouted
 		if p.Aggregate != "" {
 			p.Aggregate = "Route-" + strings.TrimPrefix(p.Aggregate, "Bridge-")
 		}
 	case !physical:
-	case p.Mode == swtele.ModeUnknown:
+	case p.Mode == swtele.ModeUnknown && !ps.fields.InvalidMode:
+		p.Defaulted = append(p.Defaulted, "mode")
 		p.Mode = swtele.ModeAccess
 	}
 	switch p.Mode {
 	case swtele.ModeAccess:
-		if !p.PVID.OK {
+		if !p.PVID.OK && !ps.fields.InvalidPVID {
 			p.PVID = swtele.Some(1)
+			p.Defaulted = append(p.Defaulted, "pvid")
 		}
 		p.Allowed = new(set.New(set.Range[int]{Min: p.PVID.V, Max: p.PVID.V}))
 	case swtele.ModeTrunk, swtele.ModeHybrid:
-		if !p.PVID.OK {
+		if !p.PVID.OK && !ps.fields.InvalidPVID {
 			p.PVID = swtele.Some(1)
+			p.Defaulted = append(p.Defaulted, "pvid")
+		}
+		if !ps.explicitAllowed {
+			p.Defaulted = append(p.Defaulted, "allowed")
 		}
 		p.Allowed = &trunk
 	case swtele.ModeUnknown, swtele.ModeRouted:
 	}
 }
 
-// vlanWords parses "2 to 998 1000 to 4094" and "all".
-func vlanWords(f []string) set.Set[int] {
+func (ps *portState) vlans(review *clidoc.ConfigReview, n *parse.Node, args []string, remove bool) {
+	ps.explicitAllowed = true
+	v, ok := vlanWords(args)
+	switch {
+	case !ok:
+		ps.fields.InvalidAllowed = true
+		review.Invalid(n, "config_invalid_allowed")
+	case remove:
+		ps.trunk = ps.trunk.Difference(v)
+	default:
+		ps.trunk = ps.trunk.Union(v)
+	}
+}
+
+// vlanWords rejects the entire statement if any item cannot be decoded.
+func vlanWords(f []string) (set.Set[int], bool) {
+	if len(f) == 1 && f[0] == "all" {
+		return set.New(set.Range[int]{Min: 1, Max: 4094}), true
+	}
 	var out set.Builder[int]
 	for i := 0; i < len(f); i++ {
-		if f[i] == "all" {
-			out.Add(1, 4094)
-			continue
-		}
-		lo := clidoc.Int(f[i])
-		if !lo.OK {
-			continue
-		}
+		lo := clidoc.VLANID(f[i])
 		hi := lo
 		if i+2 < len(f) && f[i+1] == "to" {
-			if v := clidoc.Int(f[i+2]); v.OK {
-				hi = v
-				i += 2
-			}
+			hi = clidoc.VLANID(f[i+2])
+			i += 2
+		}
+		if !lo.OK || !hi.OK || hi.V < lo.V {
+			return set.Set[int]{}, false
 		}
 		out.Add(lo.V, hi.V)
 	}
-	return out.Build()
+	return out.Build(), len(f) > 0
 }

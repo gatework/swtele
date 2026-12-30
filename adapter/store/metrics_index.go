@@ -123,16 +123,13 @@ func (s *Store) metricsForLocked(ctx context.Context, mf ledger.Manifest, hosts 
 	}
 	// An unreadable or stale companion must not invalidate the committed metrics.
 	// readMetrics checks the context and propagates errors from the authoritative data.
-	m, err := s.readMetrics(ctx, mf)
+	m, err := s.readMetrics(ctx, mf, hosts)
 	if errors.Is(err, ErrNoMetrics) {
 		l, _, err := s.loadBatch(ctx, batch, &ledger.Selection{Hosts: hosts})
 		if err != nil {
 			return metrics.Snapshot{}, err
 		}
 		return metrics.From(batch, mf.At, l.Devices()), nil
-	}
-	if err == nil {
-		maps.DeleteFunc(m.Devices, func(h string, _ metrics.Device) bool { return !hosts[h] })
 	}
 	return m, err
 }
@@ -193,7 +190,10 @@ func (s *Store) indexedMetrics(ctx context.Context, prefix string, idx metricInd
 		}
 		m.Devices[host] = d
 	}
-	return m, true, validateMetrics(m, mf, false)
+	if err := validateMetrics(m, mf, false); err != nil {
+		return empty, false, err
+	}
+	return m, true, nil
 }
 
 func readMetricRange(f *os.File, host string, row metricRange, size int64) (metrics.Device, bool, error) {

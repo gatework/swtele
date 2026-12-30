@@ -9,6 +9,7 @@ import (
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/locate"
+	"github.com/gatework/swtele/topology"
 )
 
 // Branch is the access segment for one observed terminal port. Hops run in the
@@ -32,11 +33,37 @@ type endpoint struct {
 // traffic-bearing member chosen on the strength of MAC learning alone.
 func (t *Tracer) TraceLocations(from, to locate.Location) Result {
 	r := t.traceLocations(from, to)
+	if r.Status == Found {
+		if reason := t.terminalGap(r); reason != "" {
+			r.Status, r.Reason = Partial, reason
+		}
+	}
 	if r.Status == Found && t.x.ObservationSkew() > 0 && !t.pathContemporaneous(&r) {
 		r.Status = Partial
 		r.Reason = "两端接入、互联链路或路由证据的采样时间未知或超出同一关联窗口"
 	}
 	return r
+}
+
+// The first ingress and last egress are outside the link walk. Even a
+// same-switch path needs both ports to forward the observed VLAN.
+func (t *Tracer) terminalGap(r Result) string {
+	for n, end := range []locate.Location{r.From, r.To} {
+		p, ok := end.Attachment()
+		if !ok {
+			continue // A local router address has no terminal switch port.
+		}
+		side := []string{"源端", "目的端"}[n]
+		if end.Confidence == locate.Shared {
+			return fmt.Sprintf("%s仅定位到 %s %s，非受管设备下游的转发路径待核实", side, p.Device, p.Interface)
+		}
+		e := t.endpoints(end)[0]
+		a := assessPort(topology.End{Device: e.device, Port: p.Interface}, e.port.VLAN)
+		if a.state != "allowed" {
+			return fmt.Sprintf("%s %s %s（VLAN %d）%s", side, p.Device, p.Interface, e.port.VLAN, a.reason)
+		}
+	}
+	return ""
 }
 
 func (t *Tracer) traceLocations(from, to locate.Location) Result {
@@ -155,6 +182,9 @@ func accessAmbiguity(from, to locate.Location) string {
 		return "存在多个接入口，无法确定实际转发分支"
 	case from.Confidence == locate.Ambiguous || to.Confidence == locate.Ambiguous:
 		return "观测的作用域或接入位置存在冲突，已知接入段仍需核对"
+	case len(from.Access) == 1 && len(to.Access) == 1 && from.Access[0].Mgmt == to.Access[0].Mgmt &&
+		swtele.InterfaceKey(from.Access[0].Interface) == swtele.InterfaceKey(to.Access[0].Interface):
+		return fmt.Sprintf("两端共用 %s %s，缺少下游转发证据", from.Access[0].Device, from.Access[0].Interface)
 	default:
 		return ""
 	}
@@ -191,6 +221,11 @@ func (t *Tracer) endpoints(l locate.Location) []endpoint {
 			gw := portGateway(l.Gateways, p)
 			if p.VLAN == 0 && gw != nil {
 				p.VLAN = gw.VLAN
+			}
+			if p.VLAN == 0 && l.Confidence == locate.Device {
+				if i := d.Interfaces.Get(p.Interface); i != nil && i.Switching != nil && i.Switching.Mode == swtele.ModeAccess {
+					p.VLAN = i.Switching.PVID.Or(0)
+				}
 			}
 			out = append(out, endpoint{d, p, gw})
 		}

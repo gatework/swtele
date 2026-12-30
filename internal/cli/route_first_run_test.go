@@ -62,7 +62,7 @@ func TestFirstRouteWithoutNamedEnvironment(t *testing.T) {
 	// inventory exists. Explicit offline lookup may use the local command cache.
 	var coldOut, coldErr bytes.Buffer
 	rc := cli.Run(t.Context(), []string{"route", destination}, cli.Env{Home: home, Stdout: &coldOut, Stderr: &coldErr})
-	if rc != 1 || !strings.Contains(coldErr.String(), "bin/swtele collect") {
+	if rc != 1 || !strings.Contains(coldErr.String(), "swtele collect --all --dry-run") {
 		t.Fatalf("cold read: exit %d, %s", rc, &coldErr)
 	}
 	id := device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "nxos"}

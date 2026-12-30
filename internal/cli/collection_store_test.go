@@ -28,14 +28,14 @@ func TestReceiptRequiresMatchingObservation(t *testing.T) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	id := device.Device{Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "nxos", Labels: map[string]string{"view": "blue"}}
 	d := swtele.New(id, at)
-	d.L3.ARP = []swtele.ARPEntry{{MAC: swtele.MAC{2, 0, 0, 0, 0, 7}, IP: netip.MustParseAddr("192.0.2.7")}}
+	d.L3.ARP = []swtele.ARPEntry{{VLAN: 10, VRF: "blue", MAC: swtele.MAC{2, 0, 0, 0, 0, 7}, IP: netip.MustParseAddr("192.0.2.7")}}
 	d.Observe(swtele.DimARP, evidence.StatusComplete)
 	d.Collect(swtele.DimARP, at)
 	member := environment.Member{Device: id, Receipt: cache.Receipt{
 		Device: id, Stored: true,
 		Dimensions: []cache.DimensionReceipt{{Dimension: swtele.DimARP, Status: evidence.StatusComplete, ObservedAt: at}},
 	}}
-	if got := collectionLocations("run", &member, d); len(got) != 1 {
+	if got := collectionLocations("run", &member, d); len(got) != 1 || got[0].VLAN != 10 || got[0].VRF != "blue" {
 		t.Fatalf("missing matching binding: %+v", got)
 	}
 	for _, tc := range []struct {

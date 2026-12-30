@@ -356,8 +356,16 @@ func TestIndexedPathKeepsPortCardinality(t *testing.T) {
 		}
 		var lean, full json.RawMessage
 		args := []string{"path", ip.String(), host.String(), "--batch", batch}
-		fixture.run(t, 0, &lean, args...)
-		fixture.run(t, 0, &full, append(args, "--detail")...)
+		fixture.run(t, 1, &lean, args...)
+		fixture.run(t, 1, &full, append(args, "--detail")...)
+		var observed struct {
+			Status string  `json:"status"`
+			From   located `json:"from"`
+		}
+		if err := json.Unmarshal(lean, &observed); err != nil || observed.Status != "partial" || observed.From.Confidence != locate.Shared ||
+			len(observed.From.Access) != 1 || observed.From.Access[0].MACs != 3 {
+			t.Fatalf("shared port reported as end-to-end delivery: %s (%v)", lean, err)
+		}
 		if !bytes.Equal(lean, full) {
 			t.Fatalf("targeted path differs from full replay: %s / %s", lean, full)
 		}

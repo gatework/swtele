@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -27,20 +26,6 @@ import (
 	"github.com/gatework/swtele/ledger"
 )
 
-// configs opens the backup directory of the flag, else of the
-// configuration; ok is false when neither names one.
-func (a *app) configs(ctx context.Context, r *bootstrap.Resources, flag string) (cfg workflow.Configs, ok bool, err error) {
-	dir := cmp.Or(flag, r.ConfigsDir)
-	if dir == "" {
-		return nil, false, nil
-	}
-	c, err := bootstrap.Configs(ctx, dir)
-	if err != nil {
-		return nil, false, err
-	}
-	return c, true, nil
-}
-
 // collectOnce collects, imports and summarizes one run.
 func (a *app) collectOnce(
 	ctx context.Context,
@@ -50,13 +35,19 @@ func (a *app) collectOnce(
 	events workflow.CollectionEvents,
 	syncErr error,
 ) (cr workflow.CollectResult, ir workflow.ImportResult, err error) {
-	cfg, _, err := a.configs(ctx, r, configs)
-	if err != nil {
-		return workflow.CollectResult{}, workflow.ImportResult{}, err
+	var cfg workflow.Configs
+	if dir := r.CollectionConfigDir(configs); dir != "" {
+		cfg, err = bootstrap.Configs(ctx, dir)
+		if err != nil {
+			return workflow.CollectResult{}, workflow.ImportResult{}, err
+		}
 	}
 	var progress func(string)
 	if !a.json && !a.quiet && a.env.Stderr != nil {
 		out := ncli.CheckedWriter(a.env.Stderr)
+		if configs != "" && cfg == nil {
+			fmt.Fprintln(out, "在线采集使用本轮设备备份，已忽略 --configs。离线配置请先用 cache import 导入，再用 ledger build --config-snapshot 叠加。")
+		}
 		progress = func(name string) { fmt.Fprintf(out, "准备外部观测 %s\n", term.SingleLine(name)) }
 		defer func() {
 			err = errors.Join(err, collectionError(ir.Manifest.Batch, "输出外部观测进度", out.Err()))
@@ -275,7 +266,7 @@ func (a *app) collectDefault(cmd *cobra.Command, r *bootstrap.Resources, sel sel
 	if err != nil {
 		return err
 	}
-	if maxAge > 0 && operator.DeviceAuthorization(cmd.Context()) == nil && configs == "" && r.ConfigsDir == "" && r.CanReuseNativeCollection() {
+	if maxAge > 0 && operator.DeviceAuthorization(cmd.Context()) == nil && configs == "" && r.CanReuseNativeCollection() {
 		done, err := a.useRecentCollection(cmd, r, selectors, maxAge)
 		if done || err != nil {
 			return err
@@ -365,6 +356,24 @@ func (a *app) describeCollection(r *bootstrap.Resources, plan bootstrap.Collecti
 }
 
 func (a *app) showCollectionPlan(p bootstrap.CollectionPlan) error {
+	if len(p.Devices) == 0 {
+		p.EmptyReason = "no_match"
+		if p.InventorySize == 0 {
+			p.EmptyReason = "inventory_empty"
+		}
+		if slices.ContainsFunc(p.Sources, func(src ledger.CollectionSource) bool { return src.Reason == "inventory_sync" }) {
+			p.EmptyReason = "inventory_pending"
+		}
+		if !a.json {
+			if p.EmptyReason == "inventory_pending" {
+				fmt.Fprintln(a.out(), "清单正在等待同步。预览未同步清单或连接设备。")
+			} else if p.InventorySize == 0 {
+				fmt.Fprintln(a.out(), "当前环境的设备清单为空，请先核对环境和清单。预览未连接设备。")
+			} else {
+				fmt.Fprintf(a.out(), "清单有 %d 台设备，当前条件未匹配设备。预览未连接设备。\n", p.InventorySize)
+			}
+		}
+	}
 	if a.json {
 		if err := a.writeQuery(p); err != nil {
 			return err
@@ -446,7 +455,7 @@ func (a *app) collectDimensions(cmd *cobra.Command, r *bootstrap.Resources, sel 
 		return err
 	}
 	plan, targets, err := r.DimensionPlan(ctx, base, dims, age, sel.positional, sel.flags)
-	if dry && errors.Is(err, bootstrap.ErrNoTargets) && ctx.Err() == nil {
+	if dry && (errors.Is(err, bootstrap.ErrNoTargets) || errors.Is(err, workflow.ErrNoCollector) && r.Inventory != nil && r.Inventory.Len() == 0) && ctx.Err() == nil {
 		return a.describeCollection(r, plan)
 	}
 	if err != nil {

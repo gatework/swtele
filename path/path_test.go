@@ -100,6 +100,7 @@ func fleet() *ledger.Ledger {
 	}
 	devices := []*swtele.Device{core, a1, a2, a3}
 	for _, d := range devices {
+		d.L2.STP.Enabled = swtele.Some(false)
 		d.Collect(swtele.DimARP, time.Unix(0, 0))
 		d.Collect(swtele.DimMAC, time.Unix(0, 0))
 		d.Collect(swtele.DimNeighbors, time.Unix(0, 0))
@@ -135,8 +136,7 @@ func TestTrace(t *testing.T) {
 	// VLAN 10 to 20: up to core, routed there, down to a2.
 	// Only a1 lacks STP evidence. Its uplink is the unchecked ingress at
 	// core on the outbound path, and at a1 when tracing in reverse.
-	l.Device("core").L2.STP.Enabled = swtele.Some(false)
-	l.Device("a2").L2.STP.Enabled = swtele.Some(false)
+	l.Device("a1").L2.STP = swtele.STP{Mode: "rstp", Enabled: swtele.Some(true), Ports: []swtele.STPPort{{Port: "GE1/0/1", State: "forwarding"}}}
 	routed := tr.Trace("198.51.100.10", "198.51.100.76")
 	if routed.Status != path.Found || len(routed.Hops) != 3 || !routed.Hops[1].Routed || !routed.Hops[1].Unchecked ||
 		routed.Hops[1].InVLAN != 10 || routed.Hops[1].VLAN != 20 || routed.Hops[2].Unchecked {
@@ -235,6 +235,7 @@ func TestTraceRespectsSTP(t *testing.T) {
 	l := fleet()
 	g := topology.Build(l)
 	tr := path.New(l, g, locate.New(l, g, locate.Options{}))
+	l.Device("core").L2.STP = swtele.STP{Mode: "rstp"}
 	trace := func() path.Result { return tr.Trace("198.51.100.10", "198.51.100.11") }
 	p := trace()
 	if p.Status != path.Found || len(p.Hops) != 3 || !p.Hops[1].Unchecked {
@@ -336,6 +337,11 @@ func TestTraceDeviceUplinkWindow(t *testing.T) {
 	c.Interfaces.Get("GE1/0/1").Addresses = []swtele.IfAddr{{Prefix: netip.MustParsePrefix("198.51.100.2/24")}}
 	devices := []*swtele.Device{a, b, c}
 	for _, d := range devices {
+		d.L2.STP.Enabled = swtele.Some(false)
+		d.Observe(swtele.DimSTP, evidence.StatusComplete)
+		d.Collect(swtele.DimSTP, a.Observed)
+		d.Observe(swtele.DimInterfaces, evidence.StatusComplete)
+		d.Collect(swtele.DimInterfaces, a.Observed)
 		d.Observe(swtele.DimNeighbors, evidence.StatusComplete)
 		d.Collect(swtele.DimNeighbors, a.Observed)
 	}

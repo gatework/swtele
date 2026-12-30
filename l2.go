@@ -14,9 +14,11 @@ const (
 
 // Aggregate is a link aggregation group.
 type Aggregate struct {
-	Name     string      `json:"name"`
-	Mode     AggMode     `json:"mode,omitempty"`
-	SystemID string      `json:"system_id,omitempty"`
+	Name     string  `json:"name"`
+	Mode     AggMode `json:"mode,omitempty"`
+	SystemID string  `json:"system_id,omitempty"`
+	// MinLinks is the observed minimum number of active links, if supplied.
+	MinLinks Opt[int]    `json:"min_links,omitzero"`
 	Members  []AggMember `json:"members,omitempty"`
 }
 
@@ -45,15 +47,39 @@ type AggMember struct {
 	PartnerPort  string    `json:"partner_port,omitempty"`
 }
 
+// Operational reports selection confirmed by the physical port. The
+// second result is false when the two tables disagree or are incomplete.
+func (m AggMember) Operational(i *Interface, group string) (active, known bool) {
+	switch {
+	case i == nil || i.Kind != KindPhysical || i.Aggregate != "" && InterfaceKey(i.Aggregate) != InterfaceKey(group):
+		return false, false
+	case i.Admin == StateDown || i.DownCause == CauseAdmin:
+		return false, !m.Selected
+	case i.Admin != StateUp:
+		return false, false
+	case m.Selected:
+		return i.Up(), i.Up()
+	default:
+		return false, i.Oper == StateDown || i.Up() && m.Status != ""
+	}
+}
+
+// LACPAbnormal requires an explicit contradiction. Missing flags are not
+// proof of health, but a summary-only platform cannot prove a failure.
+func (m AggMember) LACPAbnormal() bool {
+	return m.Flags != "" && !m.Flags.Healthy() || m.PartnerFlags != "" && !m.PartnerFlags.Healthy()
+}
+
 // LACPFlags are LACP state letters A-H in IEEE order: A activity, B timeout,
 // C aggregation, D synchronization, E collecting, F distributing, G
 // defaulted, H expired.
 type LACPFlags string
 
 // Healthy reports an actor or partner that is aggregated, in sync,
-// collecting and distributing (ACDEF), and not defaulted or expired.
+// collecting and distributing (CDEF), and not defaulted or expired.
+// Activity and timeout policy are not forwarding bits.
 func (f LACPFlags) Healthy() bool {
-	for _, c := range "ACDEF" {
+	for _, c := range "CDEF" {
 		if !f.has(c) {
 			return false
 		}

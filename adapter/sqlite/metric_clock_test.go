@@ -97,7 +97,7 @@ func TestLegacyMetricReadsDoNotInstallOrInferClocks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.ExecContext(ctx, `DROP TABLE hist_metric_clock; UPDATE hist_day SET summary=CAST(json_remove(summary,'$.clocked') AS BLOB)`); err != nil {
+	if _, err := db.ExecContext(ctx, `DROP TABLE hist_metric_clock; DROP TABLE hist_counter_clear; DROP TABLE hist_rate_window; UPDATE hist_day SET summary=CAST(json_remove(summary,'$.clocked') AS BLOB)`); err != nil {
 		t.Fatal(err)
 	}
 	check := func(index *sqlite.History) error {
@@ -115,7 +115,7 @@ func TestLegacyMetricReadsDoNotInstallOrInferClocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	var installed bool
-	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='hist_metric_clock')").Scan(&installed); err != nil || installed {
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('hist_metric_clock','hist_counter_clear','hist_rate_window'))").Scan(&installed); err != nil || installed {
 		t.Fatalf("reader changed the legacy schema: %v, %v", installed, err)
 	}
 	h, err = sqlite.NewHistory(ctx, db)
@@ -166,4 +166,92 @@ func TestLegacyMetricReadsDoNotInstallOrInferClocks(t *testing.T) {
 		t.Fatal(err)
 	}
 
+}
+
+// A cleared counter may already exceed its old total. Rebuilding a bucket,
+// copying it into a pending read and sealing it must agree with a direct trend.
+func TestExplicitClearSurvivesHistory(t *testing.T) {
+	t.Parallel()
+	ctx, root := t.Context(), t.TempDir()
+	db, err := sqlite.OpenWriter(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	h, err := sqlite.NewHistory(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	id := device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.12")}
+	var projections []history.Projection
+	var snapshots []metrics.Snapshot
+	for n, batch := range []string{"old", "first", "late", "cleared", "end"} {
+		p := counterBatch(batch, day.Add(time.Duration(n-1)*time.Hour), id, uint64(10*(n+1)))
+		d := p.Ledger.Devices()[0]
+		if n == 1 || n == 3 {
+			d.Interfaces.Get("GE1/0/1").Counters.SinceClear = swtele.Some(10 * time.Minute)
+		}
+		p.Snapshot = metrics.From(batch, p.Manifest.At, []*swtele.Device{d})
+		projections = append(projections, p)
+		snapshots = append(snapshots, p.Snapshot)
+	}
+	checkSeries := func(rows []metrics.Series) {
+		t.Helper()
+		if len(rows) != 1 || len(rows[0].Points) != 5 || rows[0].Growth() != 20 || rows[0].Sustained() {
+			t.Fatalf("invalid growth %+v", rows)
+		}
+		for _, n := range []int{1, 3} {
+			if p := rows[0].Points[n]; !p.Reset || p.Delta.OK || p.PerHour.OK {
+				t.Fatalf("clear counted as growth: %+v", p)
+			}
+		}
+	}
+	checkSeries(metrics.Trend(snapshots, metrics.CRC, nil, nil))
+	for _, n := range []int{4, 3, 0, 1} {
+		if err := h.Put(ctx, projections[n]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	from, to := day.AddDate(0, 0, -1), day.AddDate(0, 0, 1)
+	filter := history.MetricFilter{Host: id.Mgmt, Port: "GE1/0/1"}
+	w := sqlite.MetricWindow{Metric: metrics.CRC, From: from, To: to, Filter: filter, Pending: []string{"late"}, Load: func(context.Context, string) (history.Projection, error) { return projections[2], nil }}
+	daily := func(index *sqlite.History) error {
+		rows, err := index.Daily(ctx, metrics.CRC, day, to, filter)
+		if err != nil || len(rows) != 1 || rows[0].Growth != "20" || rows[0].Resets != 2 || rows[0].Intervals != 2 {
+			t.Fatalf("daily %+v %v", rows, err)
+		}
+		return nil
+	}
+	samples := func(index *sqlite.History) error {
+		rows, err := index.Samples(ctx, metrics.CRC, from, to, filter)
+		if err != nil {
+			return err
+		}
+		checkSeries(rows)
+		return nil
+	}
+	if err := sqlite.ReadMetrics(ctx, root, w, samples); err != nil {
+		t.Fatal(err)
+	}
+	w.Daily = true
+	if err := sqlite.ReadMetrics(ctx, root, w, daily); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Put(ctx, projections[2]); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlite.ReadHistory(ctx, root, samples); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Prune(ctx, day.AddDate(0, 0, 3), history.Retention{DetailDays: 1, SampleDays: 1, DailyDays: 5, EndpointDays: 1}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlite.ReadHistory(ctx, root, daily); err != nil {
+		t.Fatal(err)
+	}
+	var retained int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM hist_counter_clear").Scan(&retained); err != nil || retained != 0 {
+		t.Fatalf("orphan clear records %d %v", retained, err)
+	}
 }

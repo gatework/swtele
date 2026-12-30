@@ -11,8 +11,9 @@ import (
 // the same pair of aggregates as one logical hop in each tracing direction.
 func (m *AccessMap) indexEdges(l *ledger.Ledger, links []Segment) {
 	type bundle struct {
-		from, to           Terminal
-		evidence, carriage string
+		from, to                    Terminal
+		evidence, carriage, reverse string
+		confirmed                   bool
 	}
 	groups := make(map[bundle]int)
 	add := func(s Segment) {
@@ -23,7 +24,7 @@ func (m *AccessMap) indexEdges(l *ledger.Ledger, links []Segment) {
 		}
 		member := s.From.Port + " ↔ " + s.To.Port
 		s.From.Port, s.To.Port = local, remote
-		key := bundle{s.From, s.To, s.Evidence, s.Carriage}
+		key := bundle{s.From, s.To, s.Evidence, s.Carriage, s.ReverseCarriage, s.Confirmed}
 		edges := m.edges[s.From.Node]
 		if pos, ok := groups[key]; ok {
 			if !slices.Contains(edges[pos].Members, member) {
@@ -38,6 +39,7 @@ func (m *AccessMap) indexEdges(l *ledger.Ledger, links []Segment) {
 	for _, s := range links {
 		add(s)
 		s.From, s.To = s.To, s.From
+		s.Carriage, s.ReverseCarriage = s.ReverseCarriage, s.Carriage
 		add(s)
 	}
 }

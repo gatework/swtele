@@ -318,6 +318,23 @@ func overlayLine(m overlay.Match) string {
 	return row.String()
 }
 
+type accessResult struct {
+	Endpoint located           `json:"endpoint"`
+	Trees    []path.AccessTree `json:"paths"`
+}
+
+func (r accessResult) ResultStatus() string {
+	if len(r.Trees) == 0 || r.Endpoint.Confidence == locate.Shared || (locations{r.Endpoint}).ResultStatus() == "partial" {
+		return "partial"
+	}
+	for _, t := range r.Trees {
+		if t.ResultStatus() == "partial" {
+			return "partial"
+		}
+	}
+	return "ok"
+}
+
 func (a *app) accessCmd() *cobra.Command {
 	var f locationFilter
 	var to string
@@ -334,27 +351,8 @@ func (a *app) accessCmd() *cobra.Command {
 		}
 		trees := v.paths(answer, to)
 		t := v.accessTable(trees, why)
-		data := struct {
-			Endpoint located           `json:"endpoint"`
-			Trees    []path.AccessTree `json:"paths"`
-		}{answer, trees}
-		notes := append([]string{"接入定位：" + endText(answer)}, answer.extraLines(v.session, why)...)
-		for _, tree := range trees {
-			if tree.Reason != "" {
-				line := v.nodeName(tree.Start) + "：" + tree.Reason
-				if len(tree.Targets) > 0 {
-					var names []string
-					for _, id := range tree.Targets[:min(5, len(tree.Targets))] {
-						names = append(names, v.nodeName(id))
-					}
-					line += "（可选 " + strings.Join(names, "、") + "）"
-				}
-				notes = append(notes, line)
-			}
-		}
-		if why {
-			notes = append(notes, answer.Notes...)
-		}
+		data := accessResult{Endpoint: answer, Trees: trees}
+		notes := v.accessNotes(answer, trees, why)
 		if format := a.outputFormat(o.format); format == "" || format == "text" || format == "table" {
 			for _, line := range notes {
 				fmt.Fprintln(a.out(), line)
@@ -373,6 +371,34 @@ func (a *app) accessCmd() *cobra.Command {
 	return cmd
 }
 
+func (v *accessView) accessNotes(answer located, trees []path.AccessTree, why bool) []string {
+	notes := append([]string{"接入定位：" + endText(answer)}, answer.extraLines(v.session, why)...)
+	for _, tree := range trees {
+		for _, outcome := range tree.Outcomes {
+			text := cmp.Or(outcome.Reason, "所列路径中有正向 VLAN 承载证据")
+			notes = append(notes, v.nodeName(tree.Start)+" → "+v.nodeName(outcome.Target)+"："+text)
+		}
+		if tree.Truncated {
+			notes = append(notes, "仅列出部分物理分支，请用 --to 指定待核对的目标")
+		}
+		if tree.Reason != "" {
+			line := v.nodeName(tree.Start) + "：" + tree.Reason
+			if len(tree.Targets) > 0 {
+				var names []string
+				for _, id := range tree.Targets[:min(5, len(tree.Targets))] {
+					names = append(names, v.nodeName(id))
+				}
+				line += "（可选 " + strings.Join(names, "、") + "）"
+			}
+			notes = append(notes, line)
+		}
+	}
+	if why {
+		notes = append(notes, answer.Notes...)
+	}
+	return notes
+}
+
 func (v *accessView) nodeName(key string) string {
 	if d := v.v.Ledger.Device(key); d != nil {
 		return d.Name()
@@ -385,7 +411,7 @@ func (v *accessView) nodeName(key string) string {
 	return key
 }
 func (v *accessView) accessTable(trees []path.AccessTree, why bool) *report.Table {
-	t := &report.Table{Columns: []string{"起点", "分支", "本端", "本端口", "对端", "对端口", "关系", "证据", "VLAN 承载"}}
+	t := &report.Table{Columns: []string{"起点", "分支", "本端", "本端口", "对端", "对端口", "关系", "证据", "正向 VLAN 承载"}}
 	for _, tree := range trees {
 		add := func(branch string, s path.Segment) {
 			start := v.nodeName(tree.Start)
@@ -462,7 +488,7 @@ func (v *accessView) paths(l located, to string) []path.AccessTree {
 		if d := v.v.Ledger.Device(s.host); d != nil && site == "" {
 			site = d.Identity.Site
 		}
-		g := path.BuildAccessMap(v.v.Ledger, v.v.Graph, v.manual, site, cmp.Or(s.scope, v.options.scope), s.vlan)
+		g := path.BuildAccessMapWithin(v.v.Ledger, v.v.Graph, v.manual, site, cmp.Or(s.scope, v.options.scope), s.vlan, v.v.Manifest.ObservationSkew)
 		for _, tree := range traceAccess(g, s, to, l) {
 			tree.StartEvidence, tree.Scope = s.evidence, cmp.Or(s.scope, v.options.scope)
 			trees = append(trees, tree)
@@ -483,10 +509,10 @@ func traceAccess(g *path.AccessMap, start accessStart, to string, l located) []p
 			}
 			seen[gw.Mgmt] = true
 			tree := g.Trace(start.host, gw.Mgmt)
-			if len(tree.Branches) > 0 {
-				tree.Reason = "当前范围未登记核心节点，已追踪至观测网关 " + gw.Device
-				result = append(result, tree)
+			if tree.Reason == "" {
+				tree.Reason = "当前范围未登记核心节点，改查观测网关 " + gw.Device
 			}
+			result = append(result, tree)
 		}
 		if len(result) > 0 {
 			return result
@@ -561,11 +587,11 @@ func (a *app) topologyMapCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		g := path.BuildAccessMap(v.v.Ledger, v.v.Graph, v.manual, f.site, f.scope, f.vlan)
+		g := path.BuildAccessMapWithin(v.v.Ledger, v.v.Graph, v.manual, f.site, f.scope, f.vlan, v.v.Manifest.ObservationSkew)
 		links := g.Relations()
-		t := &report.Table{Columns: []string{"本端", "本端口", "对端", "对端口", "关系", "依据", "VLAN 承载"}}
+		t := &report.Table{Columns: []string{"本端", "本端口", "对端", "对端口", "关系", "依据", "正向 VLAN 承载", "反向 VLAN 承载"}}
 		for _, s := range links {
-			t.Add(v.nodeName(s.From.Node), s.From.Port, v.nodeName(s.To.Node), s.To.Port, relationLabel(s.Kind), relationLabel(s.Evidence), relationLabel(s.Carriage))
+			t.Add(v.nodeName(s.From.Node), s.From.Port, v.nodeName(s.To.Node), s.To.Port, relationLabel(s.Kind), relationLabel(s.Evidence), relationLabel(s.Carriage), relationLabel(s.ReverseCarriage))
 		}
 		return emitRows(a, &o, "拓扑关系", t, links)
 	}}
@@ -584,6 +610,8 @@ func relationLabel(s string) string {
 		return "物理链路"
 	case "manual":
 		return "人工登记"
+	case "manual_candidate":
+		return "登记候选"
 	case "conflict":
 		return "证据冲突"
 	case "verified":

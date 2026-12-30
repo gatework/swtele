@@ -3,8 +3,6 @@ package check
 import (
 	"fmt"
 	"net/netip"
-	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +31,10 @@ func lagRules() []rule {
 			ID: "lag.same_member", Title: "聚合成员都在同一 IRF 成员上", Severity: assess.SeverityLow, Category: assess.CategoryConfiguration,
 			Requires: dims(swtele.DimAggregates, swtele.DimStack),
 		}, sameMember),
+		assess.Check(assess.Meta{
+			ID: "lag.active_same_member", Title: "聚合活动成员仅在一个 IRF 成员上", Severity: assess.SeverityHigh, Category: assess.CategoryRuntime,
+			Requires: dims(swtele.DimAggregates, swtele.DimStack, swtele.DimInterfaces),
+		}, activeSameMember),
 		assess.Check(assess.Meta{
 			ID: "stp.down_port", Title: "端口被 STP 保护关闭", Severity: assess.SeverityHigh, Category: assess.CategoryRuntime,
 			Requires: dims(swtele.DimSTP),
@@ -64,7 +66,7 @@ func lacpState(in assess.Input[*Target]) []assess.Finding {
 			continue
 		}
 		for _, m := range a.Members {
-			if m.Flags == "" || m.Selected && m.Flags.Healthy() && (m.PartnerFlags == "" || m.PartnerFlags.Healthy()) {
+			if !m.LACPAbnormal() && (m.Selected || m.Flags == "" && m.PartnerFlags == "") {
 				continue
 			}
 			if i := t.Device.Interfaces.Get(m.Port); i == nil || !i.Up() {
@@ -88,37 +90,74 @@ func singleMember(in assess.Input[*Target]) []assess.Finding {
 	return out
 }
 
-func memberOf(port string) string {
-	// Comware "GigabitEthernet2/0/1" belongs to IRF member 2.
-	i := strings.IndexFunc(port, func(r rune) bool { return r >= '0' && r <= '9' })
-	if i < 0 {
-		return ""
+// Placement distinguishes a design confined to one chassis from a
+// cross-chassis group whose currently selected links have lost diversity.
+type placement struct {
+	configured, active map[int]int
+}
+
+func (t *Target) irfPlacement(a *swtele.Aggregate, runtime bool) (placement, bool) {
+	d := t.Device
+	if a == nil || len(a.Members) < 2 || members(d) < 2 || d.Stack.Kind != swtele.StackIRF {
+		return placement{}, false
 	}
-	rest := port[i:]
-	if j := strings.IndexByte(rest, '/'); j > 0 {
-		return rest[:j]
+	if runtime {
+		var w topology.Window
+		for _, dim := range dims(swtele.DimAggregates, swtele.DimStack, swtele.DimInterfaces) {
+			var ok bool
+			w, ok = w.Add(d.CollectedAt(dim), t.MaxSkew)
+			if !ok {
+				return placement{}, false
+			}
+		}
 	}
-	return ""
+	counts := placement{configured: map[int]int{}, active: map[int]int{}}
+	seen := map[string]bool{}
+	for _, m := range a.Members {
+		id, ok := d.Stack.IRFMember(m.Port)
+		key := swtele.InterfaceKey(m.Port)
+		if !ok || seen[key] {
+			return placement{}, false
+		}
+		seen[key] = true
+		counts.configured[id]++
+		if runtime {
+			active, known := m.Operational(d.Interfaces.Get(m.Port), a.Name)
+			if !known {
+				return placement{}, false
+			}
+			if active {
+				counts.active[id]++
+			}
+		}
+	}
+	return counts, true
 }
 
 func sameMember(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
-	if members(t.Device) < 2 || t.Device.Stack.Kind != swtele.StackIRF {
-		return nil
-	}
-	known := make(map[string]bool, len(t.Device.Stack.Members))
-	for _, m := range t.Device.Stack.Members {
-		known[strconv.Itoa(m.ID)] = true
-	}
 	var out []assess.Finding
 	for _, a := range t.Device.Aggregates {
-		if len(a.Members) < 2 {
+		if c, ok := t.irfPlacement(&a, false); ok && len(c.configured) == 1 {
+			out = append(out, finding(t, portSubject(t.Device, a.Name), "聚合未跨 IRF 成员",
+				fmt.Sprintf("%d 个配置成员均位于同一台成员设备，该设备故障时聚合中断", len(a.Members))))
+		}
+	}
+	return out
+}
+
+func activeSameMember(in assess.Input[*Target]) []assess.Finding {
+	t := in.Model
+	var out []assess.Finding
+	for _, a := range t.Device.Aggregates {
+		c, ok := t.irfPlacement(&a, true)
+		if !ok || len(c.configured) < 2 || len(c.active) != 1 {
 			continue
 		}
-		member := memberOf(a.Members[0].Port)
-		if known[member] && !slices.ContainsFunc(a.Members[1:], func(m swtele.AggMember) bool { return memberOf(m.Port) != member }) {
-			out = append(out, finding(t, portSubject(t.Device, a.Name), "聚合未跨 IRF 成员",
-				fmt.Sprintf("%d 个成员均位于同一台成员设备，该成员故障时聚合中断", len(a.Members))))
+		for id, n := range c.active {
+			out = append(out, finding(t, portSubject(t.Device, a.Name), "跨机聚合的活动链路集中在单台设备",
+				fmt.Sprintf("配置跨 %d 台，当前 %d 条活动链路均在 IRF 成员 %d，停该成员后无活动链路", len(c.configured), n, id),
+				field("irf_member", id), field("active_members", n)))
 		}
 	}
 	return out

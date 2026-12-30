@@ -7,6 +7,7 @@ import (
 
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/swtele"
@@ -29,9 +30,10 @@ type Decoder interface {
 	Overlay(ctx context.Context, dev *swtele.Device, text string, at time.Time) error
 }
 
-// Configs yields configuration backups by management address.
+// Configs checks the source identity before yielding a bounded configuration.
+// The time basis travels with the text so file timestamps cannot become observations.
 type Configs interface {
-	Config(ctx context.Context, host netip.Addr) (text string, at time.Time, ok bool, err error)
+	ConfigFor(ctx context.Context, id device.Device) (backup config.Backup, timeBasis string, err error)
 }
 
 // Publisher installs a batch atomically against its expected predecessor.

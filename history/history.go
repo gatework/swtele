@@ -120,6 +120,7 @@ type PruneResult struct {
 // includes only positive intervals and reset observations start a new baseline.
 type DailyMetric struct {
 	Interrupted    bool           `json:"interrupted,omitempty"`
+	WindowSeconds  float64        `json:"window_seconds,omitempty"`
 	DeviceKey      string         `json:"device_key,omitempty"`
 	DeviceID       string         `json:"device_id"`
 	Intervals      int            `json:"intervals,omitempty"`

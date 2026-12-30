@@ -113,3 +113,62 @@ func TestCPURuleUsesAllValidWindows(t *testing.T) {
 		t.Fatalf("one-minute sample lost: %d", got)
 	}
 }
+
+func TestAdminDriftRecoveryRequiresComparableIntent(t *testing.T) {
+	t.Parallel()
+	d := dev(time.Unix(3600, 0))
+	i := d.Interfaces.Ensure("GE1/0/1")
+	i.Kind, i.Admin = swtele.KindPhysical, swtele.StateUp
+	p := &swtele.PortConfig{Shutdown: swtele.Some(true)}
+	d.Config = &swtele.DeviceConfig{At: d.Observed, Source: ledger.ConfigSourceSnapshot, TimeBasis: "observed", Ports: map[string]*swtele.PortConfig{"GigabitEthernet1/0/1": p}}
+	d.Collect(swtele.DimConfig, d.Observed)
+	d.Observe(swtele.DimConfig, evidence.StatusComplete)
+	target := &check.Target{Device: d, MaxSkew: time.Minute}
+	f := assess.Finding{Subject: assess.NewSubject("device", d.Name()).Child("interface", i.Name), Rule: "config.admin_state"}
+	if got := run(t, d, nil)[f.Rule]; got != 1 || !target.Comparable(f) {
+		t.Fatalf("current drift not recognized: %d", got)
+	}
+	i.Admin = swtele.StateDown
+	if got := run(t, d, nil)[f.Rule]; got != 0 || !target.Comparable(f) {
+		t.Fatalf("current match not recognized: %d", got)
+	}
+	d.Collect(swtele.DimInterfaces, d.Observed.Add(-time.Minute-time.Second))
+	if target.Comparable(f) {
+		t.Error("a stale interface observation resolved an alert")
+	}
+	d.Collected[swtele.DimInterfaces] = d.Observed
+	target.Observed = func(_ *swtele.Device, dims ...evidence.Dimension) bool {
+		return !slices.Contains(dims, swtele.DimConfig)
+	}
+	if target.Comparable(f) {
+		t.Error("inherited intent resolved an alert")
+	}
+	target.Observed = nil
+	p.Shutdown = swtele.Opt[bool]{}
+	if target.Comparable(f) {
+		t.Error("missing shutdown intent resolved an alert")
+	}
+}
+
+func TestCounterGrowthNeedsKnownTrigger(t *testing.T) {
+	t.Parallel()
+	before, after := dev(time.Unix(1, 0)), dev(time.Unix(61, 0))
+	port := assess.NewSubject("device", after.Name()).Child("interface", "Eth1/1")
+	for _, d := range []*swtele.Device{before, after} {
+		d.Observe(swtele.DimCounters, evidence.StatusComplete)
+		d.Collect(swtele.DimCounters, d.Observed)
+		i := d.Interfaces.Ensure(port.Key())
+		i.Kind = swtele.KindPhysical
+		i.Counters.CRC = swtele.Some[uint64](123)
+	}
+	target := &check.Target{Device: after, Prev: before}
+	for _, v := range []string{"", "unsupported", "CRC"} {
+		f := assess.Finding{Subject: port, Rule: "counters.error_growth"}
+		if v != "" {
+			f.Fields = []evidence.Field{{Key: "counter", Value: v}}
+		}
+		if got := target.Comparable(f); got != (v == "CRC") {
+			t.Errorf("counter %q comparable %t", v, got)
+		}
+	}
+}

@@ -161,10 +161,14 @@ func (a *app) opticsCmd() *cobra.Command {
 				if query.Graded(r) {
 					temp = reading(x.Temp)
 				}
-				t.Add(r.Device.Name(), r.Port.Name, portStateText(r.Port, r.Device.Config.Port(r.Port.Name)), dash(x.Inventory.Vendor), dash(x.Inventory.Type), dash(x.Inventory.Serial),
+				t.Add(r.Device.Name(), r.Port.Name, portStateText(r.Port), dash(x.Inventory.Vendor), dash(x.Inventory.Type), dash(x.Inventory.Serial),
 					temp, rx, tx, margin, f.opticLevel(r))
 			}
-			return emitProjected(a, &o, "光模块", t, rows, f.summarizeOptic, f.opticSummary(all, rows), s.dataNote())
+			err = emitProjected(a, &o, "光模块", t, rows, f.summarizeOptic, f.opticSummary(all, rows), s.dataNote())
+			if len(rows) == 1 {
+				return a.portFollowUp(cmd, s, err, rows[0].Device.Identity.Mgmt.String(), rows[0].Port.Name)
+			}
+			return a.followUp(cmd, s, err)
 		},
 	}
 	f.add(cmd)

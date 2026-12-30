@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gatework/netops/v2/diff"
 	"github.com/gatework/netops/v2/evidence"
@@ -31,6 +32,7 @@ const (
 	Peer          Kind = "routing_peer"
 	StackRole     Kind = "stack"
 	Aggregate     Kind = "aggregate"
+	ConfigPort    Kind = "config_port"
 	VLAN          Kind = "vlan"
 	Version       Kind = "version"
 )
@@ -44,6 +46,14 @@ type Change struct {
 	Key    string    `json:"key"`
 	Before string    `json:"before,omitempty"`
 	After  string    `json:"after,omitempty"`
+	// ConfigPort changes retain the device stream and both source clocks.
+	DeviceKey string    `json:"device_key,omitempty"`
+	Port      string    `json:"port,omitempty"`
+	Field     string    `json:"field,omitempty"`
+	Added     string    `json:"added,omitempty"`
+	Removed   string    `json:"removed,omitempty"`
+	BeforeAt  time.Time `json:"before_at,omitzero"`
+	AfterAt   time.Time `json:"after_at,omitzero"`
 }
 
 // Gap identifies the side and scope for which no comparison can be made.
@@ -56,6 +66,15 @@ type Gap struct {
 	Key       string             `json:"key,omitempty"`
 }
 
+// Affects reports whether this gap prevents comparison of the specified kind.
+// Missing devices affect all comparisons, missing dimensions only their own.
+func (g Gap) Affects(kind Kind) bool {
+	if g.Kind != "" {
+		return g.Kind == kind
+	}
+	return g.Dimension == "" || slices.Contains(dimensions[g.Dimension], kind)
+}
+
 // Comparison contains verified changes and the specific gaps in their evidence.
 type Comparison struct {
 	From    string   `json:"from"`
@@ -66,7 +85,7 @@ type Comparison struct {
 
 var dimensions = map[evidence.Dimension][]Kind{
 	swtele.DimVersion: {Version}, swtele.DimInterfaces: {PortState, PortDesc, PortSpeed}, swtele.DimOpticsInv: {OpticsSwapped},
-	swtele.DimNeighbors: {Neighbor}, swtele.DimBGP: {Peer}, swtele.DimOSPF: {Peer}, swtele.DimStack: {StackRole}, swtele.DimAggregates: {Aggregate}, swtele.DimConfig: {VLAN},
+	swtele.DimNeighbors: {Neighbor}, swtele.DimBGP: {Peer}, swtele.DimOSPF: {Peer}, swtele.DimStack: {StackRole}, swtele.DimAggregates: {Aggregate}, swtele.DimConfig: {VLAN, ConfigPort},
 }
 
 // Batch pairs a ledger with the acquisition that produced it.
@@ -159,6 +178,13 @@ func Device(prev, cur *swtele.Device) []Change {
 }
 
 func (r *Comparison) compareFacts(prev, cur *swtele.Device, kinds []Kind) {
+	if (len(kinds) == 0 || slices.Contains(kinds, ConfigPort)) &&
+		prev.Coverage.Status(swtele.DimConfig).Complete() && cur.Coverage.Status(swtele.DimConfig).Complete() {
+		r.compareConfigPorts(prev, cur)
+	}
+	if len(kinds) == 1 && kinds[0] == ConfigPort {
+		return
+	}
 	a, b := facts(prev, cur), facts(cur, prev)
 	h := cur.Identity.Mgmt.String()
 	r.missingSamples(a, b, h, r.From, kinds)
