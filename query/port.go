@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/topology"
 )
@@ -22,7 +23,10 @@ type PortRow struct {
 	Prev    *swtele.Interface
 	Elapsed time.Duration
 	// Config is the port's configured intent, or nil.
-	Config *swtele.PortConfig
+	Config   *swtele.PortConfig
+	conflict bool // more than one configuration entry names this port
+	coverage *evidence.Coverage
+	maxSkew  time.Duration
 }
 
 // Ports returns the physical and aggregate ports of devs.
@@ -31,6 +35,11 @@ func (c Context) Ports(devs []*swtele.Device) []PortRow {
 	for _, d := range devs {
 		d = c.Ledger.ViewOf(d)
 		prev := c.prev(d)
+		intent := d.Config.PortIndex()
+		coverage := d.Coverage
+		if c.Round != nil {
+			coverage = c.Round.Coverage(d)
+		}
 		elapsed := d.SampleInterval(prev, swtele.DimCounters)
 		for _, i := range d.Interfaces.All() {
 			if i.Kind != swtele.KindPhysical && i.Kind != swtele.KindAggregate && i.Kind != swtele.KindMgmt {
@@ -41,7 +50,9 @@ func (c Context) Ports(devs []*swtele.Device) []PortRow {
 			if prev != nil {
 				r.Prev = prev.Interfaces.Get(i.Name)
 			}
-			r.Config = d.Config.Port(i.Name)
+			cfg, present := intent[i.Key()]
+			r.Config, r.conflict = cfg, present && cfg == nil
+			r.coverage, r.maxSkew = &coverage, c.MaxSkew
 			out = append(out, r)
 		}
 	}
@@ -57,11 +68,11 @@ func Status(s string) Port {
 		i := r.Port
 		switch s {
 		case "up", "down", "standby", "testing", "monitoring":
-			return i.Oper == swtele.State(s) && !i.Disabled(r.Config)
+			return i.Oper == swtele.State(s) && i.Admin != swtele.StateDown
 		case "unknown":
-			return i.Oper == swtele.StateUnknown && !i.Disabled(r.Config)
+			return i.Oper == swtele.StateUnknown && i.Admin != swtele.StateDown
 		case "admin-down":
-			return i.Disabled(r.Config)
+			return i.Admin == swtele.StateDown
 		case "err-disabled":
 			return i.DownCause == swtele.CauseErrDisabled
 		case "stp-down":
@@ -77,16 +88,33 @@ func DownFor(r PortRow) (d time.Duration, never, ok bool) {
 	return r.Port.DownFor(r.Config, r.Device.CollectedAt(swtele.DimFlap))
 }
 
-// Idle matches a down, enabled physical port down for at least window
-// (or never up): a port to reclaim.
+// Idle matches candidates for manual review. A down port with a known
+// neighbor, learned MAC, reserved use, or fault is never a spare.
 func Idle(window time.Duration) Port {
 	return func(r PortRow) bool {
-		if !r.Device.SparePort(r.Port, r.Config) {
+		if r.conflict || r.HasPeer || r.MACs > 0 || r.Role == topology.RoleInfra || r.Role == topology.RoleStack || !r.Device.SparePort(r.Port, r.Config) {
+			return false
+		}
+		status := r.Device.Coverage.Status(swtele.DimFlap)
+		if status != evidence.StatusNotRequested && !status.Complete() {
 			return false
 		}
 		d, never, ok := DownFor(r)
-		return ok && (never || d >= window)
+		if never {
+			return ok && (!r.Device.System.Uptime.OK || r.Device.System.Uptime.V >= window)
+		}
+		return ok && d >= window
 	}
+}
+
+// IdleGaps uses the current round, so retained observations from an older
+// publication cannot silently establish a new candidate's eligibility.
+func IdleGaps(r PortRow) []string {
+	coverage := r.Device.Coverage
+	if r.coverage != nil {
+		coverage = *r.coverage
+	}
+	return r.Device.IdleGaps(r.Port, coverage, r.maxSkew)
 }
 
 // ErrorCount returns the inbound error total (CRC or input errors).
@@ -167,7 +195,11 @@ func ReadCounters(r PortRow, kind string) []CounterReading {
 	readings := make([]CounterReading, 0, len(fields))
 	for _, field := range fields {
 		current := field.read(r.Port.Counters)
-		readings = append(readings, CounterReading{Name: field.name, Total: current, CounterChange: swtele.CounterDelta(field.read(before), current, r.Elapsed)})
+		change := swtele.CounterDelta(field.read(before), current, r.Elapsed)
+		if change.Delta.OK && r.Port.Counters.ClearedDuring(r.Elapsed) {
+			change = swtele.CounterChange{Reset: true}
+		}
+		readings = append(readings, CounterReading{Name: field.name, Total: current, CounterChange: change})
 	}
 	return readings
 }
@@ -190,7 +222,7 @@ func KindGrowth(r PortRow, kind string) (uint64, bool) {
 	if kind == "" {
 		return Growth(r)
 	}
-	if r.Prev == nil {
+	if r.Prev == nil || r.Port.Counters.ClearedDuring(r.Elapsed) {
 		return 0, false
 	}
 	var n uint64
@@ -230,7 +262,7 @@ func Utilization(i *swtele.Interface) (float64, bool) {
 
 // UtilAbove matches ports loaded above pct.
 func UtilAbove(pct float64) Port {
-	return func(r PortRow) bool { u := r.Port.Utilization(r.Config).Peak(); return u.OK && u.V >= pct }
+	return func(r PortRow) bool { u := r.Port.Utilization(nil).Peak(); return u.OK && u.V >= pct }
 }
 
 // Mode matches the switching mode (access, trunk, hybrid, routed).
@@ -241,11 +273,18 @@ func Mode(m string) Port {
 // VLAN matches ports carrying vlan (access VLAN or allowed on a trunk).
 func VLAN(vlan int) Port {
 	return func(r PortRow) bool {
-		sw := r.Port.Switching
-		if sw == nil {
+		i := r.Port
+		if i.Aggregate != "" && r.Device != nil {
+			i = r.Device.Interfaces.Get(i.Aggregate)
+		}
+		if i == nil || i.Switching == nil || i.Switching.Mode == swtele.ModeRouted {
 			return false
 		}
-		return sw.PVID.Or(0) == vlan || sw.Allowed != nil && sw.Allowed.Contains(vlan)
+		sw := i.Switching
+		if sw.Allowed != nil {
+			return sw.Allowed.Contains(vlan) && (sw.Mode != swtele.ModeAccess || sw.PVID.Or(0) == vlan)
+		}
+		return sw.Mode == swtele.ModeAccess && sw.PVID.Or(0) == vlan
 	}
 }
 
@@ -283,26 +322,26 @@ func MACsAbove(n int) Port {
 	return func(r PortRow) bool { return r.Role == topology.RoleEdge && r.MACs > n }
 }
 
-// Drift returns how the port differs from its configuration, or nil.
+// Drift returns only confirmed differences. The original "vlans" label for
+// the allowed VLAN set remains stable for CLI and library callers.
 func Drift(r PortRow) []string {
-	c, i := r.Config, r.Port
-	if c == nil {
+	if r.Device == nil || r.Config == nil {
 		return nil
 	}
+	coverage := r.Device.Coverage
+	if r.coverage != nil {
+		coverage = *r.coverage
+	}
 	var out []string
-	if i.Switching != nil && c.Mode != swtele.ModeUnknown && c.Mode != swtele.ModeRouted &&
-		i.Switching.Mode != swtele.ModeUnknown && i.Switching.Mode != c.Mode && i.Aggregate == "" {
-		out = append(out, "mode")
-	}
-	if i.Switching != nil && i.Switching.Allowed != nil && c.Allowed != nil && c.Mode == swtele.ModeTrunk &&
-		i.Switching.Mode == swtele.ModeTrunk && i.Aggregate == "" && !i.Switching.Allowed.Equal(*c.Allowed) {
-		out = append(out, "vlans")
-	}
-	if shut, ok := c.Shutdown.Get(); ok && i.Admin != swtele.StateUnknown && i.Kind == swtele.KindPhysical && (i.Admin == swtele.StateDown) != shut {
-		out = append(out, "admin")
-	}
-	if i.Kind == swtele.KindPhysical && swtele.InterfaceKey(i.Aggregate) != swtele.InterfaceKey(c.Aggregate) {
-		out = append(out, "aggregate")
+	for _, diff := range r.Device.ComparePort(r.Port, r.Config, coverage, r.maxSkew) {
+		if diff.State != swtele.ComparisonDrift {
+			continue
+		}
+		name := diff.Field
+		if name == "allowed" {
+			name = "vlans"
+		}
+		out = append(out, name)
 	}
 	return out
 }

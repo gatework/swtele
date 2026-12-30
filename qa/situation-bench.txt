@@ -1,0 +1,15 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/gatework/swtele/internal/workflow
+cpu: Apple M5
+BenchmarkSituationStorm/findings=100-3         	    2206	    193497 ns/op	  104937 B/op	     796 allocs/op
+BenchmarkSituationStorm/findings=100-3         	    1684	    224334 ns/op	  105055 B/op	     796 allocs/op
+BenchmarkSituationStorm/findings=100-3         	    1672	    254607 ns/op	  104974 B/op	     796 allocs/op
+BenchmarkSituationStorm/findings=1000-3        	     148	   2368077 ns/op	  525615 B/op	     821 allocs/op
+BenchmarkSituationStorm/findings=1000-3        	     165	   2195001 ns/op	  524647 B/op	     803 allocs/op
+BenchmarkSituationStorm/findings=1000-3        	     169	   2093913 ns/op	  524106 B/op	     803 allocs/op
+BenchmarkSituationStorm/findings=10000-3       	      13	  25193686 ns/op	 4290619 B/op	    3004 allocs/op
+BenchmarkSituationStorm/findings=10000-3       	      18	  19018685 ns/op	 4144354 B/op	     921 allocs/op
+BenchmarkSituationStorm/findings=10000-3       	      20	  16502008 ns/op	 4143752 B/op	     921 allocs/op
+PASS
+ok  	github.com/gatework/swtele/internal/workflow	3.911s

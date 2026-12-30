@@ -4,16 +4,18 @@ import (
 	"context"
 	"errors"
 
-	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/evidence"
+
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/ledger"
 )
 
 // applyNativeBackup keeps raw configuration coverage independent of intent
 // decoding. A failed current read cannot resurrect a previous backup.
 func (a *App) applyNativeBackup(ctx context.Context, d *swtele.Device, n NativeBackup, load BackupReader) bool {
 	b := n.Backup
-	if b == nil || load == nil || b.At.IsZero() || !b.Digest.Valid() || b.DeviceKey != cache.DeviceKey(d.Identity, d.Identity.Labels["view"]) {
+	if b == nil || n.Failure != "" || load == nil || b.At.IsZero() || b.Bytes <= 0 ||
+		!b.Digest.Valid() || !b.Procedure.Valid() || b.DeviceKey != swtele.ObservationKey(d.Identity) {
 		d.Observe(swtele.DimConfigBackup, evidence.StatusFailed, evidence.Issue{Code: "config_backup_unavailable"})
 		return true
 	}
@@ -30,11 +32,12 @@ func (a *App) applyNativeBackup(ctx context.Context, d *swtele.Device, n NativeB
 		d.Observe(swtele.DimConfig, evidence.StatusUnsupported)
 		return false
 	}
-	if err != nil || d.Config == nil {
+	if err != nil || d.Config == nil || !d.Config.At.Equal(b.At) {
+		d.Config = nil
 		d.Observe(swtele.DimConfig, evidence.StatusFailed, evidence.Issue{Code: "config_unreadable"})
 		return true
 	}
-	d.Config.TimeBasis = "observed"
+	d.Config.Source, d.Config.TimeBasis = ledger.ConfigSourceNative, "observed"
 	d.Collect(swtele.DimConfig, b.At)
-	return false
+	return !d.Coverage.Complete(swtele.DimConfig)
 }

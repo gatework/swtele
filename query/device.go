@@ -11,10 +11,13 @@ import (
 // DeviceRow is one device with its health score and finding count, which
 // the caller computes with the risk catalog.
 type DeviceRow struct {
-	Device   *swtele.Device
-	Score    int
-	Findings int
-	Uplinks  int
+	Device           *swtele.Device
+	Score            int
+	Findings         int
+	Uplinks          int // Distinct logical attachments to a higher layer.
+	UpstreamPeers    int
+	ConfirmedLinks   int
+	UnknownDirection int
 }
 
 // DeviceRows wraps devs; scores are filled by the caller.
@@ -23,11 +26,25 @@ func (c Context) DeviceRows(devs []*swtele.Device) []DeviceRow {
 	for _, d := range devs {
 		d = c.Ledger.ViewOf(d)
 		r := DeviceRow{Device: d, Score: -1}
+		ports, peers := map[string]bool{}, map[*swtele.Device]bool{}
 		for _, l := range c.Graph.LinksOf(d) {
-			if l.State == topology.Confirmed && l.B.Device != nil {
-				r.Uplinks++
+			if !l.ConfirmedWith() || l.A.Ambiguous || l.B.Ambiguous {
+				continue
+			}
+			r.ConfirmedLinks++
+			switch topology.CompareTier(d, l.B.Device) {
+			case -1:
+				name := l.A.Port
+				if i := d.Interfaces.Get(name); i != nil && i.Aggregate != "" {
+					name = i.Aggregate
+				}
+				ports[swtele.InterfaceKey(name)] = true
+				peers[l.B.Device] = true
+			case 0:
+				r.UnknownDirection++
 			}
 		}
+		r.Uplinks, r.UpstreamPeers = len(ports), len(peers)
 		out = append(out, r)
 	}
 	return out
@@ -184,6 +201,5 @@ func Incomplete() Device {
 	}
 }
 
-// SingleUplink matches devices with exactly one confirmed link to another
-// managed device: no redundancy.
+// SingleUplink matches one observed logical upstream connection.
 func SingleUplink() Device { return func(r DeviceRow) bool { return r.Uplinks == 1 } }

@@ -69,19 +69,41 @@ func (a *app) historyCmd() *cobra.Command {
 }
 
 var changeText = map[delta.Kind]string{
-	delta.PortState: "端口状态", delta.PortSpeed: "端口速率",
+	delta.ConfigPort: "端口配置",
+	delta.PortState:  "端口状态", delta.PortSpeed: "端口速率",
 	delta.PortDesc: "端口描述", delta.OpticsSwapped: "光模块", delta.Neighbor: "邻居", delta.Peer: "路由邻居",
 	delta.StackRole: "堆叠", delta.Aggregate: "聚合成员", delta.VLAN: "VLAN", delta.Version: "软件版本",
 }
 
 var opText = map[string]string{"added": "新增", "removed": "删除", "changed": "变化"}
 
+var configFieldText = map[string]string{
+	"admin": "管理状态", "mode": "模式", "pvid": "PVID", "allowed": "允许 VLAN", "aggregate": "聚合归属",
+}
+
+// changeCells keeps the live and archived table views of a change identical.
+func changeCells(c delta.Change) (op, key string) {
+	op, key = opText[string(c.Op)], dash(c.Key)
+	if c.Kind != delta.ConfigPort {
+		return op, key
+	}
+	key = c.Port + " " + cmp.Or(configFieldText[c.Field], c.Field)
+	var edits []string
+	if c.Added != "" && c.Added != "none" {
+		edits = append(edits, "新增 "+c.Added)
+	}
+	if c.Removed != "" && c.Removed != "none" {
+		edits = append(edits, "移除 "+c.Removed)
+	}
+	return cmp.Or(strings.Join(edits, "，"), op), key
+}
+
 func (a *app) diffCmd() *cobra.Command {
 	var kinds []string
 	var o outFlags
 	cmd := &cobra.Command{
 		Use: "diff [旧批次] [新批次]", Short: shortDiff, Args: cobra.MaximumNArgs(2),
-		Example: "  swtele ledger diff                 # 最新批次与上一批次\n  swtele ledger diff --kind port_state --kind neighbor",
+		Example: "  swtele ledger diff                 # 最新批次与上一批次\n  swtele ledger diff --kind config_port\n  swtele ledger diff --kind port_state --kind neighbor",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			r, err := a.resources(cmd.Context(), true, true)
 			if err != nil {
@@ -134,7 +156,8 @@ func (a *app) emitComparison(o *outFlags, result delta.Comparison) error {
 	t := &report.Table{Columns: []string{"设备", "类别", "变化", "对象", "之前", "之后"}}
 	for _, c := range changes {
 		byKind[c.Kind]++
-		t.Add(c.Device, changeText[c.Kind], opText[string(c.Op)], dash(c.Key), dash(c.Before), dash(c.After))
+		op, key := changeCells(c)
+		t.Add(c.Device, changeText[c.Kind], op, key, dash(c.Before), dash(c.After))
 	}
 	for _, g := range result.Gaps {
 		t.Add(g.Mgmt, cmp.Or(changeText[g.Kind], string(g.Dimension)), "不可比较", strings.TrimSpace(g.Key+" "+gapText(g.Reason)), g.Batch, "")
@@ -183,6 +206,20 @@ func gapText(reason string) string {
 		return "观测失败"
 	case "identity_changed":
 		return "设备身份或配置视图已变更"
+	case "config_missing":
+		return "缺少结构化配置"
+	case "config_time_unknown":
+		return "配置采集时间缺失或不可信"
+	case "config_time_not_advanced":
+		return "配置采集时间未推进"
+	case "config_reused":
+		return "本批仅复用此前采集的配置"
+	case "config_port_missing":
+		return "缺少端口配置"
+	case "config_port_conflict":
+		return "端口别名冲突"
+	case "invalid_config_port":
+		return "配置端口名称无法识别"
 	case "unsupported":
 		return "平台不支持"
 	case "partial":
@@ -191,6 +228,16 @@ func gapText(reason string) string {
 		return "未采集该维度"
 	case "missing_sample":
 		return "缺少该项测量"
+	case "policy_changed":
+		return "两批判定策略不同"
+	case "missing_time":
+		return "缺少维度采集时间"
+	case "not_newer":
+		return "本次采样时间未推进"
+	case "reused_sample":
+		return "复用了此前采集的样本"
+	case "rate_window_incomparable":
+		return "速率窗口不一致或未知"
 	default:
 		return "缺少可比较的观测"
 	}

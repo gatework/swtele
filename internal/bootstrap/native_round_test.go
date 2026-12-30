@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/v2/assess"
 	nboot "github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
@@ -25,6 +27,7 @@ import (
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/internal/workflow"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/vendors"
 )
 
@@ -78,7 +81,15 @@ func TestFullCollectionBindsGuardedConfigAndUsesObservedFeatures(t *testing.T) {
 		t.Fatal("accepted backup with incorrect byte count")
 	}
 	f.dial.configErr = failure.New(failure.CodeIncomplete, "truncated")
-	next, _, err := f.app.Collect(t.Context(), sel, nil, workflow.CollectionEvents{})
+	external := t.TempDir()
+	if err := os.WriteFile(filepath.Join(external, d.Mgmt.String()+".cfg"), []byte("sysname stale\nreturn"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Configs(t.Context(), external)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, _, err := f.app.Collect(t.Context(), sel, cfg, workflow.CollectionEvents{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +136,9 @@ func TestFullCollectionReusesOnlySignedCurrentCommands(t *testing.T) {
 	got := cr.View.Ledger.ByMgmt(d.Mgmt)
 	if !prepared || f.dial.configReads != 0 || len(f.dial.opened) != 1 || slices.Contains(f.dial.asked, ver) || !slices.Contains(f.dial.asked, "display cpu-usage") || got.Config == nil || got.Config.Hostname != "shared" {
 		t.Fatalf("mismatched reuse plan: cfgReads=%d sessions=%d", f.dial.configReads, len(f.dial.opened))
+	}
+	if !cr.View.Manifest.Round().Status(got, swtele.DimConfig).Complete() || !got.CollectedAt(swtele.DimConfig).Equal(at) {
+		t.Fatal("verified same-round configuration lost its original observation time")
 	}
 	for _, dim := range []evidence.Dimension{swtele.DimConfigBackup, swtele.DimVersion} {
 		obs := got.Acquisition[dim]
@@ -498,5 +512,89 @@ func TestConfigProcedureRetainsEveryGuardAndOldestTime(t *testing.T) {
 	}
 	if _, err := environment.AttestedMember(rc, raw); err == nil {
 		t.Fatal("accepted mismatched guard proof")
+	}
+}
+
+func TestFullCollectionAssessesConfigAfterReopen(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	ctx := t.Context()
+	d := f.c.inv.all[0]
+	sel, err := device.ParseSelector(d.Mgmt.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.dial.configText = "sysname unit\n#\ninterface GigabitEthernet1/0/1\n shutdown\n#\nreturn"
+	f.dial.own = map[string]string{
+		"display interface":                   "GigabitEthernet1/0/1\nCurrent state: UP\n",
+		"display interface brief down":        "Interface            Link Cause\n",
+		"display interface brief description": answers["display interface brief"],
+	}
+	cr, ir, err := f.app.Collect(ctx, sel, nil, workflow.CollectionEvents{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := f.app.Open(ctx, ir.Manifest.Batch, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []*workflow.View{cr.View, reopened} {
+		model := v.Ledger.ByMgmt(d.Mgmt)
+		round := v.Manifest.Round()
+		if !ledger.ObservedConfig(model) || model.Config.Source != ledger.ConfigSourceNative || !round.Status(model, swtele.DimConfig).Complete() {
+			t.Fatal("verified configuration lost when projecting command receipts")
+		}
+		c := round.Coverage(model)
+		if !c.Complete(swtele.DimConfig, swtele.DimInterfaces) {
+			t.Fatalf("missing inputs: config=%s interfaces=%s", c.Status(swtele.DimConfig), c.Status(swtele.DimInterfaces))
+		}
+		observed := v.Intent(model, "GE1/0/1", nil)
+		if observed.Status != "observed" || observed.Current.Values == nil || observed.Current.Values.Admin != swtele.StateDown || !observed.Current.ObservedAt.Equal(model.Backup.At) {
+			t.Fatalf("missing published intent %+v", observed)
+		}
+		drift := v.Drift(model, "GE1/0/1")
+		if drift.Status != "drifted" || !slices.ContainsFunc(drift.Fields, func(p swtele.PortComparison) bool { return p.Field == "admin" && p.State == swtele.ComparisonDrift }) {
+			t.Fatalf("drift not comparable: %+v", drift)
+		}
+		risks, err := v.Assess(ctx, assess.Policy{}, func(dev *swtele.Device) bool { return dev.SameObservation(d) })
+		if err != nil || len(risks) != 1 {
+			t.Fatalf("assessment: %d, %v", len(risks), err)
+		}
+		if !slices.ContainsFunc(risks[0].Assessment.Findings, func(f assess.Finding) bool { return f.Rule == "config.admin_state" }) {
+			t.Fatal("missing drift between runtime up and configured shutdown")
+		}
+	}
+	parent := reopened.Ledger.ByMgmt(d.Mgmt)
+	_, refreshed, err := f.app.Refresh(ctx, reopened, workflow.RefreshRequest{Devices: []*swtele.Device{parent}, Dims: []evidence.Dimension{swtele.DimCPU}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := refreshed.Ledger.ByMgmt(d.Mgmt)
+	if child.Config == nil || !child.Config.At.Equal(parent.Config.At) || refreshed.Manifest.Round().Status(child, swtele.DimConfig) != evidence.StatusNotRequested {
+		t.Fatal("inherited configuration must retain provenance without entering a CPU sample")
+	}
+}
+
+func TestNativeCollectionSkipsExternalConfigurationDirectory(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	r := Resources{App: f.app, ConfigsDir: filepath.Join(t.TempDir(), "missing")}
+	for _, override := range []string{"", filepath.Join(t.TempDir(), "other")} {
+		if r.CollectionConfigDir(override) != "" {
+			t.Fatal("unexpected external configuration directory lookup")
+		}
+	}
+}
+
+func TestNativeBackupAndPartialIntentRemainIndependent(t *testing.T) {
+	t.Parallel()
+	f := newOnlineFixture(t)
+	f.dial.configText = "sysname unit\n#\ninterface GigabitEthernet1/0/1\n port link-type trunk\n port trunk permit vlan 10 bad\n#\nreturn"
+	cr, _ := collectKind(t, f, "running-config")
+	d := cr.View.Ledger.ByMgmt(f.c.inv.all[0].Mgmt)
+	round := cr.View.Manifest.Round()
+	if cr.BackedUp != 1 || !round.Status(d, swtele.DimConfigBackup).Complete() ||
+		round.Status(d, swtele.DimConfig) != evidence.StatusPartial || !slices.Contains(cr.Partial, d.Identity.Mgmt.String()) {
+		t.Fatal("a complete guarded read must not hide an incomplete intent decode")
 	}
 }

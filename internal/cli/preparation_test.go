@@ -155,7 +155,7 @@ func TestDimensionPreviewIsOfflineAndScoped(t *testing.T) {
 				}
 				rows := doc.Result.Devices
 				if slices.Contains(tc.args, "--select=id=absent") {
-					if rows == nil || len(rows) != 0 || doc.Result.InventorySize != 2 {
+					if rows == nil || len(rows) != 0 || doc.Result.InventorySize != 2 || doc.Result.EmptyReason != "no_match" {
 						t.Fatalf("empty selection: %s", &out)
 					}
 					return

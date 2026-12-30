@@ -114,7 +114,7 @@ func (a *app) devicesCmd() *cobra.Command {
 					fmt.Sprintf("%d/%d", item.Up, item.Physical), scoreText(row.Score), strconv.Itoa(item.Findings))
 				summaries = append(summaries, item)
 			}
-			return emitSummaries(a, &o, "设备列表", t, summaries, matched(len(rows), len(all), "台设备"), s.dataNote())
+			return a.followUp(cmd, s, emitSummaries(a, &o, "设备列表", t, summaries, matched(len(rows), len(all), "台设备"), s.dataNote()))
 		},
 	}
 	f.add(cmd)
@@ -278,7 +278,7 @@ func (a *app) printDevice(cmd *cobra.Command, s *session, d *swtele.Device) erro
 	printPortSummary(w, s, d)
 	printNeighbors(w, s, d)
 	printPeers(w, d)
-	return a.printRisks(cmd, s, d)
+	return a.followUp(cmd, s, a.printRisks(cmd, s, d), "diag", "--device", d.Identity.Mgmt.String())
 }
 
 func coverageLine(d *swtele.Device) string {
@@ -371,7 +371,7 @@ func printPortSummary(w io.Writer, s *session, d *swtele.Device) {
 			continue
 		}
 		switch {
-		case i.Disabled(d.Config.Port(i.Name)):
+		case i.Admin == swtele.StateDown:
 			shut++
 		case i.Up():
 			up++

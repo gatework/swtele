@@ -8,7 +8,18 @@ const (
 	shortRoot = "查询设备运行状态、定位终端并比较台账批次"
 	longRoot  = `按环境和设备查询端口、光功率、互联拓扑与风险。--offline 从本地证据读取，--live 读取设备当前状态。
 用 cache import 导入回显，以 ledger build --snapshot ID 生成历史批次。分析命令用 --batch BATCH 读取已解析的批次。`
-	rootExamples = `  swtele cache import DIR --environment lab
+	rootExamples = `  swtele diag 192.0.2.10
+  swtele port edge01 GE1/0/1
+  swtele impact edge01 --port GE1/0/1 --maintenance
+  swtele patrol
+
+  swtele duty
+  swtele duty --changes
+  swtele doctor
+  swtele diag 192.0.2.10 --symptom loss
+  swtele risk --triage --explain
+  swtele silence list
+  swtele cache import DIR --environment lab
   swtele ledger build --environment lab --snapshot ID
   swtele assets software --batch BATCH --environment lab --select id=leaf-a
   swtele ledger diff BEFORE AFTER --environment lab --kind port_state --json
@@ -20,7 +31,7 @@ const (
 	flagSev     = "只显示不低于该级别的发现：info、low、medium、high、critical"
 	flagRule    = "只显示规则 ID 以该前缀开头的发现（可重复）"
 	flagWhy     = "同时显示定位经过的互联端口"
-	flagConfigs = "配置备份目录（文件名形如 主机名-管理地址.txt），叠加为配置意图"
+	flagConfigs = "兼容旧采集器的配置目录。原生采集只用本轮备份，离线配置请用 cache import 和 ledger build --config-snapshot"
 
 	shortBatches       = "列出台账批次"
 	shortDevice        = "设备 360：系统、堆叠、端口汇总"
@@ -34,11 +45,11 @@ const (
 	shortWatch         = "按计划定时采集、评估并输出事件"
 	flagEvery          = "计划支持 @every、@daily 或 5 段 cron。优先取 schedule，否则快速维度 30m、常规 2h、仅配置 48h"
 	flagOnce           = "立即执行一次后退出"
-	shortCapacity      = "端口容量：使用率、可回收闲置口与热点端口"
+	shortCapacity      = "端口容量：使用率、闲置候选口与热点端口"
 	shortErrors        = "错包与丢包：增长、历史累计与利用率"
 	shortFlap          = "端口抖动：近期 up/down、日志反复与复位"
 	shortHealth        = "设备运行：CPU、内存、温度、风扇电源、IRF/MAD、聚合、路由邻居"
-	flagIdleDays       = "down 超过多少天视为可回收闲置口"
+	flagIdleDays       = "down 超过多少天视为闲置候选口"
 	flagHot            = "利用率达到多少百分比视为热点"
 	flagDetail         = "逐个列出闲置口与热点端口"
 	shortHistory       = "终端接入轨迹：首次/最近出现与历史迁移"
@@ -51,7 +62,6 @@ const (
 	flagNonCompliant   = "只看版本不合规的设备（需配置 lifecycle）"
 	flagMaxAge         = "配合 --collect，复用此时限内的完整观测，如 15m、2h"
 	shortTrend         = "指标趋势与端口劣化，检查 CRC、丢包、利用率、收光、CPU、内存、温度。按 batches 查最近批次时省略 resolution、from、to"
-	flagMetric         = "指标：crc、errors、discards、util、rx、cpu、mem、temp"
 	flagBatches        = "最近批次数，不可与 --resolution、--from、--to 同用"
 	flagSustained      = "只看每个批次都在变差的序列（错包持续增长、收光持续下降…）"
 	shortDiscover      = "LLDP/CDP 看到但不在台账中的网络设备，可输出为清单片段"
@@ -104,7 +114,7 @@ const (
 	flagFanPSU          = "风扇或电源异常"
 	flagIRFNoMAD        = "多成员 IRF 未启用 MAD"
 	flagIRFSplit        = "IRF 成员数少于配置"
-	flagSingleUplink    = "只有一条到其他受管设备的链路（无冗余）"
+	flagSingleUplink    = "仅观测到一个通向更高层设备的逻辑上联，聚合成员合并计数"
 	flagIncomplete      = "有维度未完整采集"
 	flagCategory        = "发现类别：runtime、drift、configuration、consistency、capacity"
 	flagExclude         = "排除规则 ID 以该前缀开头的发现（可重复）"
@@ -116,7 +126,7 @@ const (
 	flagMismatch        = "两端不一致的项：speed、duplex、mtu、pvid、vlans"
 	flagAnyMismatch     = "两端有任何不一致的链路"
 	flagExactOnly       = "只输出精确定位到接入口的结果"
-	flagChangeKind      = "只看该类变化（可重复）：port_state、neighbor、optics、routing_peer…"
+	flagChangeKind      = "只看该类变化（可重复）：config_port、port_state、neighbor、optics、routing_peer…"
 	flagEPVLAN          = "只看该 VLAN 的终端"
 	flagSubnet          = "只看该网段的终端，如 192.0.2.0/24"
 	flagOUI             = "MAC 前缀（aa:bb:cc）或厂商名关键字（需配置 oui_file）"

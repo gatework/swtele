@@ -42,8 +42,9 @@ const (
 )
 
 type state struct {
-	dev *swtele.Device
-	loc *time.Location
+	dev      *swtele.Device
+	minLinks map[string]swtele.Opt[int]
+	loc      *time.Location
 }
 
 var steps = []clidoc.Step[*state]{

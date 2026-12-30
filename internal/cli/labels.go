@@ -22,9 +22,9 @@ var causeText = map[swtele.DownCause]string{
 }
 
 // stateText renders the state of an interface.
-func stateText(i *swtele.Interface, config *swtele.PortConfig) string {
+func stateText(i *swtele.Interface) string {
 	switch {
-	case i.Disabled(config):
+	case i.Admin == swtele.StateDown:
 		return "管理关闭"
 	case i.Up():
 		return "up"

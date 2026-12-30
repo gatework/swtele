@@ -22,7 +22,13 @@ fi
 # archcheck identifies the project with "go list -m", which must return a
 # single path. Bind the siblings only inside this disposable workspace.
 "$go" work init "$root"
-for module in netops net-connector netparse expect fabric wireless; do
+modules="netops net-connector netparse expect fabric wireless"
+case "${SWTELE_INTEGRATION:-all}" in
+    all) ;;
+    netops) modules=netops ;;
+    *) echo "SWTELE_INTEGRATION must be all or netops" >&2; exit 1 ;;
+esac
+for module in $modules; do
     path="github.com/gatework/$module"
     if [ "$module" = netops ]; then path="$path/v2"; fi
     "$go" work edit "-replace=$path=$root/../$module"

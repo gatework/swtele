@@ -21,13 +21,14 @@ import (
 // View is a loaded batch with its derived topology, and the previous
 // batch when there is one.
 type View struct {
-	Ledger    *ledger.Ledger
-	Manifest  ledger.Manifest
-	Graph     *topology.Graph
-	Prev      *ledger.Ledger
-	previous  *View
-	withPrev  bool
-	selection *ledger.Selection
+	Ledger             *ledger.Ledger
+	Manifest           ledger.Manifest
+	Graph              *topology.Graph
+	Prev               *ledger.Ledger
+	previous           *View
+	withPrev           bool
+	selection          *ledger.Selection
+	restrictedTopology bool
 	// latestAtOpen distinguishes a deliberately selected historical batch
 	// from a view overtaken by another publisher during collection.
 	latestAtOpen string
@@ -125,6 +126,28 @@ type DeviceAssessment struct {
 	coverage   evidence.Coverage
 }
 
+// AssessmentBinder attaches round-scoped evidence to a device without
+// re-running its rules. Frozen and live assessments use identical targets.
+func (v *View) AssessmentBinder(keep func(*swtele.Device) bool) func(*swtele.Device) DeviceAssessment {
+	current := observations(v)
+	previous := observations(v.previous)
+	return func(d *swtele.Device) DeviceAssessment {
+		t := &check.Target{Ledger: v.Ledger, Graph: v.Graph, Device: d, Selected: keep, Observed: current.complete, MaxSkew: v.Manifest.ObservationSkew}
+		// Keep a skipped outcome for explicitly selected but unobserved
+		// devices. Neither the baseline nor lifecycle policy can supply facts.
+		available := current.available(d)
+		if available && v.Prev != nil {
+			if prior := v.Prev.ByMgmt(d.Identity.Mgmt); prior.SameObservation(d.Identity) && previous.available(prior) {
+				p := *prior
+				p.Coverage = previous.coverage(prior)
+				t.Prev = &p
+			}
+		}
+		coverage := current.coverage(d)
+		return DeviceAssessment{Target: t, coverage: coverage}
+	}
+}
+
 // Assess runs the risk catalog under policy over every device matching
 // keep (nil keeps all).
 func (v *View) Assess(ctx context.Context, policy assess.Policy, keep func(*swtele.Device) bool) ([]DeviceAssessment, error) {
@@ -144,31 +167,20 @@ func (v *View) AssessWith(ctx context.Context, policy assess.Policy, keep func(*
 	if err != nil {
 		return nil, err
 	}
-	current := observations(v)
-	previous := observations(v.previous)
+	bind := v.AssessmentBinder(keep)
 	var out []DeviceAssessment
 	for _, d := range v.Ledger.Devices() {
 		if keep != nil && !keep(d) {
 			continue
 		}
-		t := &check.Target{Ledger: v.Ledger, Graph: v.Graph, Device: d, Selected: keep, Observed: current.complete, MaxSkew: v.Manifest.ObservationSkew}
-		// Keep a skipped outcome for explicitly selected but unobserved
-		// devices. Neither the baseline nor lifecycle policy can supply facts.
-		available := current.available(d)
-		if available && v.Prev != nil {
-			if prior := v.Prev.ByMgmt(d.Identity.Mgmt); prior.SameObservation(d.Identity) && previous.available(prior) {
-				p := *prior
-				p.Coverage = previous.coverage(prior)
-				t.Prev = &p
-			}
-		}
-		coverage := current.coverage(d)
-		a, err := eng.Run(ctx, t, check.Coverage(coverage))
+		da := bind(d)
+		coverage := da.coverage
+		a, err := eng.Run(ctx, da.Target, check.Coverage(coverage))
 		if err != nil {
 			return nil, fmt.Errorf("workflow: assess %s: %w", d.Name(), err)
 		}
-		da := DeviceAssessment{Target: t, Assessment: a, coverage: coverage}
-		if available && opts.Lifecycle != nil && coverage.Status(swtele.DimVersion) != evidence.StatusNotRequested {
+		da.Assessment = a
+		if opts.Lifecycle != nil && coverage.Status(swtele.DimVersion) != evidence.StatusNotRequested {
 			observed := *d
 			observed.Coverage = coverage
 			verdict := v.verdict(*opts.Lifecycle, &observed)

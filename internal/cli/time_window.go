@@ -158,7 +158,7 @@ func (a *app) archiveTrend(cmd *cobra.Command, args []string, m metrics.Metric, 
 			}
 			t.Add(d.Day.Format(time.DateOnly), d.Device, dash(d.Port), strconv.Itoa(d.Count), d.Min.String(), d.Max.String(), d.Last.String(), mean, dash(d.Growth), dailyRate(d.PerHour), dailyResets(d))
 		}
-		return emitRows(a, o, metricText[m]+"日汇总", t, data)
+		return emitRows(a, o, m.Title()+"日汇总", t, data)
 	}
 	data, err := r.Archive().Samples(cmd.Context(), m, from, to, filter)
 	if err != nil {
@@ -175,7 +175,7 @@ func (a *app) archiveTrend(cmd *cobra.Command, args []string, m metrics.Metric, 
 	if len(data) == 1 && a.outputFormat(o.format) != "json" {
 		return a.emit(o, "指标序列", seriesTable(&session{clk: clock{loc: r.Location}}, data[0]), data)
 	}
-	return emitRows(a, o, metricText[m]+"历史趋势", summaryTable(data, m), data)
+	return emitProjected(a, o, m.Title()+"历史趋势", summaryTable(data, m), data, describeTrend)
 }
 
 func archiveMetricFilter(cmd *cobra.Command, sel selection, args []string, port string) (history.MetricFilter, error) {

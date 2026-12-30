@@ -11,7 +11,6 @@ import (
 	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
-	"github.com/gatework/swtele/query"
 )
 
 // Schema versions the snapshot file.
@@ -19,10 +18,19 @@ const Schema = 5
 
 // Port is one port's numbers.
 type Port struct {
-	CRC         swtele.Opt[uint64]  `json:"crc,omitzero"`
-	InErrors    swtele.Opt[uint64]  `json:"in_errors,omitzero"`
-	OutDiscards swtele.Opt[uint64]  `json:"out_discards,omitzero"`
-	Util        swtele.Opt[float64] `json:"util_percent,omitzero"`
+	// SinceClear is optional. An older snapshot cannot prove a clear.
+	SinceClear  swtele.Opt[time.Duration] `json:"since_clear_ns,omitzero"`
+	CRC         swtele.Opt[uint64]        `json:"crc,omitzero"`
+	InErrors    swtele.Opt[uint64]        `json:"in_errors,omitzero"`
+	OutErrors   swtele.Opt[uint64]        `json:"out_errors,omitzero"`
+	InDiscards  swtele.Opt[uint64]        `json:"in_discards,omitzero"`
+	Giants      swtele.Opt[uint64]        `json:"giants,omitzero"`
+	Runts       swtele.Opt[uint64]        `json:"runts,omitzero"`
+	InBPS       swtele.Opt[float64]       `json:"in_bps,omitzero"`
+	OutBPS      swtele.Opt[float64]       `json:"out_bps,omitzero"`
+	Window      time.Duration             `json:"window_ns,omitempty"`
+	OutDiscards swtele.Opt[uint64]        `json:"out_discards,omitzero"`
+	Util        swtele.Opt[float64]       `json:"util_percent,omitzero"`
 	// Rx is the weakest lane's receive power in dBm, on up ports with DOM.
 	Rx swtele.Opt[float64] `json:"rx_dbm,omitzero"`
 }
@@ -59,28 +67,27 @@ func From(batch string, at time.Time, devs []*swtele.Device) Snapshot {
 			}
 		}
 		if d.Coverage.Complete(swtele.DimCPU) {
-			m.CPU = opt(query.CPU(d))
+			m.CPU = opt(CPU.ReadDevice(d))
 		}
 		if d.Coverage.Complete(swtele.DimMemory) {
-			m.Memory = opt(query.Memory(d))
+			m.Memory = opt(Memory.ReadDevice(d))
 		}
 		if d.Coverage.Complete(swtele.DimEnvironment) {
-			m.Temp = opt(query.Temperature(d))
+			m.Temp = opt(Temp.ReadDevice(d))
 		}
 		for _, i := range d.Interfaces.All() {
 			if i.Kind != swtele.KindPhysical && i.Kind != swtele.KindAggregate {
 				continue
 			}
-			c := i.Counters
 			var p Port
 			if d.Coverage.Complete(swtele.DimCounters) {
-				p.CRC, p.InErrors, p.OutDiscards = c.CRC, c.In.Errors, c.Out.Discards
+				p.readCounters(i.Counters)
 			}
 			if d.Coverage.Complete(swtele.DimRates) {
-				p.Util = i.Utilization(d.Config.Port(i.Name)).Peak()
+				p.readRates(i)
 			}
-			if x := i.Optics; d.Coverage.Complete(swtele.DimOptics) && x != nil && i.Up() && x.DOM == swtele.DOMSupported {
-				p.Rx = weakest(x)
+			if d.Coverage.Complete(swtele.DimOptics) {
+				p.Rx = weakest(i)
 			}
 			m.Ports[i.Name] = p
 		}
@@ -96,7 +103,22 @@ func opt(v float64, ok bool) swtele.Opt[float64] {
 	return swtele.Some(v)
 }
 
-func weakest(x *swtele.Transceiver) swtele.Opt[float64] {
+func (p *Port) readCounters(c swtele.Counters) {
+	p.SinceClear = c.ClearAge()
+	p.CRC, p.InErrors, p.OutDiscards = c.CRC, c.In.Errors, c.Out.Discards
+	p.OutErrors, p.InDiscards, p.Giants, p.Runts = c.Out.Errors, c.In.Discards, c.Giants, c.Runts
+}
+
+func (p *Port) readRates(i *swtele.Interface) {
+	p.Window = max(i.Rates.Window, 0)
+	p.Util, p.InBPS, p.OutBPS = i.Utilization(nil).Peak(), i.Rates.InBps, i.Rates.OutBps
+}
+
+func weakest(i *swtele.Interface) swtele.Opt[float64] {
+	x := i.Optics
+	if x == nil || !i.Up() || !x.Present || x.DOM != swtele.DOMSupported {
+		return swtele.Opt[float64]{}
+	}
 	lo, ok := math.Inf(1), false
 	for _, l := range x.Lanes {
 		if v, has := l.RxPower.Value.Get(); has && v < lo {

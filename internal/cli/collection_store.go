@@ -82,6 +82,7 @@ func collectionLocations(id string, m *environment.Member, d *swtele.Device) []e
 				if !e.OnPort() {
 					continue
 				}
+				loc.VLAN = locationVLAN(e.VLAN)
 				loc.Subject, loc.Kind, loc.Location = e.MAC.String(), "mac_forwarding_port", e.Port
 				rows = append(rows, loc)
 			}
@@ -90,12 +91,20 @@ func collectionLocations(id string, m *environment.Member, d *swtele.Device) []e
 				if e.Incomplete || !e.IP.IsValid() || e.MAC.IsZero() {
 					continue
 				}
+				loc.VLAN, loc.VRF = locationVLAN(e.VLAN), e.VRF
 				loc.Subject, loc.Kind, loc.Location = e.IP.String(), "arp_binding", e.MAC.String()
 				rows = append(rows, loc)
 			}
 		}
 	}
 	return rows
+}
+
+func locationVLAN(id int) int {
+	if id < 1 || id > 4094 {
+		return 0
+	}
+	return id
 }
 
 func singleSource(id string, m *environment.Member, dim cache.DimensionReceipt) string {

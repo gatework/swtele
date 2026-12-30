@@ -44,7 +44,7 @@ type TraceCollectionRequest struct {
 
 // TraceCollection replays a fixed SWTele collection using its original device identities.
 func TraceCollection(ctx context.Context, req TraceCollectionRequest) (CollectionPath, error) {
-	replay, err := readLedger(ctx, req.DBPath, req.CollectionID, req.Selector)
+	replay, err := readLedger(ctx, req.DBPath, req.CollectionID, req.Selector, false)
 	l := replay.ledger
 	result := CollectionPath{
 		Status: "partial", CollectionID: req.CollectionID, Members: replay.members, Evidence: replay.evidence, Issues: replay.issues,
@@ -72,35 +72,55 @@ func TraceCollection(ctx context.Context, req TraceCollectionRequest) (Collectio
 
 // LocateCollectionRequest identifies a single endpoint in one stored collection.
 type LocateCollectionRequest struct {
-	DBPath       string
-	CollectionID string
-	Target       string
-	VRF          string
-	Selector     device.Selector
+	DBPath        string
+	CollectionID  string
+	Target        string
+	VLAN          int
+	InspectAccess bool
+	VRF           string
+	Selector      device.Selector
 }
 
 // CollectionLocation returns the placement and the evidence used to establish it.
 type CollectionLocation struct {
-	Members      []PathMember             `json:"members"`
-	Status       string                   `json:"status"`
-	CollectionID string                   `json:"collection_id"`
-	Location     locate.Location          `json:"location"`
-	Evidence     []string                 `json:"evidence"`
-	Issues       []evidence.CollectionGap `json:"issues"`
+	// Private joins are for the composite endpoint workflow only.
+	AccessChecked    bool                         `json:"-"`
+	AccessFDB        string                       `json:"-"`
+	AccessNeighbor   string                       `json:"-"`
+	AccessDeviceID   string                       `json:"-"`
+	GatewayVirtual   map[string]map[string]string `json:"-"`
+	GatewayAddresses map[string][]string          `json:"-"`
+	AccessPort       PortObservation              `json:"-"`
+	Uplinks          []PortObservation            `json:"-"`
+	AccessGaps       []string                     `json:"-"`
+	Members          []PathMember                 `json:"members"`
+	Status           string                       `json:"status"`
+	CollectionID     string                       `json:"collection_id"`
+	Location         locate.Location              `json:"location"`
+	Evidence         []string                     `json:"evidence"`
+	Issues           []evidence.CollectionGap     `json:"issues"`
 }
 
 // LocateCollection uses only the original selected devices of a single stored collection.
 // Failures and competing locations remain explicit, even when other members have evidence.
 func LocateCollection(ctx context.Context, req LocateCollectionRequest) (CollectionLocation, error) {
-	replay, err := readLedger(ctx, req.DBPath, req.CollectionID, req.Selector)
+	replay, err := readLedger(ctx, req.DBPath, req.CollectionID, req.Selector, req.InspectAccess)
 	l := replay.ledger
-	out := CollectionLocation{Status: "partial", CollectionID: req.CollectionID, Members: replay.members, Evidence: replay.evidence, Issues: replay.issues}
+	out := CollectionLocation{AccessChecked: req.InspectAccess, Status: "partial", CollectionID: req.CollectionID, Members: replay.members, Evidence: replay.evidence, Issues: replay.issues}
 	if err != nil || l == nil {
 		return out, err
 	}
-	x := locate.New(l, topology.Build(l), locate.Options{MaxSkew: 30 * time.Minute, VRF: req.VRF})
+	graph := topology.Build(l)
+	options := locate.Options{MaxSkew: 30 * time.Minute, VRF: req.VRF, VLAN: req.VLAN}
+	if req.InspectAccess {
+		options.MaxSkew = accessWindow
+	}
+	x := locate.New(l, graph, options)
 	out.Location = x.Locate(req.Target)
 	out.Location.RoutingVRF = req.VRF
+	if req.InspectAccess {
+		out.inspectAccess(replay, graph)
+	}
 	if out.Location.Confidence == locate.Ambiguous {
 		out.Issues = append(out.Issues, evidence.CollectionGap{Code: "endpoint_ambiguous"})
 	} else if _, ok := out.Location.Attachment(); !ok {
@@ -113,13 +133,14 @@ func LocateCollection(ctx context.Context, req LocateCollectionRequest) (Collect
 }
 
 type collectionReplay struct {
-	ledger   *ledger.Ledger
-	members  []PathMember
-	evidence []string
-	issues   []evidence.CollectionGap
+	ledger    *ledger.Ledger
+	witnesses map[string]map[evidence.Dimension]PathMember
+	members   []PathMember
+	evidence  []string
+	issues    []evidence.CollectionGap
 }
 
-func readLedger(ctx context.Context, database, id string, selector device.Selector) (collectionReplay, error) {
+func readLedger(ctx context.Context, database, id string, selector device.Selector, inspect bool) (collectionReplay, error) {
 	result := collectionReplay{members: []PathMember{}, evidence: []string{}, issues: []evidence.CollectionGap{}}
 	members, err := environment.CollectionMembers(
 		ctx,
@@ -173,6 +194,9 @@ func readLedger(ctx context.Context, database, id string, selector device.Select
 		return result, ctx.Err()
 	}
 	result.ledger = ledger.New(id, latest, devs)
+	if inspect {
+		result.witnesses = accessWitnesses(id, members)
+	}
 	return result, ctx.Err()
 }
 

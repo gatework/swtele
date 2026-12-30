@@ -56,9 +56,29 @@ func decodeIRF(doc *clidoc.Doc, st *state) {
 
 func decodeIRFTopology(doc *clidoc.Doc, st *state) {
 	for _, l := range doc.Lines {
-		if irfInfo.MatchString(l.Text) || topoRow.MatchString(l.Text) {
+		if irfInfo.MatchString(l.Text) {
 			doc.Mark(l)
+			continue
 		}
+		m := topoRow.FindStringSubmatch(l.Text)
+		if m == nil {
+			continue
+		}
+		s := stack(st)
+		member := clidoc.Int(m[1]).Or(0)
+		for p := 1; p <= 2; p++ {
+			state, neighbor := upDown(m[2*p]), clidoc.Int(m[2*p+1])
+			if m[2*p] == "DIS" {
+				state = swtele.StateDown
+			}
+			if member <= 0 || state == swtele.StateUp && neighbor.Or(0) <= 0 {
+				doc.Issue(clidoc.IssueValue, &l)
+			}
+			s.Topology = append(s.Topology, swtele.StackAdjacency{
+				Member: member, Port: p, State: state, Neighbor: neighbor,
+			})
+		}
+		doc.Mark(l)
 	}
 }
 
@@ -69,9 +89,9 @@ func decodeIRFLink(doc *clidoc.Doc, st *state) {
 	for _, l := range doc.Lines {
 		switch {
 		case irfMember.MatchString(l.Text):
-			member = clidoc.Int(irfMember.FindStringSubmatch(l.Text)[1]).Or(0)
+			member, irfPort = clidoc.Int(irfMember.FindStringSubmatch(l.Text)[1]).Or(0), 0
 		case irfMemberLinks.MatchString(l.Text):
-			memberTable = true
+			memberTable, irfPort = true, 0
 		case irfLinkH.MatchString(l.Text):
 			memberTable = false
 		case irfLinkR.MatchString(l.Text):

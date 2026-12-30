@@ -283,7 +283,8 @@ func (a *app) historicalAnalysisCmd(risks bool) *cobra.Command {
 		})
 		t := &report.Table{Columns: []string{"基线", "批次", "设备", "类别", "变化", "对象", "之前", "之后"}}
 		for _, row := range rows {
-			t.Add(row.Previous, row.Batch, cmp.Or(row.Device, row.Mgmt), archiveChangeName(row.Kind), opText[string(row.Op)], dash(row.Key), dash(row.Before), dash(row.After))
+			op, key := changeCells(row.Change)
+			t.Add(row.Previous, row.Batch, cmp.Or(row.Device, row.Mgmt), archiveChangeName(row.Kind), op, key, dash(row.Before), dash(row.After))
 		}
 		return emitRows(a, &o, "历史变化", t, rows, "记录保留归档时的判断。双方明细仍在时，可用 swtele ledger diff <旧批次> <新批次> 按当前规则复核。")
 	}}
@@ -292,6 +293,7 @@ func (a *app) historicalAnalysisCmd(risks bool) *cobra.Command {
 		cmd.Short = "查询当时的风险评估"
 	} else {
 		cmd.Flags().BoolVar(&gaps, "gaps", false, "仅列出无法比较的观测及原因")
+		cmd.Example = "  swtele ledger changes --kind config_port\n  swtele ledger changes --kind config_port --gaps"
 		cmd.Flags().StringSliceVar(&kinds, "kind", nil, flagChangeKind)
 	}
 	w.flags(cmd)
@@ -628,12 +630,14 @@ func emitArchiveRisks(a *app, o *outFlags, rows []history.Risk) error {
 
 func emitArchiveGaps(a *app, o *outFlags, rows []history.ComparisonGap, kinds []string) error {
 	rows = slices.DeleteFunc(rows, func(row history.ComparisonGap) bool {
-		return a.batch != "" && row.Batch != a.batch || len(kinds) > 0 && row.Gap.Kind != "" && !slices.Contains(kinds, string(row.Gap.Kind))
+		return a.batch != "" && row.Batch != a.batch || len(kinds) > 0 && !slices.ContainsFunc(kinds, func(kind string) bool {
+			return row.Gap.Affects(delta.Kind(kind))
+		})
 	})
 	t := &report.Table{Columns: []string{"基线", "批次", "缺测批次", "设备", "维度", "类别", "对象", "原因"}}
 	for _, row := range rows {
 		g := row.Gap
-		t.Add(row.Previous, row.Batch, g.Batch, g.Mgmt, string(g.Dimension), string(g.Kind), dash(g.Key), g.Reason)
+		t.Add(row.Previous, row.Batch, g.Batch, g.Mgmt, string(g.Dimension), cmp.Or(archiveChangeName(g.Kind), string(g.Kind)), dash(g.Key), gapText(g.Reason))
 	}
 	return emitRows(a, o, "不可比较的历史观测", t, rows)
 }

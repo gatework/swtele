@@ -28,7 +28,7 @@ var errorCounters = []struct {
 func counterRules() []rule {
 	return []rule{
 		assess.Check(assess.Meta{
-			ID: "counters.error_growth", Title: "端口错包持续增长", Severity: assess.SeverityHigh, Category: assess.CategoryRuntime,
+			ID: "counters.error_growth", Title: "端口错包增长", Severity: assess.SeverityHigh, Category: assess.CategoryRuntime,
 			Requires: dims(swtele.DimCounters, swtele.DimInterfaces),
 			Params:   []assess.Param{assess.Integer("min_delta", 10), assess.Number("min_ratio", 1e-6)},
 		}, errorGrowth),
@@ -60,7 +60,7 @@ func errorGrowth(in assess.Input[*Target]) []assess.Finding {
 	var out []assess.Finding
 	for _, i := range t.Device.Interfaces.All() {
 		p := prevInterface(t, i.Name)
-		if p == nil || i.Kind != swtele.KindPhysical {
+		if p == nil || i.Kind != swtele.KindPhysical || i.Counters.ClearedDuring(elapsed) {
 			continue
 		}
 		inPkts := swtele.CounterDelta(p.Counters.In.Packets, i.Counters.In.Packets, elapsed).Delta
@@ -79,7 +79,12 @@ func errorGrowth(in assess.Input[*Target]) []assess.Finding {
 			if pkts.Or(0) > 0 && float64(d.V)/float64(pkts.V) < minRatio {
 				continue
 			}
-			grew = append(grew, fmt.Sprintf("%s +%d", c.name, d.V))
+			detail := fmt.Sprintf("%s +%d", c.name, d.V)
+			if pkts.Or(0) == 0 {
+				detail += "（比率待核）"
+				counters = append(counters, field("ratio_unavailable", c.name))
+			}
+			grew = append(grew, detail)
 			counters = append(counters, field("counter", c.name))
 		}
 		if len(grew) == 0 {
@@ -132,7 +137,7 @@ func discardGrowth(in assess.Input[*Target]) []assess.Finding {
 	var out []assess.Finding
 	for _, i := range t.Device.Interfaces.All() {
 		p := prevInterface(t, i.Name)
-		if p == nil {
+		if p == nil || i.Counters.ClearedDuring(elapsed) {
 			continue
 		}
 		if d := swtele.CounterDelta(p.Counters.Out.Discards, i.Counters.Out.Discards, elapsed).Delta; d.OK && d.V >= minDelta {
@@ -148,7 +153,7 @@ func utilization(in assess.Input[*Target]) []assess.Finding {
 	limit := in.Params.Number("percent")
 	var out []assess.Finding
 	for _, i := range t.Device.Interfaces.All() {
-		load := i.Utilization(t.Device.Config.Port(i.Name))
+		load := i.Utilization(nil)
 		for _, dir := range []struct {
 			name string
 			pct  swtele.Opt[float64]

@@ -158,7 +158,9 @@ func configureListResult(cmd *cobra.Command) {
 		detail = &value
 	}
 	version := ResultVersion(op, detail, cmd.Flags().Changed("rule"))
-	if op == "swtele.assets.software" && version == 1 {
+	if triage, _ := cmd.Flags().GetBool("triage"); op == "swtele.risk" && triage {
+		ncli.SetResultSchema(cmd, "swtele.risk.triage.v1")
+	} else if op == "swtele.assets.software" && version == 1 {
 		ncli.SetResultSchema(cmd, op+".detail.v1")
 	} else if version == 2 {
 		ncli.SetResultSchema(cmd, op+".v2")

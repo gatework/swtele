@@ -39,6 +39,7 @@ var errFindings = errors.New("cli: findings at or above the threshold")
 
 // Env is the process environment of a run.
 type Env struct {
+	Suite          bool
 	Stdout, Stderr io.Writer
 	Environ        map[string]string
 	Home           string
@@ -54,24 +55,25 @@ type Env struct {
 }
 
 type app struct {
-	lastWatch    watchPublication
-	command      *cobra.Command
-	parallel     int
-	failOn       string
-	thresholdHit bool
-	readErr      error
-	freshness    *queryFreshness
-	invocation   *ncli.Invocation
-	noSettings   bool
-	offline      bool
-	envFile      string
-	env          Env
-	config       string
-	environment  string
-	batch        string
-	json         bool
-	quiet        bool
-	res          *bootstrap.Resources
+	lastWatch       watchPublication
+	command         *cobra.Command
+	parallel        int
+	failOn          string
+	thresholdHit    bool
+	historicalQuery bool
+	readErr         error
+	freshness       *queryFreshness
+	invocation      *ncli.Invocation
+	noSettings      bool
+	offline         bool
+	envFile         string
+	env             Env
+	config          string
+	environment     string
+	batch           string
+	json            bool
+	quiet           bool
+	res             *bootstrap.Resources
 	// refresh holds runtime query and collection options for each command.
 	refresh map[*cobra.Command]*refreshSpec
 }
@@ -91,7 +93,7 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return fmt.Errorf("%w: %w", ncli.ErrUsage, err) })
 	(ncli.Workflows{
 		Query:    []string{"inventory", "network", "assets", "devices", "device", "port", "locate", "endpoints", "discover", "path", "route", "topology"},
-		Inspect:  []string{"patrol", "capacity", "errors", "flap", "health", "optics", "report", "risk", "trend"},
+		Inspect:  []string{"patrol", "review", "situation", "telemetry", "duty", "intent", "drift", "measurement", "dependencies", "redundancy", "impact", "doctor", "diagnose", "silence", "capacity", "errors", "flap", "health", "optics", "report", "risk", "trend"},
 		Collect:  []string{"collect", "watch"},
 		Evidence: []string{"cache", "snapshot", "evidence", "ledger", "history"},
 		Settings: []string{"settings"},
@@ -121,6 +123,7 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 			err = errors.Join(err, a.readErr)
 		}
 	}
+	err = a.readHint(output, err)
 	err = publicError(err)
 	ncli.ConfigureFailure(output, cmd, args, err)
 	diagnose := func() {
@@ -152,7 +155,7 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 }
 
 func validatePatrolFlags(cmd *cobra.Command) error {
-	if cmd.Name() != "patrol" {
+	if cmd.Name() != "patrol" && cmd.Name() != "review" {
 		return nil
 	}
 	for _, name := range []string{"batch", "settings", "no-settings", "env-file", "parallel", "fail-on"} {
@@ -161,6 +164,23 @@ func validatePatrolFlags(cmd *cobra.Command) error {
 		}
 	}
 	return nil
+}
+
+func (a *app) commandPrefix() []string {
+	if a.env.Suite {
+		return []string{"netops", "swtele"}
+	}
+	return []string{"swtele"}
+}
+
+func (a *app) suiteExamples(cmd *cobra.Command) {
+	if !a.env.Suite {
+		return
+	}
+	cmd.Example = strings.ReplaceAll(cmd.Example, "  swtele ", "  netops swtele ")
+	for _, c := range cmd.Commands() {
+		a.suiteExamples(c)
+	}
 }
 
 func (a *app) root() *cobra.Command {
@@ -174,6 +194,7 @@ func (a *app) root() *cobra.Command {
 		if err := validatePatrolFlags(cmd); err != nil {
 			return err
 		}
+		a.historicalQuery = cmd.Flags().Changed("at")
 		configureListResult(cmd)
 		if err := validateQuery(cmd, args); err != nil {
 			return err
@@ -216,7 +237,9 @@ func (a *app) root() *cobra.Command {
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	ledger := &cobra.Command{Use: "ledger", Short: "管理设备台账批次"}
 	ledger.AddCommand(a.buildCmd(), a.batchesCmd(), a.diffCmd())
-	root.AddCommand(a.settingsCommand(), patrol.Command("swtele", Patrol, nboot.Env{App: "swtele", Home: a.env.Home, Environ: a.env.Environ}), a.evidenceCmd())
+	root.AddCommand(patrol.ReviewCommand("swtele", Patrol, nboot.Env{App: "swtele", Home: a.env.Home, Environ: a.env.Environ}))
+	root.AddCommand(patrol.Command("swtele", Patrol, nboot.Env{App: "swtele", Home: a.env.Home, Environ: a.env.Environ}))
+	root.AddCommand(a.settingsCommand(), a.evidenceCmd(), a.diagnoseCmd(), a.dutyCmd(), a.situationCmd(), a.telemetryCmd(), a.doctorCmd(), a.silenceCmd())
 	root.AddCommand(a.cacheCommand(cachecmd.Command), a.cacheCommand(cachecmd.Snapshots), ledger, a.inventoryCmd(), a.networkCmd(),
 		rf(a.devicesCmd(), dimsAll, nil), rf(a.deviceCmd(), dimsAll, nil),
 		rf(a.portCmd(), dimsPorts, nil), rf(a.errorsCmd(), dimsErrors, nil), rf(a.opticsCmd(), dimsOptics, nil),
@@ -226,7 +249,9 @@ func (a *app) root() *cobra.Command {
 		rf(a.capacityCmd(), dimsCapacity, nil), a.assetsCmd(),
 		rf(a.findingsCmd("flap [选择器...]", "抖动", shortFlap, []string{"flap."}, "  swtele flap role=core"), dimsFlap, nil),
 		rf(a.findingsCmd("health [选择器...]", "运行", shortHealth, []string{"health.", "stack.", "lag.", "routing.", "stp."}, "  swtele health --severity high"), dimsHealth, nil))
+	a.addAtomicQueries(root)
 	a.registerArchive(root)
+	a.suiteExamples(root)
 	return root
 }
 
@@ -323,11 +348,40 @@ func publicError(err error) error {
 	return term.WithIssue(err, term.Issue{Code: code})
 }
 
+type readHintError struct {
+	text  string
+	cause error
+}
+
+func (e *readHintError) Error() string { return e.text }
+func (e *readHintError) Unwrap() error { return e.cause }
+func (a *app) readHint(output *term.CommandOutput, err error) error {
+	if a.historicalQuery || !errors.Is(err, ledger.ErrNoBatch) || a.env.existingInventory || errors.Is(err, operator.ErrDenied) {
+		return err
+	}
+	args := []string{"collect", "--all", "--dry-run"}
+	message := "还没有台账批次，先预览采集范围。"
+	if a.batch != "" {
+		args = []string{"ledger", "list"}
+		message = "未找到指定台账批次，先核对已有批次。"
+	}
+	if a.offline && a.batch == "" {
+		args = []string{"snapshot", "list"}
+		message = "暂无台账，先检查已有快照。"
+	}
+	next := a.diagnosticCommand(nil, "", args...)
+	// Never echo file names or credential paths into machine diagnostics.
+	if a.config == "" && a.envFile == "" {
+		output.SetReadHint(next)
+	}
+	return &readHintError{text: message + "\n下一步 " + next, cause: err}
+}
+
 // friendly translates the errors an operator can act on.
 func friendly(err error) error {
 	switch {
 	case errors.Is(err, ledger.ErrNoBatch):
-		return fmt.Errorf("还没有台账批次，请先运行 bin/swtele collect；已有快照可用 swtele ledger build --snapshot ID 导入：%w", err)
+		return fmt.Errorf("还没有可用台账批次：%w", err)
 	case errors.Is(err, ledger.ErrNoDevice):
 		return fmt.Errorf("台账中找不到设备：%w", err)
 	}
@@ -347,7 +401,8 @@ func parseSeverity(s string) (assess.Severity, error) {
 
 func (a *app) bootSettings(opts bootstrap.Settings) bootstrap.Settings {
 	opts.Parallel, opts.Path, opts.EnvFile = a.parallel, a.config, a.envFile
-	opts.Environment, opts.Disabled, opts.Offline = a.environment, a.noSettings, a.offline
+	opts.Environment, opts.Disabled = a.environment, a.noSettings
+	opts.Offline = opts.Offline || a.offline
 	opts.ExistingInventory = opts.ExistingInventory || a.env.existingInventory
 	if bound := a.env.boundEnvironment; bound != nil {
 		opts.BoundEnvironment, opts.Environment = true, *bound

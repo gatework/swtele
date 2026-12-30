@@ -250,19 +250,24 @@ func (w *routingWalk) forward(key routeKey, ip netip.Addr, out string, win sampl
 		return
 	}
 	peer := peers[0]
+	if !adjacent {
+		// Transit prefixes are routinely reused across isolated VLANs. The
+		// candidate is useful for investigation, but cannot prove this hop.
+		reason := fmt.Sprintf("下一跳 %s 仅按网段匹配一个候选，缺少出接口 %s 的双向邻接证据", ip, out)
+		w.finish(key, steps, reason, false)
+		return
+	}
 	srcAt, dstAt := key.host.CollectedAt(swtele.DimAddresses), peer.device.CollectedAt(swtele.DimAddresses)
 	win = win.With(srcAt).With(dstAt)
 	if w.skew > 0 && (srcAt.IsZero() || dstAt.IsZero() || w.expired(win)) {
 		w.finish(key, steps, "下一跳接口地址采样时间未知或超出关联窗口", false)
 		return
 	}
-	if adjacent {
-		a, b := key.host.CollectedAt(swtele.DimNeighbors), peer.device.CollectedAt(swtele.DimNeighbors)
-		win = win.With(a).With(b)
-		if w.skew > 0 && (a.IsZero() || b.IsZero() || w.expired(win)) {
-			w.finish(key, steps, "互联端口的邻接记录缺少时间或超出关联窗口", false)
-			return
-		}
+	a, b := key.host.CollectedAt(swtele.DimNeighbors), peer.device.CollectedAt(swtele.DimNeighbors)
+	win = win.With(a).With(b)
+	if w.skew > 0 && (a.IsZero() || b.IsZero() || w.expired(win)) {
+		w.finish(key, steps, "互联端口的邻接记录缺少时间或超出关联窗口", false)
+		return
 	}
 	w.follow(routeKey{peer.device, routingVRF(peer.port.VRF), w.target}, win, steps)
 }

@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"path/filepath"
 
 	nboot "github.com/gatework/netops/v2/bootstrap"
@@ -44,6 +45,12 @@ func DescribeSettings(ctx context.Context, env nboot.Env, opts Settings, doc nbo
 		return settings.Locations{}, err
 	}
 	base := filepath.Dir(doc.Path)
+	if cfg.Priority != "" {
+		var probe Resources
+		if err := probe.loadPriority(ctx, nboot.ResolvePath(cfg.Priority, base, env.Home)); err != nil {
+			return settings.Locations{}, fmt.Errorf("%w: %w", nboot.ErrConfig, err)
+		}
+	}
 	loc := settings.DescribeResolved(env, doc, profile, nboot.ResolvePath(cfg.Inventory, base, env.Home))
 	loc.ToolDir = dataDirectory(env, cfg, profile, base)
 	if cfg.DataDir != "" {

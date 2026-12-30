@@ -67,8 +67,16 @@ func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.T
 	if !h.legacyMetrics {
 		previous = `(SELECT MAX(c.at) FROM hist_metric_clock c WHERE c.metric=s.metric AND c.host=s.host AND c.generation=s.generation AND c.at<s.sampled)`
 	}
+	windowExpr := "NULL"
+	if !h.legacyWindows && m.Windowed() {
+		windowExpr = windowSQL
+	}
+	ageExpr := "NULL"
+	if !h.legacyClears && m.Counter() {
+		ageExpr = clearAgeSQL
+	}
 	query, args := metricQuery(`SELECT host,generation,i.device_id,name,port_key,port,batch,sampled,value,i.identity,
- (SELECT MAX(g.at) FROM hist_metric_gap g WHERE g.metric=s.metric AND g.host=s.host AND g.generation=s.generation AND g.at<=s.sampled), `+previous+`
+ (SELECT MAX(g.at) FROM hist_metric_gap g WHERE g.metric=s.metric AND g.host=s.host AND g.generation=s.generation AND g.at<=s.sampled), `+previous+", "+ageExpr+", "+windowExpr+`
  FROM hist_sample s JOIN hist_identity i ON i.id=s.identity
      WHERE metric=? AND sampled>=? AND sampled<?`, "host,generation,port_key,sampled", m, from, to, filter)
 	rows, err := h.db.QueryContext(ctx, query, args...)
@@ -83,8 +91,9 @@ func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.T
 		var host, generation, deviceID, name, key, port, batch, v string
 		var at int64
 		var ident []byte
-		var interrupted, observed sql.NullInt64
-		if err := rows.Scan(&host, &generation, &deviceID, &name, &key, &port, &batch, &at, &v, &ident, &interrupted, &observed); err != nil {
+		var interrupted, observed, age sql.NullInt64
+		var window sql.NullFloat64
+		if err := rows.Scan(&host, &generation, &deviceID, &name, &key, &port, &batch, &at, &v, &ident, &interrupted, &observed, &age, &window); err != nil {
 			return nil, fmt.Errorf("sqlite: metric sample: %w", err)
 		}
 		match, err := matchesMetric(filter, ident, name)
@@ -103,17 +112,15 @@ func (h *History) Samples(ctx context.Context, m metrics.Metric, from, to time.T
 			gap = false
 		}
 		s := &out[len(out)-1]
-		p := metrics.Point{Batch: batch, At: stamp(at), Value: json.Number(v)}
-		if n := len(s.Points); n > 0 && interruptedSince(s.Points[n-1].At.UnixNano(), interrupted, observed) {
-			p.AfterGap = true
+		p := metrics.Point{Batch: batch, At: stamp(at), Value: json.Number(v), SinceClear: clearAge(age), WindowSeconds: window.Float64}
+		if n := len(s.Points); n > 0 {
+			prev := s.Points[n-1]
+			p.AfterGap = interruptedSince(prev.At.UnixNano(), interrupted, observed) || !m.WindowsComparable(prev.WindowSeconds, p.WindowSeconds)
 		}
 		if n := len(s.Points); n > 0 && m.Counter() && !p.AfterGap {
 			prior := s.Points[n-1]
 			elapsed := p.At.Sub(prior.At)
-			p.CounterChange = swtele.CounterDelta(swtele.Some(counter(prior.Value)), swtele.Some(counter(p.Value)), elapsed)
-			if p.Delta.OK {
-				p.PerHour = swtele.Some(float64(p.Delta.V) / elapsed.Hours())
-			}
+			p.CompareCounter(swtele.Some(counter(prior.Value)), swtele.Some(counter(p.Value)), elapsed)
 		}
 		s.Points = append(s.Points, p)
 	}
@@ -189,6 +196,10 @@ func (h *History) Daily(ctx context.Context, m metrics.Metric, from, to time.Tim
 			value.Interrupted = true
 			value.Growth, value.Intervals, value.ElapsedSeconds, value.PerHour, value.Resets = "", 0, 0, nil, 0
 		}
+		// A mixed or unknown averaging period cannot support a daily rate mean.
+		if m.Windowed() && value.Count > 1 && value.WindowSeconds <= 0 {
+			value.Interrupted, value.Mean = true, nil
+		}
 		if value.Count > 0 {
 			out = append(out, value)
 		}
@@ -222,7 +233,7 @@ func (b *dayBucket) selected(filter history.MetricFilter, previous dayRun) (hist
 			continue
 		}
 		if previous.Count > 0 && run.Metric.Counter() {
-			increment(&run.DailyMetric, previous.Last, run.First, stamp(run.FirstAt).Sub(stamp(previous.LastAt)))
+			increment(&run.DailyMetric, previous.Last, run.First, stamp(run.FirstAt).Sub(stamp(previous.LastAt)), run.FirstClear)
 		}
 		result = mergeRuns(result, run.DailyMetric)
 		previous = run
@@ -258,6 +269,9 @@ func mergeRuns(a, b history.DailyMetric) history.DailyMetric {
 		b.Resets += a.Resets
 		b.ElapsedSeconds += a.ElapsedSeconds
 	} else {
+		if !b.Metric.WindowsComparable(a.WindowSeconds, b.WindowSeconds) {
+			b.WindowSeconds, b.Interrupted = 0, true
+		}
 		minA, _ := a.Min.Float64()
 		minB, _ := b.Min.Float64()
 		maxA, _ := a.Max.Float64()

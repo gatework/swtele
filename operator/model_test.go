@@ -17,6 +17,7 @@ import (
 	"github.com/gatework/netops/v2/operator/replay/replaytest"
 	"github.com/gatework/netops/v2/ops"
 	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/swtele/internal/workflow"
 )
 
 const interfaceBody = `Ethernet1/1 is up
@@ -29,6 +30,15 @@ Ethernet1/2 is down (XCVR not inserted)
 admin state is up, Dedicated Interface
 `
 
+const telemetryBody = `Ethernet1/1 is up
+admin state is up, Dedicated Interface
+  Description: PRIVATE_VALUE
+    300 seconds input rate 0 bits/sec, 0 packets/sec
+    300 seconds output rate 31895880 bits/sec, 3835 packets/sec
+  RX
+    0 runts  2 giants  0 CRC  0 no buffer
+`
+
 const resourceBody = "CPU states : 4.0% user, 6.0% kernel, 90.0% idle\nMemory usage: 100K total, 40K used, 60K free\n"
 const versionBody = "Device name: PRIVATE_VALUE\nNXOS: version 10.4(1)\nKernel uptime is 0 day(s), 2 hour(s), 1 minute(s), 3 second(s)\n"
 
@@ -38,24 +48,69 @@ func TestModelTables(t *testing.T) {
 		want                string
 	}{
 		{"interfaces", "show interface", interfaceBody, `"speed_bps":25000000000`},
+		{"counters", "show interface", telemetryBody, `"crc":0`},
+		{"rates", "show interface", telemetryBody, `"out_bps":31895880`},
 		{"aggregates", "show port-channel summary", "Group Port- Type Protocol Member Ports\n101 Po101(SU) Eth LACP Eth1/1(P) Eth1/2(D)\n", `"selected":1`},
 		{"mac", "show mac address-table", "* 171 0200.0000.0072 dynamic 0 F F Eth1/7\n", `"vlan":171`},
 		{"arp", "show ip arp vrf all", "Address Age MAC Address Interface Flags\n192.0.2.1 0.462022 5254.b1dd.ba99 Vlan2 +\n", `"incomplete":false`},
 		{"system", "show version", versionBody, `"uptime_seconds":7263`},
 		{"resources", "show system resources", resourceBody, `"cpu_percent":10`},
+		{"clock", "show clock", "09:02:03 BEIJING Tue Mar 3 2026", `"clock":"2026-03-03T01:02:03Z"`},
+		{"ntp", "show ntp peer-status", "Total peers : 1\nremote local st poll reach delay vrf\n*192.0.2.1 192.0.2.2 2 64 377 0.012lab", `"peer_selected":true`},
+		{"environment", "show environment", "Temperature:\n1 PRIVATE_VALUE 80 60 0 OK\nFan:\n1 PRIVATE_VALUE 1 2 FAIL\nPower Supply:\n1 PRIVATE_VALUE 2 W 3 W 4 W OK", `"temperature_c":0`},
 		{"optics", "show interface transceiver details", "Ethernet1/1\n transceiver is present\n serial number is PRIVATE_VALUE\n Temperature 28 C\n Rx Power -12 dBm\n", `"rx_dbm":-12`},
 		{"neighbors", "show lldp neighbors detail", "Chassis id: 0200.0000.0020\nSystem Name: PRIVATE_VALUE\nPort id: Eth1/2\nLocal Port id: Eth1/1\n", `"discovery_protocol":"lldp"`},
 		{"routes", "show ip route vrf all", "IP Route Table for VRF \"PRIVATE_VALUE\"\n198.51.100.0/24, ubest/mbest: 1/0\n    *via 192.0.2.1, Eth1/1, [110/40], 19h00m, ospf-7, intra\n", `"prefix":"198.51.100.0/24"`},
 		{"routing_peers", "show ip ospf neighbors vrf all", "OSPF Process ID 10 VRF PRIVATE_VALUE\nTotal number of neighbors: 1\n192.0.2.1 1 2-WAY/DROTHER 1d10h 198.51.100.2 Eth1/1\n", `"established":true`},
 	} {
 		t.Run(tc.table, func(t *testing.T) {
-			req := modelRequest(t, tc.table, modelDimensions(tc.table)[0], tc.command, tc.raw)
+			req := modelRequest(t, tc.table, workflow.ModelDimensions(tc.table)[0], tc.command, tc.raw)
 			page, err := decodeModel(t.Context(), req)
 			if err != nil || len(page.Gaps) != 0 || len(page.Rows) == 0 {
 				t.Fatalf("page=%+v err=%v", page, err)
 			}
 			assertPublicRows(t, req, page, tc.want)
+			switch tc.table {
+			case "ntp":
+				data, err := json.Marshal(page)
+				if err != nil || strings.Contains(string(data), "192.0.2.") || strings.Contains(string(data), "lab") || page.Rows[0].NTPState != "" || page.Rows[0].OffsetMS != nil {
+					t.Fatalf("peer evidence exposed a source or fabricated sync: %v %s", err, data)
+				}
+			case "environment":
+				if len(page.Rows) != 3 || page.Rows[1].Component != "fan" || page.Rows[1].ComponentOK == nil || *page.Rows[1].ComponentOK ||
+					page.Rows[2].Component != "psu" || page.Rows[2].ComponentOK == nil || !*page.Rows[2].ComponentOK {
+					t.Fatal("missing environment verdicts")
+				}
+			}
 			replaytest.ModelTable(t, req, Operations(), OperationsForEnvironment(req.Ref.Environment, t.TempDir()), page, "PRIVATE_VALUE")
+		})
+	}
+}
+
+func TestModelMeasurementIsolation(t *testing.T) {
+	t.Parallel()
+	for _, table := range []string{"counters", "rates"} {
+		t.Run(table, func(t *testing.T) {
+			t.Parallel()
+			dim := workflow.ModelDimensions(table)[0]
+			req := modelRequest(t, table, dim, "show interface", telemetryBody)
+			page, err := decodeModel(t.Context(), req)
+			if err != nil || len(page.Rows) != 1 {
+				t.Fatalf("%+v %v", page, err)
+			}
+			row := page.Rows[0]
+			if table == "rates" {
+				if row.CRC != nil || row.InBPS == nil || *row.InBPS != 0 || row.WindowSeconds != 300 {
+					t.Fatal(row)
+				}
+			} else if row.InBPS != nil || row.WindowSeconds != 0 || row.InputErrors != nil || row.CRC == nil || *row.CRC != 0 {
+				t.Fatal(row)
+			}
+			req = modelRequest(t, table, dim, "show interface", interfaceBody)
+			page, err = decodeModel(t.Context(), req)
+			if err != nil || page.Total != 0 || !slices.Contains(page.Gaps, "table_unavailable") {
+				t.Fatalf("unobserved measurement: %+v %v", page, err)
+			}
 		})
 	}
 }
@@ -162,7 +217,7 @@ func TestModelPinnedRegistryCall(t *testing.T) {
 
 func TestReviewedCatalog(t *testing.T) {
 	t.Parallel()
-	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 128)
+	replaytest.Catalog(t, Operations(), OperationsForEnvironment("lab", t.TempDir()), 142)
 }
 
 func TestModelRejectsUnexpectedDimensionCommand(t *testing.T) {
@@ -275,7 +330,7 @@ func TestModelDynamicReads(t *testing.T) {
 		{"cisco_ios", "routes", "show ip route vrf PRIVATE_VALUE|extra", route, ""},
 		{"cisco_ios", "routes", "show ip route 192.0.2.1", route, ""},
 	} {
-		req := vendorRequest(t, tc.platform, tc.table, modelDimensions(tc.table)[0], tc.cmd, tc.body)
+		req := vendorRequest(t, tc.platform, tc.table, workflow.ModelDimensions(tc.table)[0], tc.cmd, tc.body)
 		page, err := decodeModel(t.Context(), req)
 		if err != nil {
 			t.Fatal(err)
@@ -306,5 +361,31 @@ func TestModelVersionAllowlist(t *testing.T) {
 			t.Fatalf("bad release token: %+v %v", page, err)
 		}
 		assertPublicRows(t, req, page, `"uptime_seconds":7263`)
+	}
+}
+
+func TestModelTelemetryAuthorization(t *testing.T) {
+	t.Parallel()
+	const status = "Clock is synchronized, stratum 2, reference is 192.0.2.2\nclock offset is 0 msec, root delay is 12.3 msec"
+	req := vendorRequest(t, "ios", "ntp", "ntp", "show ntp status", status)
+	page, err := decodeModel(t.Context(), req)
+	if err != nil || len(page.Rows) != 1 || page.Rows[0].NTPState != "synchronized" || page.Rows[0].Peer != 0 {
+		t.Fatalf("invalid clock verdict: %+v %v", page, err)
+	}
+	assertPublicRows(t, req, page, `"offset_ms":0`)
+	data, err := json.Marshal(page)
+	if err != nil || strings.Contains(string(data), "192.0.2.") {
+		t.Fatalf("unsafe time source: %s %v", data, err)
+	}
+	for _, tc := range []struct{ table, command string }{
+		{"clock", "show ntp status"},
+		{"ntp", "show ntp status extra"},
+		{"environment", "show running-config"},
+	} {
+		req := vendorRequest(t, "ios", tc.table, evidence.Dimension(tc.table), tc.command, status)
+		page, err := decodeModel(t.Context(), req)
+		if err != nil || page.Total != 0 || len(page.Evidence) != 0 || len(page.Gaps) == 0 {
+			t.Fatalf("unauthorized %s: %+v %v", tc.table, page, err)
+		}
 	}
 }

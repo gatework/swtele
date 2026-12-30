@@ -106,3 +106,40 @@ func TestFieldsMixedWhitespace(t *testing.T) {
 		t.Errorf("fields %q, want %q", got, want)
 	}
 }
+
+func TestSpeedExactBits(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]uint64{
+		"1.001G":                 1_001_000_000,
+		"1.001K":                 1001,
+		"0.000000001000 Gbit/s":  1,
+		"10Gb":                   10_000_000_000,
+		"2.5G(A)":                2_500_000_000,
+		"25 Gb/s":                25_000_000_000,
+		"0002.5000 mBPS*":        2_500_000,
+		"18446744.073709551615T": 1<<64 - 1,
+		"18446744073709":         18_446_744_073_709_000_000,
+	} {
+		if got := clidoc.Speed(in); !got.OK || got.V != want {
+			t.Errorf("Speed(%q) = %v, want %d", in, got, want)
+		}
+	}
+	for _, in := range []string{"1.00000000000000001G", "0.0001K", "18446744.073709551616T", "18446744073710", "1.G", "1.2", "1.2.3G", "1.2.0G", "1 G(a)*", "1M bps", "-1G", "0.00M", "1_000M"} {
+		if got := clidoc.Speed(in); got.OK {
+			t.Errorf("Speed(%q) = %v, want absent", in, got)
+		}
+	}
+}
+
+func BenchmarkSpeed(b *testing.B) {
+	for _, in := range []string{"1000", "10Gbps", "2.5G(a)", "25 Gb/s"} {
+		b.Run(in, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if !clidoc.Speed(in).OK {
+					b.Fatal("invalid speed")
+				}
+			}
+		})
+	}
+}

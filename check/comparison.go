@@ -28,6 +28,11 @@ func (t *Target) Comparable(f assess.Finding) bool {
 		i := t.Device.Interfaces.Get(f.Subject.Key())
 		return i != nil && i.Kind == swtele.KindPhysical && i.Up() && i.Duplex != swtele.DuplexUnknown
 	case "flap.recent":
+		if criterion := findingValue(f, "criterion"); criterion != "all_ports" {
+			if role := t.flapRole(f.Subject.Key()); role == "" || criterion != "" && role != criterion {
+				return false
+			}
+		}
 		i := t.Device.Interfaces.Get(f.Subject.Key())
 		return i != nil && i.Kind == swtele.KindPhysical && (i.Flap.Never || i.Flap.Since.OK && i.Flap.Since.V >= 0)
 	case "flap.logged":
@@ -40,7 +45,7 @@ func (t *Target) Comparable(f assess.Finding) bool {
 		if i == nil {
 			return false
 		}
-		load := i.Utilization(t.Device.Config.Port(i.Name))
+		load := i.Utilization(nil)
 		return slices.ContainsFunc(f.Fields, func(field evidence.Field) bool {
 			return field.Key == "direction" && (field.Value == "入" && load.In.OK || field.Value == "出" && load.Out.OK)
 		})
@@ -64,7 +69,7 @@ func (t *Target) Comparable(f assess.Finding) bool {
 		return t.comparableHealth(f)
 	case "stack.link", "stack.mad_disabled", "stack.mad_status":
 		return t.comparableStack(f)
-	case "lag.member_unselected", "lag.lacp_state", "lag.single_member", "lag.same_member":
+	case "lag.member_unselected", "lag.lacp_state", "lag.single_member", "lag.same_member", "lag.active_same_member":
 		return t.comparableAggregate(f)
 	case "stp.down_port":
 		return slices.ContainsFunc(t.Device.L2.STP.Ports, func(p swtele.STPPort) bool {
@@ -73,6 +78,17 @@ func (t *Target) Comparable(f assess.Finding) bool {
 	default:
 		return t.comparableConfig(f)
 	}
+}
+
+// ComparisonDimensions adds the role evidence used by a specific finding
+// to the rule's unconditional inputs. The catalog slice remains immutable.
+func ComparisonDimensions(f assess.Finding, required []evidence.Dimension) []evidence.Dimension {
+	if f.Rule == "flap.recent" {
+		if dim := flapDimension(findingValue(f, "criterion")); dim != "" {
+			return append(slices.Clone(required), dim)
+		}
+	}
+	return required
 }
 
 func findingValue(f assess.Finding, key string) string {
@@ -254,9 +270,10 @@ func (t *Target) comparableConfig(f assess.Finding) bool {
 			return true
 		}
 		known := false
+		index := c.PortIndex()
 		for _, field := range f.Fields {
 			if field.Key == "edge_port" {
-				if c.Port(field.Value) == nil || t.Device.Interfaces.Get(field.Value) == nil {
+				if index[swtele.InterfaceKey(field.Value)] == nil || t.Device.Interfaces.Get(field.Value) == nil {
 					return false
 				}
 				known = true
@@ -264,20 +281,16 @@ func (t *Target) comparableConfig(f assess.Finding) bool {
 		}
 		return known
 	}
-	i := t.Device.Interfaces.Get(f.Subject.Key())
-	p := c.Port(f.Subject.Key())
-	if i == nil || p == nil || i.Kind != swtele.KindPhysical && i.Kind != swtele.KindAggregate {
-		return false
-	}
-	switch f.Rule {
-	case "config.port_mode":
-		return i.Aggregate == "" && i.Switching != nil && i.Switching.Mode != swtele.ModeUnknown && p.Mode != swtele.ModeUnknown && p.Mode != swtele.ModeRouted
-	case "config.allowed_vlans":
-		return i.Aggregate == "" && p.Allowed != nil && p.Mode == swtele.ModeTrunk && i.Switching != nil && i.Switching.Mode == swtele.ModeTrunk && i.Switching.Allowed != nil
-	case "config.admin_state":
-		return i.Kind == swtele.KindPhysical && i.Admin != swtele.StateUnknown && p.Shutdown.OK
-	case "config.aggregate":
-		return i.Kind == swtele.KindPhysical
+	for _, rule := range portDriftRules {
+		if rule.id != f.Rule {
+			continue
+		}
+		if !t.complete(t.Device, rule.dimensions()...) {
+			return false
+		}
+		i := t.Device.Interfaces.Get(f.Subject.Key())
+		fact := rule.compare(t, i, c.Port(f.Subject.Key()))
+		return fact.State == swtele.ComparisonMatch || fact.State == swtele.ComparisonDrift
 	}
 	return false
 }
@@ -325,23 +338,16 @@ func (t *Target) comparableStack(f assess.Finding) bool {
 
 func (t *Target) comparableAggregate(f assess.Finding) bool {
 	name := f.Subject.Key()
-	if f.Rule == "lag.single_member" || f.Rule == "lag.same_member" {
+	switch f.Rule {
+	case "lag.single_member":
 		a := t.Device.Aggregate(name)
-		if a == nil || len(a.Members) == 0 {
-			return false
-		}
-		if f.Rule == "lag.single_member" {
-			return true
-		}
-		if members(t.Device) < 2 || t.Device.Stack.Kind != swtele.StackIRF || len(a.Members) < 2 {
-			return false
-		}
-		for _, m := range a.Members {
-			if !slices.ContainsFunc(t.Device.Stack.Members, func(s swtele.Member) bool { return strconv.Itoa(s.ID) == memberOf(m.Port) }) {
-				return false
-			}
-		}
-		return true
+		return a != nil && len(a.Members) > 0
+	case "lag.same_member":
+		_, ok := t.irfPlacement(t.Device.Aggregate(name), false)
+		return ok
+	case "lag.active_same_member":
+		c, ok := t.irfPlacement(t.Device.Aggregate(name), true)
+		return ok && len(c.configured) > 1 && len(c.active) > 0
 	}
 	i := t.Device.Interfaces.Get(name)
 	a := t.Device.Aggregate(findingValue(f, "aggregate"))
@@ -349,7 +355,7 @@ func (t *Target) comparableAggregate(f assess.Finding) bool {
 		return false
 	}
 	return slices.ContainsFunc(a.Members, func(m swtele.AggMember) bool {
-		return swtele.InterfaceKey(m.Port) == i.Key() && (f.Rule != "lag.lacp_state" || a.Mode == swtele.AggLACP && m.Flags != "")
+		return swtele.InterfaceKey(m.Port) == i.Key() && (f.Rule != "lag.lacp_state" || a.Mode == swtele.AggLACP && (m.LACPAbnormal() || m.Flags != "" && m.PartnerFlags != ""))
 	})
 }
 
@@ -358,7 +364,7 @@ func (t *Target) comparableAggregate(f assess.Finding) bool {
 func (t *Target) comparableCounters(f assess.Finding) bool {
 	i, p := t.Device.Interfaces.Get(f.Subject.Key()), prevInterface(t, f.Subject.Key())
 	elapsed := t.Elapsed()
-	if i == nil || p == nil || elapsed <= 0 {
+	if i == nil || p == nil || elapsed <= 0 || i.Counters.ClearedDuring(elapsed) {
 		return false
 	}
 	known := func(a, b swtele.Opt[uint64]) bool { return swtele.CounterDelta(a, b, elapsed).Delta.OK }
@@ -368,17 +374,26 @@ func (t *Target) comparableCounters(f assess.Finding) bool {
 	case "flap.resets":
 		return known(p.Counters.Resets, i.Counters.Resets)
 	default:
+		// A legacy finding without its trigger cannot be cleared by an
+		// unrelated counter, even when the interface itself is present.
+		measured := false
 		for _, field := range f.Fields {
 			if field.Key != "counter" {
 				continue
 			}
+			valid := false
 			for _, c := range errorCounters {
-				if c.name == field.Value && !known(c.get(p), c.get(i)) {
-					return false
+				if c.name == field.Value {
+					valid = known(c.get(p), c.get(i))
+					break
 				}
 			}
+			if !valid {
+				return false
+			}
+			measured = true
 		}
-		return i.Kind == swtele.KindPhysical
+		return measured && i.Kind == swtele.KindPhysical
 	}
 }
 

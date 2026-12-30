@@ -2,57 +2,102 @@ package check
 
 import (
 	"fmt"
+	"iter"
 	"strings"
 	"time"
 
 	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 )
 
+type portDriftRule struct {
+	id           assess.RuleID
+	field, title string
+}
+
+// Only established alerts belong in the catalog. PVID is available for an
+// explicit comparison without adding a new notification by default.
+var portDriftRules = [...]portDriftRule{
+	{"config.port_mode", "mode", "端口模式与配置不一致"},
+	{"config.allowed_vlans", "allowed", "允许 VLAN 与配置不一致"},
+	{"config.admin_state", "admin", "端口管理状态与配置不一致"},
+	{"config.aggregate", "aggregate", "聚合归属与配置不一致"},
+}
+
+// PortDriftField reports the configuration field associated with a port rule.
+func PortDriftField(id assess.RuleID) string {
+	for _, r := range portDriftRules {
+		if r.id == id {
+			return r.field
+		}
+	}
+	return ""
+}
+
 func configRules() []rule {
 	req := dims(swtele.DimConfig, swtele.DimInterfaces)
-	return []rule{
+	rules := []rule{
 		assess.Check(assess.Meta{ID: "config.stale", Title: "配置备份过旧", Severity: assess.SeverityInfo, Category: assess.CategoryEvidence,
 			Requires: dims(swtele.DimConfig), Params: []assess.Param{assess.Integer("days", 30)}}, configStale),
-		assess.Check(assess.Meta{ID: "config.port_mode", Title: "端口模式与配置不一致", Severity: assess.SeverityMedium, Category: assess.CategoryDrift, Requires: req}, portMode),
-		assess.Check(assess.Meta{ID: "config.allowed_vlans", Title: "允许 VLAN 与配置不一致", Severity: assess.SeverityMedium, Category: assess.CategoryDrift, Requires: req}, allowedVLANs),
-		assess.Check(assess.Meta{ID: "config.admin_state", Title: "端口管理状态与配置不一致", Severity: assess.SeverityMedium, Category: assess.CategoryDrift, Requires: req}, adminState),
-		assess.Check(assess.Meta{ID: "config.aggregate", Title: "聚合归属与配置不一致", Severity: assess.SeverityMedium, Category: assess.CategoryDrift,
-			Requires: dims(swtele.DimConfig, swtele.DimInterfaces, swtele.DimAggregates)}, aggregateDrift),
+	}
+	for _, rule := range portDriftRules {
+		meta := assess.Meta{ID: rule.id, Title: rule.title, Severity: assess.SeverityMedium, Category: assess.CategoryDrift, Requires: rule.dimensions()}
+		rules = append(rules, assess.Check(meta, rule.evaluate))
+	}
+	return append(rules,
 		assess.Check(assess.Meta{ID: "stp.edge_unguarded", Title: "边缘端口未开启 BPDU 保护", Severity: assess.SeverityMedium, Category: assess.CategoryConfiguration, Requires: req}, edgeUnguarded),
 		assess.Check(assess.Meta{ID: "stp.disabled", Title: "交换机未启用生成树", Severity: assess.SeverityHigh, Category: assess.CategoryConfiguration,
 			Requires: dims(swtele.DimConfig)}, stpDisabled),
+	)
+}
+
+// configured visits each unambiguous intent in interface order.
+func configured(t *Target) iter.Seq2[*swtele.Interface, *swtele.PortConfig] {
+	return func(yield func(*swtele.Interface, *swtele.PortConfig) bool) {
+		index := t.Device.Config.PortIndex()
+		for _, i := range t.Device.Interfaces.All() {
+			if i.Kind != swtele.KindPhysical && i.Kind != swtele.KindAggregate {
+				continue
+			}
+			if p := index[i.Key()]; p != nil && !yield(i, p) {
+				return
+			}
+		}
 	}
 }
 
-// portPair is an interface with its configuration.
-type portPair struct {
-	i *swtele.Interface
-	p *swtele.PortConfig
+func (r portDriftRule) dimensions() []evidence.Dimension {
+	if r.field == "aggregate" {
+		return dims(swtele.DimConfig, swtele.DimInterfaces, swtele.DimAggregates)
+	}
+	return dims(swtele.DimConfig, swtele.DimInterfaces)
 }
 
-// configured returns the physical and aggregate interfaces that have a
-// configuration.
-func configured(t *Target) []portPair {
-	var out []portPair
-	for _, i := range t.Device.Interfaces.All() {
-		if i.Kind != swtele.KindPhysical && i.Kind != swtele.KindAggregate {
+func (r portDriftRule) compare(t *Target, i *swtele.Interface, p *swtele.PortConfig) swtele.PortComparison {
+	for _, fact := range t.Device.ComparePort(i, p, t.Device.Coverage, t.MaxSkew) {
+		if fact.Field == r.field {
+			return fact
+		}
+	}
+	return swtele.PortComparison{Field: r.field, State: swtele.ComparisonUnknown}
+}
+
+func (r portDriftRule) evaluate(in assess.Input[*Target]) []assess.Finding {
+	t := in.Model
+	if !t.complete(t.Device, r.dimensions()...) {
+		return nil
+	}
+	var out []assess.Finding
+	for i, p := range configured(t) {
+		fact := r.compare(t, i, p)
+		if fact.State != swtele.ComparisonDrift {
 			continue
 		}
-		if p := t.Device.Config.Port(i.Name); p != nil {
-			out = append(out, portPair{i, p})
-		}
-	}
-	return out
-}
-
-func each(t *Target, f func(i *swtele.Interface, p *swtele.PortConfig) *assess.Finding) []assess.Finding {
-	var out []assess.Finding
-	for _, pp := range configured(t) {
-		if fd := f(pp.i, pp.p); fd != nil {
-			out = append(out, *fd)
-		}
+		f := finding(t, portSubject(t.Device, i.Name), r.title, fmt.Sprintf("运行态 %s，配置 %s", fact.Actual, fact.Expected))
+		f.Expected, f.Actual = fact.Expected, fact.Actual
+		out = append(out, f)
 	}
 	return out
 }
@@ -71,68 +116,6 @@ func configStale(in assess.Input[*Target]) []assess.Finding {
 		fmt.Sprintf("配置备份于 %s，比运行态早 %d 天，漂移结论可能受配置变更影响", c.At.Format("2006-01-02"), int(age.Hours()/24)))}
 }
 
-func portMode(in assess.Input[*Target]) []assess.Finding {
-	t := in.Model
-	return each(t, func(i *swtele.Interface, p *swtele.PortConfig) *assess.Finding {
-		if i.Switching == nil || i.Switching.Mode == swtele.ModeUnknown || p.Mode == swtele.ModeUnknown || p.Mode == swtele.ModeRouted || i.Aggregate != "" {
-			return nil
-		}
-		if i.Switching.Mode == p.Mode {
-			return nil
-		}
-		f := finding(t, portSubject(t.Device, i.Name), "端口模式与配置不一致", fmt.Sprintf("运行态 %s，配置 %s", i.Switching.Mode, p.Mode))
-		f.Expected, f.Actual = string(p.Mode), string(i.Switching.Mode)
-		return &f
-	})
-}
-
-func allowedVLANs(in assess.Input[*Target]) []assess.Finding {
-	t := in.Model
-	return each(t, func(i *swtele.Interface, p *swtele.PortConfig) *assess.Finding {
-		if i.Switching == nil || i.Switching.Allowed == nil || p.Allowed == nil || p.Mode != swtele.ModeTrunk || i.Switching.Mode != swtele.ModeTrunk || i.Aggregate != "" {
-			return nil
-		}
-		if i.Switching.Allowed.Equal(*p.Allowed) {
-			return nil
-		}
-		f := finding(t, portSubject(t.Device, i.Name), "允许 VLAN 与配置不一致",
-			fmt.Sprintf("运行态 %s，配置 %s", i.Switching.Allowed.Compact(), p.Allowed.Compact()))
-		f.Expected, f.Actual = p.Allowed.Compact(), i.Switching.Allowed.Compact()
-		return &f
-	})
-}
-
-func adminState(in assess.Input[*Target]) []assess.Finding {
-	t := in.Model
-	return each(t, func(i *swtele.Interface, p *swtele.PortConfig) *assess.Finding {
-		shut, known := p.Shutdown.Get()
-		if !known || i.Admin == swtele.StateUnknown || i.Kind != swtele.KindPhysical {
-			return nil
-		}
-		if (i.Admin == swtele.StateDown) == shut {
-			return nil
-		}
-		want := "启用"
-		if shut {
-			want = "shutdown"
-		}
-		f := finding(t, portSubject(t.Device, i.Name), "端口管理状态与配置不一致", fmt.Sprintf("配置为 %s，运行态管理状态 %s", want, i.Admin))
-		return &f
-	})
-}
-
-func aggregateDrift(in assess.Input[*Target]) []assess.Finding {
-	t := in.Model
-	return each(t, func(i *swtele.Interface, p *swtele.PortConfig) *assess.Finding {
-		if i.Kind != swtele.KindPhysical || swtele.InterfaceKey(i.Aggregate) == swtele.InterfaceKey(p.Aggregate) {
-			return nil
-		}
-		f := finding(t, portSubject(t.Device, i.Name), "聚合归属与配置不一致",
-			fmt.Sprintf("配置属于 %s，运行态属于 %s", orDash(p.Aggregate), orDash(i.Aggregate)))
-		return &f
-	})
-}
-
 // edgeUnguarded reports, once per device, the edge ports that neither a
 // global nor a port BPDU protection covers.
 func edgeUnguarded(in assess.Input[*Target]) []assess.Finding {
@@ -141,9 +124,9 @@ func edgeUnguarded(in assess.Input[*Target]) []assess.Finding {
 		return nil
 	}
 	var ports []string
-	for _, pp := range configured(t) {
-		if pp.p.Edge.Or(false) && !pp.p.BPDUProtection.Or(false) {
-			ports = append(ports, pp.i.Name)
+	for i, p := range configured(t) {
+		if p.Edge.Or(false) && !p.BPDUProtection.Or(false) {
+			ports = append(ports, i.Name)
 		}
 	}
 	if len(ports) == 0 {
@@ -168,11 +151,4 @@ func stpDisabled(in assess.Input[*Target]) []assess.Finding {
 		return nil
 	}
 	return []assess.Finding{finding(t, deviceSubject(t.Device), "未启用生成树", "配置 undo stp global enable，二层环路无保护")}
-}
-
-func orDash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
 }

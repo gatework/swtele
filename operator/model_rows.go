@@ -78,6 +78,42 @@ func resourceRows(ctx context.Context, d *swtele.Device, dims map[evidence.Dimen
 	}
 }
 
+// A single response can feed both dimensions. Project only the requested
+// measurements, keeping measured zeroes distinct from absent fields.
+func measuredRows(ctx context.Context, d *swtele.Device, table string, add addModelRow) {
+	for _, p := range d.Interfaces.All() {
+		if ctx.Err() != nil {
+			return
+		}
+		var row modelRow
+		if table == "rates" {
+			r := p.Rates
+			row.InBPS, row.OutBPS = modelValue(r.InBps), modelValue(r.OutBps)
+			row.InPPS, row.OutPPS = modelValue(r.InPps), modelValue(r.OutPps)
+		} else {
+			c := p.Counters
+			row.CRC, row.Giants, row.Runts = modelValue(c.CRC), modelValue(c.Giants), modelValue(c.Runts)
+			row.InputErrors, row.OutputErrors = modelValue(c.In.Errors), modelValue(c.Out.Errors)
+			row.InDiscards, row.OutDiscards = modelValue(c.In.Discards), modelValue(c.Out.Discards)
+			row.InputPackets, row.OutputPackets = modelValue(c.In.Packets), modelValue(c.Out.Packets)
+		}
+		if row == (modelRow{}) {
+			continue
+		}
+		if table == "counters" {
+			if age, ok := p.Counters.ClearAge().Get(); ok {
+				row.SinceClearSeconds = new(age.Seconds())
+			}
+			row.NeverCleared = p.Counters.NeverCleared && !p.Counters.SinceClear.OK
+		}
+		if table == "rates" && p.Rates.Window > 0 {
+			row.WindowSeconds = p.Rates.Window.Seconds()
+		}
+		row.Interface = p.Name
+		add(row, p.Name != "")
+	}
+}
+
 func opticsRows(ctx context.Context, d *swtele.Device, add addModelRow) {
 	for _, port := range d.Interfaces.All() {
 		if ctx.Err() != nil {
@@ -112,7 +148,7 @@ func neighborRow(n swtele.Neighbor) (modelRow, bool) {
 	default:
 		return modelRow{}, false
 	}
-	if validPort(n.Port) {
+	if swtele.ValidPortName(n.Port) {
 		row.RemotePort = n.Port
 	}
 	if swtele.RouteFamily(n.MgmtAddr) != "" {
@@ -154,7 +190,7 @@ func peerRow(p swtele.Peer, scope scopeID) (modelRow, bool) {
 	if p.Process != "" {
 		row.ProcessID = evidence.DigestString(string(row.ScopeID) + "\x00" + string(p.Proto) + "\x00" + p.Process)
 	}
-	if p.Interface != "" && validPort(p.Interface) {
+	if p.Interface != "" && swtele.ValidPortName(p.Interface) {
 		row.Interface = p.Interface
 	}
 	if swtele.RouteFamily(p.Address) != "" {
@@ -165,4 +201,61 @@ func peerRow(p swtele.Peer, scope scopeID) (modelRow, bool) {
 	}
 	valid := (row.IP != "" || row.RouterID != "") && p.Prefixes.Or(0) >= 0
 	return row, valid && (row.Family == "" || row.Family == "ipv4" || row.Family == "ipv6")
+}
+
+// A peer selection never establishes system synchronization. Use a local
+// ordinal in place of a server address, DNS name, VRF or source label.
+func ntpRows(ctx context.Context, n swtele.NTPStatus, add addModelRow) {
+	status := modelRow{
+		ClientEnabled: modelValue(n.ClientEnabled), Stratum: modelValue(n.Stratum),
+		OffsetMS: modelValue(n.OffsetMS),
+	}
+	switch n.State {
+	case swtele.NTPSynchronized, swtele.NTPUnsynchronized, swtele.NTPDisabled:
+		status.NTPState = n.State
+	}
+	if at, ok := n.LastUpdate.Get(); ok && !at.IsZero() {
+		status.LastUpdate = new(at.UTC())
+	}
+	if status != (modelRow{}) {
+		add(status, true)
+	}
+	for i, peer := range n.Peers {
+		if ctx.Err() != nil {
+			return
+		}
+		row := modelRow{
+			PeerSelected: modelValue(peer.Selected), Stratum: modelValue(peer.Stratum),
+			Reachable: modelValue(peer.Reachable), Requests: modelValue(peer.Requests),
+			Responses: modelValue(peer.Responses), Updates: modelValue(peer.Updates),
+		}
+		valid := row != (modelRow{})
+		row.Peer = i + 1
+		add(row, valid)
+	}
+}
+
+// Vendor sensor names, component IDs, models and raw status strings may
+// contain arbitrary text. Only use positional labels within this sample.
+func environmentRows(ctx context.Context, sys *swtele.System, add addModelRow) {
+	for i, sensor := range sys.Sensors {
+		if ctx.Err() != nil {
+			return
+		}
+		add(modelRow{
+			Component: "temperature", ComponentIndex: i + 1, Unit: sensor.Unit.String(),
+			Temperature: modelValue(sensor.Value), Lower: modelValue(sensor.Lower),
+			Warning: modelValue(sensor.Warning), Alarm: modelValue(sensor.Alarm), Shutdown: modelValue(sensor.Shutdown),
+		}, sensor.Value.OK)
+	}
+	components := func(kind string, list []swtele.Component) {
+		for i, c := range list {
+			if ctx.Err() != nil {
+				return
+			}
+			add(modelRow{Component: kind, ComponentIndex: i + 1, Unit: c.Unit.String(), ComponentOK: modelValue(c.OK)}, c.OK.OK)
+		}
+	}
+	components("fan", sys.Fans)
+	components("psu", sys.PSUs)
 }

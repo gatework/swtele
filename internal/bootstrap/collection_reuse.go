@@ -78,7 +78,7 @@ func (r *Resources) ReusableCollection(ctx context.Context, sel device.Selector,
 	}
 	a := &nativeConfigArchive{dir: dir, store: stored}
 	maxAge = r.ReuseAge(maxAge, true)
-	proof := nativeBatchProof{archive: a, start: now.Add(-maxAge), end: now, root: filepath.Join(r.Data, "raw")}
+	proof := nativeBatchProof{round: m.Round(), archive: a, start: now.Add(-maxAge), end: now, root: filepath.Join(r.Data, "raw")}
 	for _, d := range targets {
 		h := d.Mgmt.String()
 		p := nativeMemberProfile(d, r.runtime.extra)
@@ -99,6 +99,7 @@ func (r *Resources) ReusableCollection(ctx context.Context, sel device.Selector,
 }
 
 type nativeBatchProof struct {
+	round      ledger.Round
 	archive    *nativeConfigArchive
 	start, end time.Time
 	root       string
@@ -117,7 +118,7 @@ func (p *nativeBatchProof) current(ctx context.Context, d device.Device, member 
 	if dkey := cache.DeviceKey(member.Identity, member.Identity.Labels["view"]); dkey != key {
 		return false, ctx.Err()
 	}
-	if status := member.Coverage.Status(swtele.DimConfig); status != evidence.StatusUnsupported && (status != evidence.StatusComplete || member.Config == nil || !member.Config.At.Equal(b.At)) {
+	if status := p.round.Status(member, swtele.DimConfig); status != evidence.StatusUnsupported && !status.Complete() {
 		return false, ctx.Err()
 	}
 	var cfg *cache.DimensionReceipt

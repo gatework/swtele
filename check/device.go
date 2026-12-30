@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/topology"
@@ -30,6 +31,41 @@ func flapRules() []rule {
 	}
 }
 
+// The same infrastructure role must be observable when checking whether
+// a flap has cleared. Losing the LLDP table does not reset a flap timer.
+func (t *Target) flapRole(port string) string {
+	if t.Graph == nil {
+		return ""
+	}
+	role := t.Graph.Role(t.Device, port)
+	dim := flapDimension(string(role))
+	if dim == "" || !t.complete(t.Device, dim) {
+		return ""
+	}
+	if t.MaxSkew > 0 {
+		var w topology.Window
+		for _, d := range dims(swtele.DimInterfaces, swtele.DimFlap, dim) {
+			var ok bool
+			w, ok = w.Add(t.Device.CollectedAt(d), t.MaxSkew)
+			if !ok {
+				return ""
+			}
+		}
+	}
+	return string(role)
+}
+
+func flapDimension(role string) evidence.Dimension {
+	switch role {
+	case string(topology.RoleInfra):
+		return swtele.DimNeighbors
+	case string(topology.RoleStack):
+		return swtele.DimStack
+	default:
+		return ""
+	}
+}
+
 func recentFlap(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
 	window := time.Duration(in.Params.Integer("hours")) * time.Hour
@@ -41,12 +77,16 @@ func recentFlap(in assess.Input[*Target]) []assess.Finding {
 		}
 		// Access ports go up and down with the endpoints behind them; only
 		// links between network devices are checked unless edge is set.
-		if r := t.Graph.Role(t.Device, i.Name); !edge && r != topology.RoleInfra && r != topology.RoleStack {
-			continue
+		criterion := "all_ports"
+		if !edge {
+			criterion = t.flapRole(i.Name)
+			if criterion == "" {
+				continue
+			}
 		}
 		if since, ok := i.Flap.Since.Get(); ok && since >= 0 && since < window {
 			out = append(out, finding(t, portSubject(t.Device, i.Name), "端口近期抖动",
-				fmt.Sprintf("最近一次 up/down 发生在 %s 前，当前状态 %s", since.Round(time.Minute), i.Oper), field("since", since.Round(time.Second))))
+				fmt.Sprintf("最近一次 up/down 发生在 %s 前，当前状态 %s", since.Round(time.Minute), i.Oper), field("since", since.Round(time.Second)), field("criterion", criterion)))
 		}
 	}
 	return out
@@ -83,7 +123,7 @@ func resetGrowth(in assess.Input[*Target]) []assess.Finding {
 	var out []assess.Finding
 	for _, i := range t.Device.Interfaces.All() {
 		p := prevInterface(t, i.Name)
-		if p == nil {
+		if p == nil || i.Counters.ClearedDuring(elapsed) {
 			continue
 		}
 		if d := swtele.CounterDelta(p.Counters.Resets, i.Counters.Resets, elapsed).Delta; d.OK && d.V > 0 {
@@ -210,7 +250,7 @@ func madDisabled(in assess.Input[*Target]) []assess.Finding {
 	if members(t.Device) < 2 || t.Device.Stack.Kind != swtele.StackIRF || t.Device.Stack.MAD == nil || t.Device.Stack.MAD.Enabled() {
 		return nil
 	}
-	f := finding(t, deviceSubject(t.Device), "IRF 未启用 MAD", fmt.Sprintf("%d 个成员，IRF 链路断开后会出现双主", members(t.Device)))
+	f := finding(t, deviceSubject(t.Device), "IRF 未启用 MAD", fmt.Sprintf("%d 个成员，若堆叠分裂，存在多主风险", members(t.Device)))
 	f.Remediation = &assess.Remediation{Summary: "配置 BFD MAD 或 LACP MAD", Commands: []string{"interface Vlan-interface<N>", " mad bfd enable", " mad ip address <ip> <mask> member <id>"}}
 	return []assess.Finding{f}
 }
@@ -238,31 +278,48 @@ func madStatus(in assess.Input[*Target]) []assess.Finding {
 
 func stackLinks(in assess.Input[*Target]) []assess.Finding {
 	t := in.Model
-	if members(t.Device) < 2 {
+	if members(t.Device) < 2 || t.Device.Stack.Kind != swtele.StackIRF {
 		return nil
 	}
 	var out []assess.Finding
-	up := map[[2]int]int{}
+	up := map[[2]int][]string{}
 	uncertain := map[[2]int]bool{}
 	for _, l := range t.Device.Stack.Links {
 		key := [2]int{l.Member, l.Port}
 		if l.State == swtele.StateUp {
-			up[key]++
+			if l.Port > 0 && l.Member > 0 {
+				up[key] = append(up[key], l.Interface)
+			}
 			continue
 		}
 		if l.State != swtele.StateDown {
 			uncertain[key] = true
 			continue
 		}
-		out = append(out, finding(t, portSubject(t.Device, l.Interface), "IRF 物理链路 down", fmt.Sprintf("成员 %d IRF-Port%d", l.Member, l.Port)))
-	}
-	for k, n := range up {
-		if n == 1 && !uncertain[k] {
-			f := finding(t, deviceSubject(t.Device).Child("irf-port", fmt.Sprintf("%d/%d", k[0], k[1])), "IRF 端口仅一条物理链路",
-				fmt.Sprintf("成员 %d IRF-Port%d 只绑定 1 条 up 链路，单点故障将导致分裂", k[0], k[1]))
-			f.Severity = assess.SeverityMedium
-			out = append(out, f)
+		detail := fmt.Sprintf("成员 %d 的堆叠端口归属待核实", l.Member)
+		if l.Port > 0 {
+			detail = fmt.Sprintf("成员 %d IRF-Port%d", l.Member, l.Port)
 		}
+		out = append(out, finding(t, portSubject(t.Device, l.Interface), "IRF 物理链路 down", detail))
+	}
+	for k, ports := range up {
+		if len(ports) != 1 || uncertain[k] {
+			continue
+		}
+		split, _ := t.Device.Stack.SplitAfter(ports[0])
+		detail := "整堆连通性待核实"
+		sev := assess.SeverityMedium
+		if split.OK {
+			if split.V {
+				detail, sev = "按当前拓扑，断开此链路会使堆叠分裂", assess.SeverityHigh
+			} else {
+				detail = "按当前拓扑，断开此链路后仍有其他堆叠路径"
+			}
+		}
+		f := finding(t, deviceSubject(t.Device).Child("irf-port", fmt.Sprintf("%d/%d", k[0], k[1])), "IRF 端口仅一条活动物理链路",
+			fmt.Sprintf("成员 %d IRF-Port%d，%s", k[0], k[1], detail))
+		f.Severity = sev
+		out = append(out, f)
 	}
 	return out
 }

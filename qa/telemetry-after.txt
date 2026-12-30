@@ -1,0 +1,96 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/gatework/swtele/internal/cli
+cpu: Apple M5
+BenchmarkTrendSummary/crc-2         	      86	   4037488 ns/op	  411221 B/op	    9223 allocs/op
+BenchmarkTrendSummary/rx-2          	      75	   5043535 ns/op	  281416 B/op	    4100 allocs/op
+BenchmarkTrendSummary/crc-2         	      86	   2900144 ns/op	  411217 B/op	    9223 allocs/op
+BenchmarkTrendSummary/rx-2          	      73	   3501084 ns/op	  281416 B/op	    4100 allocs/op
+BenchmarkTrendSummary/crc-2         	      82	   3475523 ns/op	  411222 B/op	    9223 allocs/op
+BenchmarkTrendSummary/rx-2          	      76	   7169792 ns/op	  281417 B/op	    4100 allocs/op
+BenchmarkTrendSummary/crc-2         	      98	   3013047 ns/op	  411219 B/op	    9223 allocs/op
+BenchmarkTrendSummary/rx-2          	      64	   5346770 ns/op	  281416 B/op	    4100 allocs/op
+BenchmarkTrendSummary/crc-2         	     100	   2388598 ns/op	  411218 B/op	    9223 allocs/op
+BenchmarkTrendSummary/rx-2          	      94	   2451996 ns/op	  281416 B/op	    4100 allocs/op
+BenchmarkTrendSummary/crc-2         	     171	   1544006 ns/op	  411215 B/op	    9223 allocs/op
+BenchmarkTrendSummary/rx-2          	     120	   2205697 ns/op	  281416 B/op	    4100 allocs/op
+BenchmarkTrendSummary/crc-2         	     100	   2243079 ns/op	  411216 B/op	    9223 allocs/op
+BenchmarkTrendSummary/rx-2          	      80	   6596702 ns/op	  281416 B/op	    4100 allocs/op
+BenchmarkTrendSummary/crc-2         	      85	   2742299 ns/op	  411222 B/op	    9223 allocs/op
+BenchmarkTrendSummary/rx-2          	      93	   3099605 ns/op	  281416 B/op	    4100 allocs/op
+goos: darwin
+goarch: arm64
+pkg: github.com/gatework/swtele/adapter/store
+cpu: Apple M5
+BenchmarkMetricsForSingleHost/indexed-2         	     464	    686285 ns/op	  176608 B/op	     770 allocs/op
+BenchmarkMetricsForSingleHost/fallback-2        	     100	   2813941 ns/op	  513954 B/op	    1795 allocs/op
+BenchmarkMetricsForSingleHost/indexed-2         	     483	    466371 ns/op	  176636 B/op	     770 allocs/op
+BenchmarkMetricsForSingleHost/fallback-2        	     100	   2953587 ns/op	  513986 B/op	    1796 allocs/op
+BenchmarkMetricsForSingleHost/indexed-2         	     640	    449956 ns/op	  176680 B/op	     770 allocs/op
+BenchmarkMetricsForSingleHost/fallback-2        	     265	   1316846 ns/op	  513874 B/op	    1795 allocs/op
+BenchmarkMetricsForSingleHost/indexed-2         	     726	    343142 ns/op	  176658 B/op	     770 allocs/op
+BenchmarkMetricsForSingleHost/fallback-2        	     129	   2104977 ns/op	  514148 B/op	    1797 allocs/op
+BenchmarkMetricsForSingleHost/indexed-2         	     914	    303763 ns/op	  176635 B/op	     770 allocs/op
+BenchmarkMetricsForSingleHost/fallback-2        	      99	   2824178 ns/op	  514119 B/op	    1797 allocs/op
+BenchmarkMetricsForSingleHost/indexed-2         	     675	    481229 ns/op	  176677 B/op	     770 allocs/op
+BenchmarkMetricsForSingleHost/fallback-2        	     100	   2306169 ns/op	  514079 B/op	    1797 allocs/op
+BenchmarkMetricsForSingleHost/indexed-2         	     427	    541597 ns/op	  176710 B/op	     771 allocs/op
+BenchmarkMetricsForSingleHost/fallback-2        	     192	   1433270 ns/op	  513880 B/op	    1795 allocs/op
+BenchmarkMetricsForSingleHost/indexed-2         	     720	    345024 ns/op	  176702 B/op	     770 allocs/op
+BenchmarkMetricsForSingleHost/fallback-2        	     151	   1782734 ns/op	  514039 B/op	    1796 allocs/op
+goos: darwin
+goarch: arm64
+pkg: github.com/gatework/swtele/topology
+cpu: Apple M5
+BenchmarkBuildRemotePortMAC/1-2 	  341713	       842.8 ns/op	    2232 B/op	      18 allocs/op
+BenchmarkBuildRemotePortMAC/512-2         	     316	    825754 ns/op	  972570 B/op	    1122 allocs/op
+BenchmarkBuildRemotePortMAC/2048-2        	      70	   3806886 ns/op	 3959353 B/op	    4280 allocs/op
+BenchmarkBuildRemotePortMAC/1-2 	  298354	       820.3 ns/op	    2232 B/op	      18 allocs/op
+BenchmarkBuildRemotePortMAC/512-2         	     355	    734167 ns/op	  972569 B/op	    1122 allocs/op
+BenchmarkBuildRemotePortMAC/2048-2        	      75	   3468510 ns/op	 3959360 B/op	    4280 allocs/op
+BenchmarkBuildRemotePortMAC/1-2 	  332809	       786.3 ns/op	    2232 B/op	      18 allocs/op
+BenchmarkBuildRemotePortMAC/512-2         	     342	    793593 ns/op	  972570 B/op	    1122 allocs/op
+BenchmarkBuildRemotePortMAC/2048-2        	      66	   4155369 ns/op	 3959353 B/op	    4280 allocs/op
+BenchmarkBuildRemotePortMAC/1-2 	  237102	      1281 ns/op	    2232 B/op	      18 allocs/op
+BenchmarkBuildRemotePortMAC/512-2         	     242	   1038744 ns/op	  972569 B/op	    1122 allocs/op
+BenchmarkBuildRemotePortMAC/2048-2        	      48	   5465457 ns/op	 3959358 B/op	    4280 allocs/op
+BenchmarkBuildRemotePortMAC/1-2 	  196675	      1702 ns/op	    2232 B/op	      18 allocs/op
+BenchmarkBuildRemotePortMAC/512-2         	     164	   1558235 ns/op	  972569 B/op	    1122 allocs/op
+BenchmarkBuildRemotePortMAC/2048-2        	      37	   8536731 ns/op	 3959357 B/op	    4280 allocs/op
+BenchmarkBuildRemotePortMAC/1-2 	  198644	      1711 ns/op	    2232 B/op	      18 allocs/op
+BenchmarkBuildRemotePortMAC/512-2         	     145	   1763920 ns/op	  972571 B/op	    1122 allocs/op
+BenchmarkBuildRemotePortMAC/2048-2        	      34	  10685364 ns/op	 3959352 B/op	    4280 allocs/op
+BenchmarkBuildRemotePortMAC/1-2 	  230767	      1048 ns/op	    2232 B/op	      18 allocs/op
+BenchmarkBuildRemotePortMAC/512-2         	     267	    959359 ns/op	  972569 B/op	    1122 allocs/op
+BenchmarkBuildRemotePortMAC/2048-2        	      48	   4791283 ns/op	 3959354 B/op	    4280 allocs/op
+BenchmarkBuildRemotePortMAC/1-2 	  210969	      1495 ns/op	    2232 B/op	      18 allocs/op
+BenchmarkBuildRemotePortMAC/512-2         	     187	   1509826 ns/op	  972568 B/op	    1122 allocs/op
+BenchmarkBuildRemotePortMAC/2048-2        	      45	   7278395 ns/op	 3959352 B/op	    4280 allocs/op
+goos: darwin
+goarch: arm64
+pkg: github.com/gatework/swtele/vendors/internal/clidoc
+cpu: Apple M5
+BenchmarkSpeed/1000-2         	 6636764	        39.02 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/10Gbps-2       	 4520047	        55.40 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/2.5G(a)-2      	 5315444	        54.45 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/1000-2         	 5527039	        52.76 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/10Gbps-2       	 2924539	        82.63 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/2.5G(a)-2      	 4271080	        55.19 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/1000-2         	 3532599	       197.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/10Gbps-2       	 1920255	       170.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/2.5G(a)-2      	 3613298	        68.32 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/1000-2         	 6607412	        41.16 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/10Gbps-2       	 4703174	        58.20 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/2.5G(a)-2      	 3779648	        72.52 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/1000-2         	 8305140	        32.09 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/10Gbps-2       	 4768086	        50.85 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/2.5G(a)-2      	 6268202	        40.09 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/1000-2         	 8881935	        28.66 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/10Gbps-2       	 6341510	        42.98 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/2.5G(a)-2      	 6407409	        42.66 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/1000-2         	 8199478	        28.62 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/10Gbps-2       	 6752940	        43.87 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/2.5G(a)-2      	 5736817	        53.83 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/1000-2         	 7328200	        35.57 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/10Gbps-2       	 5689429	        41.12 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSpeed/2.5G(a)-2      	 7319220	        37.93 ns/op	       0 B/op	       0 allocs/op

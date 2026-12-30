@@ -248,6 +248,14 @@ func TestDirectionalCounterEvidence(t *testing.T) {
 	if got := run(t, now, prev)["counters.error_growth"]; got != 1 {
 		t.Errorf("outbound growth with a busy inbound direction = %d findings", got)
 	}
+	c.SinceClear = swtele.Some(15 * time.Minute)
+	if got := run(t, now, prev)["counters.error_growth"]; got != 0 {
+		t.Errorf("clear with a higher new total = %d findings", got)
+	}
+	c.SinceClear = swtele.Some(time.Hour)
+	if got := run(t, now, prev)["counters.error_growth"]; got != 1 {
+		t.Errorf("clear at baseline = %d findings", got)
+	}
 	now.Collect(swtele.DimCounters, at)
 	if got := run(t, now, prev)["counters.error_growth"]; got != 0 {
 		t.Errorf("new batch with old counter sample = %d findings", got)
@@ -380,7 +388,8 @@ func TestAllowedVLANsEvidence(t *testing.T) {
 				i.Switching.Allowed = &set.Set[int]{}
 			}
 			vlans := set.New(set.Range[int]{Min: 10, Max: 20})
-			d.Config = &swtele.DeviceConfig{Ports: map[string]*swtele.PortConfig{i.Name: {Mode: swtele.ModeTrunk, Allowed: &vlans}}}
+			d.Collect(swtele.DimConfig, d.Observed)
+			d.Config = &swtele.DeviceConfig{At: d.Observed, Source: ledger.ConfigSourceSnapshot, TimeBasis: "observed", Ports: map[string]*swtele.PortConfig{i.Name: {Mode: swtele.ModeTrunk, Allowed: &vlans}}}
 			if got := run(t, d, nil)["config.allowed_vlans"]; got != tc.want {
 				t.Fatalf("allowed VLAN drift findings = %d, want %d", got, tc.want)
 			}

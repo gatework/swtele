@@ -28,6 +28,8 @@ const historySchemaVersion = 8
 type History struct {
 	db            *sql.DB
 	legacyMetrics bool
+	legacyClears  bool
+	legacyWindows bool
 }
 
 // NewHistory installs the initial schema, leaving incompatible databases untouched.

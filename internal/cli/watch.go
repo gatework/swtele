@@ -261,7 +261,7 @@ func (a *app) watchRun(ctx context.Context, r *bootstrap.Resources, bus *event.B
 func (a *app) evaluateRound(ctx context.Context, r *bootstrap.Resources, bus *event.Bus, cr workflow.CollectResult, ir workflow.ImportResult, collectErr error) (string, error) {
 	a.lastWatch = watchPublication{LedgerBatch: ir.Manifest.Batch, CollectionID: cr.CollectionID, ProjectionStatus: cr.ProjectionStatus}
 	if ir.Manifest.Batch == "" {
-		return "", collectErr
+		return "", errors.Join(collectErr, a.deliverAlerts(ctx, r, bus))
 	}
 	summary := fmt.Sprintf("采集 %d/%d 台，批次 %s", cr.Collected, cr.Devices, ir.Manifest.Batch)
 	if len(cr.Failed)+len(cr.Partial) != 0 {
@@ -294,7 +294,9 @@ func (a *app) evaluateRound(ctx context.Context, r *bootstrap.Resources, bus *ev
 		return summary, errors.Join(collectErr, gaps, collectionError(ir.Manifest.Batch, "巡检评估", err))
 	}
 	high := filter(res, assess.SeverityHigh, "")
-	events, buildErr := watchEvents(ir.Manifest.At, high, ir.Moves)
+	nHigh := len(high)
+	legacy, note, decisionErr := a.watchAlerts(ctx, s, bus, res, high)
+	events, buildErr := watchEvents(ir.Manifest.At, legacy, ir.Moves)
 	for i := range events {
 		e := &events[i]
 		e.Fields = append(slices.Clone(e.Fields), evidence.Field{Key: "ledger_batch", Value: ir.Manifest.Batch})
@@ -303,11 +305,11 @@ func (a *app) evaluateRound(ctx context.Context, r *bootstrap.Resources, bus *ev
 		}
 		e.ID = evidence.NewHasher("swtele/watch/v1").String("ledger_batch", ir.Manifest.Batch).String("event", e.ID).Sum().Short()
 	}
-	summary += fmt.Sprintf("，高危发现 %d", len(high))
+	summary += fmt.Sprintf("，高危发现 %d", nHigh) + note
 	if collectErr == nil || len(ir.Moves) > 0 {
 		summary += fmt.Sprintf("，终端迁移 %d", len(ir.Moves))
 	}
-	eventErr := errors.Join(buildErr, bus.Publish(ctx, events...))
+	eventErr := errors.Join(decisionErr, buildErr, bus.Publish(ctx, events...))
 	return summary, errors.Join(collectErr, gaps, collectionError(ir.Manifest.Batch, "发布巡检事件", eventErr))
 }
 

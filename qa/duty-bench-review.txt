@@ -1,0 +1,48 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/gatework/swtele/priority
+cpu: Apple M5
+BenchmarkPriorityStorm/devices_100-2         	     702	    259954 ns/op	  121848 B/op	    4010 allocs/op
+BenchmarkPriorityStorm/devices_100-2         	     639	    274041 ns/op	  121856 B/op	    4010 allocs/op
+BenchmarkPriorityStorm/devices_100-2         	     662	    273265 ns/op	  121848 B/op	    4010 allocs/op
+BenchmarkPriorityStorm/devices_100-2         	     651	    275879 ns/op	  121848 B/op	    4010 allocs/op
+BenchmarkPriorityStorm/devices_100-2         	     610	    291719 ns/op	  121848 B/op	    4010 allocs/op
+BenchmarkPriorityStorm/devices_100-2         	     579	    302842 ns/op	  121848 B/op	    4010 allocs/op
+BenchmarkPriorityStorm/devices_500-2         	     130	   1348165 ns/op	  605048 B/op	   20010 allocs/op
+BenchmarkPriorityStorm/devices_500-2         	     133	   1321031 ns/op	  605048 B/op	   20010 allocs/op
+BenchmarkPriorityStorm/devices_500-2         	     144	   1225769 ns/op	  605048 B/op	   20010 allocs/op
+BenchmarkPriorityStorm/devices_500-2         	     156	   1137119 ns/op	  605048 B/op	   20010 allocs/op
+BenchmarkPriorityStorm/devices_500-2         	     164	   1092754 ns/op	  605048 B/op	   20010 allocs/op
+BenchmarkPriorityStorm/devices_500-2         	     148	   1232025 ns/op	  605048 B/op	   20010 allocs/op
+BenchmarkPriorityStorm/devices_1000-2        	      63	   2668948 ns/op	 1209144 B/op	   40010 allocs/op
+BenchmarkPriorityStorm/devices_1000-2        	      67	   2617344 ns/op	 1209144 B/op	   40010 allocs/op
+BenchmarkPriorityStorm/devices_1000-2        	      56	   2816307 ns/op	 1209144 B/op	   40010 allocs/op
+BenchmarkPriorityStorm/devices_1000-2        	      55	   2997072 ns/op	 1209145 B/op	   40010 allocs/op
+BenchmarkPriorityStorm/devices_1000-2        	      62	   3311774 ns/op	 1209144 B/op	   40010 allocs/op
+BenchmarkPriorityStorm/devices_1000-2        	      48	   3266774 ns/op	 1209144 B/op	   40010 allocs/op
+PASS
+ok  	github.com/gatework/swtele/priority	4.328s
+goos: darwin
+goarch: arm64
+pkg: github.com/gatework/swtele/alert
+cpu: Apple M5
+BenchmarkAlertStorm-2   	      16	  10427404 ns/op	 4999809 B/op	      34 allocs/op
+BenchmarkAlertStorm-2   	      14	  10962771 ns/op	 4999808 B/op	      34 allocs/op
+BenchmarkAlertStorm-2   	      15	  11925822 ns/op	 4999808 B/op	      34 allocs/op
+BenchmarkAlertStorm-2   	      14	  11425911 ns/op	 4999808 B/op	      34 allocs/op
+BenchmarkAlertStorm-2   	      15	  10602411 ns/op	 4999808 B/op	      34 allocs/op
+BenchmarkAlertStorm-2   	      15	  10223386 ns/op	 4999808 B/op	      34 allocs/op
+PASS
+ok  	github.com/gatework/swtele/alert	1.806s
+goos: darwin
+goarch: arm64
+pkg: github.com/gatework/swtele/diagnosis
+cpu: Apple M5
+BenchmarkDiagnoseSinglePort-2   	    5720	     42129 ns/op	    4128 B/op	      27 allocs/op
+BenchmarkDiagnoseSinglePort-2   	    3638	     53301 ns/op	    4128 B/op	      27 allocs/op
+BenchmarkDiagnoseSinglePort-2   	    3798	     48811 ns/op	    4128 B/op	      27 allocs/op
+BenchmarkDiagnoseSinglePort-2   	    3615	     49934 ns/op	    4128 B/op	      27 allocs/op
+BenchmarkDiagnoseSinglePort-2   	    3894	     49432 ns/op	    4128 B/op	      27 allocs/op
+BenchmarkDiagnoseSinglePort-2   	    3436	     48908 ns/op	    4128 B/op	      27 allocs/op
+PASS
+ok  	github.com/gatework/swtele/diagnosis	2.048s

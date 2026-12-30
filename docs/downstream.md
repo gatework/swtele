@@ -2,6 +2,8 @@
 
 下游调用方升级时先核对 Go 入口和历史库版本，再分别验证工作区与独立构建。
 
+[原子查询联调与发布缺口](../qa/atomic.md)列出本轮宿主版本、只读权限、目录映射和待审签名。前一轮的[值班与诊断接入](../qa/inspection.md)记录历史基线。
+
 ## 业务入口
 
 - `operator.LocateCollection(ctx, LocateCollectionRequest{…})` 接收环境库路径、固定采集 ID、单个目标、可选 VRF 和设备选择器。结果保留 `Members`、`Evidence`、`Issues`。成员的 `FirstObservedAt` 与 `ObservedAt` 限定可用于关联的时间窗。

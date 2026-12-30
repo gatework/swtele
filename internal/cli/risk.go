@@ -55,6 +55,7 @@ func filter(res []workflow.DeviceAssessment, floor assess.Severity, rule string)
 
 // riskFilters select findings.
 type riskFilters struct {
+	scopedRules        map[assess.RuleID]bool
 	severity, category string
 	rules, exclude     []string
 	detail, newOnly    bool
@@ -76,11 +77,14 @@ func (f *riskFilters) add(cmd *cobra.Command, fixedRules bool) {
 }
 
 func (f *riskFilters) ruleMatches(id assess.RuleID) bool {
+	if f.scopedRules != nil && !f.scopedRules[id] {
+		return false
+	}
 	matches := func(prefix string) bool { return strings.HasPrefix(string(id), prefix) }
 	return (len(f.rules) == 0 || slices.ContainsFunc(f.rules, matches)) && !slices.ContainsFunc(f.exclude, matches)
 }
 
-func (f *riskFilters) validateRules() error {
+func (f *riskFilters) validateRules(extra ...assess.RuleID) error {
 	if len(f.rules)+len(f.exclude) == 0 {
 		return nil
 	}
@@ -88,7 +92,7 @@ func (f *riskFilters) validateRules() error {
 	if err != nil {
 		return err
 	}
-	ids := cat.IDs()
+	ids := append(cat.IDs(), extra...)
 	for status := range lifecycleText {
 		ids = append(ids, assess.RuleID("lifecycle."+string(status)))
 	}
@@ -113,7 +117,13 @@ func (a *app) assessmentCoverage(cmd *cobra.Command, res []workflow.DeviceAssess
 	if a.freshness != nil {
 		a.freshness.Assessment = &coverage
 	}
-	if !a.quiet && !a.json {
+	if slices.ContainsFunc(coverage.Reasons, func(r ruleReason) bool { return r.Reason == "previous_sample_required" }) {
+		a.requirePreviousSample(true)
+		if !a.quiet && !a.json {
+			fmt.Fprintln(cmd.ErrOrStderr(), "缺少可比较的前一次计数器观测，暂不能判断增长。")
+		}
+	}
+	if !a.quiet && !a.json && (cmd.Name() != "duty" || f.detail || coverage.Failed > 0 || len(f.rules) > 0) {
 		fmt.Fprintf(cmd.ErrOrStderr(), "%d 台设备共 %d 项规则未能评估，失败 %d 项，跳过 %d 项", coverage.Devices, coverage.Failed+coverage.Skipped, coverage.Failed, coverage.Skipped)
 		if len(coverage.Missing) > 0 {
 			fmt.Fprintf(cmd.ErrOrStderr(), "，缺少完整观测：%s", strings.Join(coverage.Missing, "、"))
@@ -145,6 +155,9 @@ func (f *riskFilters) coverage(cat *assess.Catalog[*check.Target], res []workflo
 	for _, da := range res {
 		affected := false
 		for _, o := range da.Assessment.Rules {
+			if len(f.rules) > 0 && o.State == assess.RuleRan && counterRule(o.Rule) && da.Elapsed() == 0 {
+				o.State, o.Reason = assess.RuleSkipped, "previous_sample_required"
+			}
 			if !f.missingRule(cat, da.Target, o) {
 				continue
 			}
@@ -274,7 +287,7 @@ func (a *app) selectFindings(cmd *cobra.Command, s *session, f *riskFilters) ([]
 		m := rule.Meta()
 		requires[m.ID] = m.Requires
 	}
-	fs, gaps := changedFindings(res, assessmentOf(current, res), assessmentOf(reference, was), keep, requires)
+	fs, gaps := changedFindings(res, assessmentOf(current, res), assessmentOf(reference, was), keep, requires, f.resolved)
 	if len(gaps) > 0 {
 		if a.freshness == nil {
 			a.freshness = ledgerFreshness(s, s.devs, a.refresh[cmd])
@@ -286,11 +299,14 @@ func (a *app) selectFindings(cmd *cobra.Command, s *session, f *riskFilters) ([]
 }
 
 func (a *app) riskCmd() *cobra.Command {
-	return a.findingsCmd("risk [选择器...]", "风险", shortRisk, nil,
+	cmd := a.findingsCmd("risk [选择器...]", "风险", shortRisk, nil,
 		"  swtele risk                           # 按规则汇总中级以上风险\n"+
 			"  swtele risk --detail --severity high  # 高危明细\n"+
 			"  swtele risk role=core --new           # 较上一批次新增的风险\n"+
-			"  swtele risk --rule optics. --rule counters.")
+			"  swtele risk --rule optics. --rule counters.\n"+
+			"  swtele risk --triage --explain        # 按角色和冗余状况排序")
+	addTriageFlags(cmd)
+	return cmd
 }
 
 // findingsCmd is a findings report; fixed restricts it to rule families.
@@ -300,6 +316,11 @@ func (a *app) findingsCmd(use, alias, short string, fixed []string, example stri
 	cmd := &cobra.Command{
 		Use: use, Aliases: []string{alias}, Short: short, Example: example,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(fixed) == 0 {
+				if ok, err := a.runTriage(cmd, args, f, o); ok || err != nil {
+					return err
+				}
+			}
 			if len(fixed) > 0 {
 				f.rules = fixed
 			}
@@ -328,18 +349,27 @@ func (a *app) findingsCmd(use, alias, short string, fixed []string, example stri
 			}
 			a.thresholdHit = threshold != assess.SeverityUnset && slices.ContainsFunc(fs, func(x assess.Finding) bool { return x.Severity >= threshold })
 			fs = slices.DeleteFunc(fs, func(x assess.Finding) bool { return x.Severity < floor })
-			if !a.json && a.freshness != nil {
-				for _, g := range a.freshness.Gaps {
-					fmt.Fprintf(a.out(), "不可比较　%s　%s　%s　%s　%s\n", g.Batch, g.Subject, g.Lane, g.Rule, gapText(g.Reason))
-				}
-			}
-			return a.emitFindings(&o, fs, f.detail || len(f.rules) > 0 && !cmd.Flags().Changed("detail"), s.dataNote())
+			return a.printFilteredFindings(cmd, s, &o, &f, fs)
+
 		},
 	}
 	cmd.Flags().StringVar(&a.failOn, "fail-on", "", "存在达到该严重级的发现时返回 3")
 	f.add(cmd, len(fixed) > 0)
 	o.add(cmd, 200)
 	return cmd
+}
+
+func (a *app) printFilteredFindings(cmd *cobra.Command, s *session, o *outFlags, f *riskFilters, fs []assess.Finding) error {
+	if !a.json && a.freshness != nil {
+		for _, g := range a.freshness.Gaps {
+			fmt.Fprintf(a.out(), "不可比较　%s　%s　%s　%s　%s\n", g.Batch, g.Subject, g.Lane, g.Rule, gapText(g.Reason))
+		}
+	}
+	err := a.emitFindings(o, fs, f.detail || len(f.rules) > 0 && !cmd.Flags().Changed("detail"), s.dataNote())
+	if f.resolved {
+		return a.followUp(cmd, s, err, append([]string{"risk", "--triage", "--resolved"}, cmd.Flags().Args()...)...)
+	}
+	return a.followUp(cmd, s, err)
 }
 
 func (a *app) emitFindings(o *outFlags, fs []assess.Finding, detail bool, note string) error {

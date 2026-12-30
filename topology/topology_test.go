@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -230,5 +231,36 @@ func TestWindowIncludesEverySample(t *testing.T) {
 	}
 	if _, ok := base.Add(time.Time{}, 0); ok {
 		t.Fatal("missing sample was admitted")
+	}
+}
+
+func TestRoleRequiresUnambiguousObservedAccessIntent(t *testing.T) {
+	t.Parallel()
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, time.Unix(1, 0))
+	d.Config = &swtele.DeviceConfig{At: d.Observed, TimeBasis: "observed", Source: "snapshot", Ports: map[string]*swtele.PortConfig{
+		"GigabitEthernet1/0/1": {Mode: swtele.ModeAccess},
+		"GigabitEthernet1/0/2": {Mode: swtele.ModeAccess},
+		"GE1/0/2":              {Mode: swtele.ModeTrunk},
+		"GigabitEthernet1/0/3": {Edge: swtele.Some(true)},
+	}}
+	d.Collect(swtele.DimConfig, d.Observed)
+	d.Observe(swtele.DimConfig, evidence.StatusComplete)
+	i := d.Interfaces.Ensure("GE1/0/3")
+	i.Oper = swtele.StateDown
+	graph := func() *topology.Graph {
+		return topology.Build(ledger.New("test", d.Observed, []*swtele.Device{d}))
+	}
+	g := graph()
+	if g.Role(d, "GE1/0/1") != topology.RoleEdge || g.Role(d, "GE1/0/2") != topology.RoleUnknown || g.Role(d, "GE1/0/3") != topology.RoleUnused {
+		t.Fatal("unexpected role for observed, ambiguous or down port")
+	}
+	d.Config.TimeBasis = "file_mtime"
+	if graph().Role(d, "GE1/0/1") != topology.RoleUnknown {
+		t.Fatal("file time alone established an access port")
+	}
+	d.Config.TimeBasis = "observed"
+	d.Observe(swtele.DimConfig, evidence.StatusPartial)
+	if graph().Role(d, "GE1/0/1") != topology.RoleUnknown {
+		t.Fatal("partial configuration established an access port")
 	}
 }

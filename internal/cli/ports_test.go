@@ -69,7 +69,13 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 		if n == 2 {
 			sample = observed
 		}
-		batch, err := s.Save(t.Context(), observed, "", []*swtele.Device{portDevice(observed, sample, n == 2)}, nil)
+		d := portDevice(observed, sample, n == 2)
+		d.Config.Ports["GE1/0/1"] = &swtele.PortConfig{Shutdown: swtele.Some(true)}
+		d.Config.At = sample.Add(-time.Hour)
+		d.Config.Source, d.Config.TimeBasis = "snapshot", "observed"
+		d.Observe(swtele.DimConfig, evidence.StatusComplete)
+		d.Collect(swtele.DimConfig, d.Config.At)
+		batch, err := s.Save(t.Context(), observed, "", []*swtele.Device{d}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -174,10 +180,19 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 	}
 	var capRows []capacity.Summary
 	if err := readResult(&capRows, "capacity", "--json"); err != nil || len(capRows) != 1 ||
-		capRows[0].Disabled != 1 || len(capRows[0].Idle) != 0 || len(capRows[0].Hot) != 1 || capRows[0].Hot[0].Percent != 90 {
+		capRows[0].Disabled != 0 || capRows[0].Down != 1 || capRows[0].Spare != 0 || len(capRows[0].Idle) != 0 || len(capRows[0].Hot) != 1 || capRows[0].Hot[0].Percent != 90 {
 		t.Fatalf("capacity = %+v, %v", capRows, err)
 	}
 	var risk []struct{ Detail string }
+	if err := readResult(&risk, "risk", "--rule", "capacity.utilization", "--json"); err != nil || len(risk) != 1 || !strings.Contains(risk[0].Detail, "90.0%") {
+		t.Fatalf("active load hidden by configured shutdown: %+v, %v", risk, err)
+	}
+	if err := readResult(&risk, "risk", "--rule", "config.admin_state", "--json"); err != nil || len(risk) != 0 {
+		t.Fatalf("stale configuration caused an admin alert: %+v, %v", risk, err)
+	}
+	if body := run("port", "--drift", "--format", "csv"); strings.Contains(body, "GE1/0/") {
+		t.Fatalf("stale configuration caused port drift: %s", body)
+	}
 	if err := readResult(&risk, "risk", "--rule", "counters.error_growth", "--json"); err != nil ||
 		len(risk) != 1 || !strings.Contains(risk[0].Detail, "CRC +17") {
 		t.Fatalf("risk = %+v, %v", risk, err)
@@ -201,6 +216,9 @@ func TestPortReportsUseTheSameSamples(t *testing.T) {
 	}
 	if p := trend("GE1/0/3", "crc"); len(p) != 2 || !p[1].Reset || p[1].Delta.OK {
 		t.Fatalf("counter reset = %+v", p)
+	}
+	if p := trend("GE1/0/1", "util"); len(p) != 2 || p[1].Value.String() != "90" {
+		t.Fatalf("inherited shutdown hid usage in trend: %+v", p)
 	}
 	if p := trend("GE1/0/3", "util"); len(p) != 2 || p[1].Value.String() != "0" || len(trend("GE1/0/2", "util")) != 0 {
 		t.Fatalf("zero and missing rates = %+v", p)
@@ -272,7 +290,7 @@ func TestPortDetailsScopeEndpointAddresses(t *testing.T) {
 		}
 	}
 	summary := run("device", "sw1")
-	for _, want := range []string{"配置备份于 2026", "物理口 4（up 1，down 0，管理关闭 1，其他 2）"} {
+	for _, want := range []string{"配置备份于 2026", "物理口 4（up 1，down 1，管理关闭 0，其他 2）"} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("missing %s: %s", want, summary)
 		}

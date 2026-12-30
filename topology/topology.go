@@ -83,12 +83,13 @@ const (
 
 // Graph is the topology of one ledger.
 type Graph struct {
-	ledger     *ledger.Ledger
-	components map[*swtele.Device]int
-	Links      []Link
-	roles      map[portKey]Role
-	byDev      map[*swtele.Device][]int // indexes into Links, either end
-	byPort     map[portKey][]int        // physical and aggregate observations
+	ledger          *ledger.Ledger
+	components      map[*swtele.Device]int
+	Links           []Link
+	roles           map[portKey]Role
+	configuredEdges map[portKey]bool
+	byDev           map[*swtele.Device][]int // indexes into Links, either end
+	byPort          map[portKey][]int        // physical and aggregate observations
 }
 
 type portKey struct {
@@ -112,11 +113,13 @@ func Build(l *ledger.Ledger) *Graph {
 		reports += len(d.Neighbors)
 	}
 	g.Links = slices.Grow(g.Links, reports)
+	ports := make(remotePorts)
 	for _, d := range devices {
-		g.addNeighbors(l, d, observations)
+		g.addNeighbors(ports, d, observations)
 	}
 	for _, d := range devices {
 		markStack(g, d)
+		g.indexConfiguredEdges(d)
 	}
 	g.pair(observations)
 	slices.SortFunc(g.Links, func(a, b Link) int {
@@ -160,9 +163,13 @@ func (g *Graph) MarkUnobserved(known func(swtele.Neighbor) bool) {
 	}
 }
 
-// remotePort resolves a port ID advertised as a MAC address (Comware
-// management ports, some servers) to the remote interface owning it.
-func remotePort(remote *swtele.Device, port string) string {
+// remotePorts lives only for one graph build. A nil entry records a first
+// lookup, so a single MAC-form advertisement needs no per-device index.
+type remotePorts map[*swtele.Device]map[swtele.MAC]string
+
+// resolve returns the interface owning a MAC-form port ID. Unknown or
+// shared MACs retain the original spelling from the advertisement.
+func (ports remotePorts) resolve(remote *swtele.Device, port string) string {
 	mac, err := swtele.ParseMAC(port)
 	if err != nil {
 		return port
@@ -170,25 +177,48 @@ func remotePort(remote *swtele.Device, port string) string {
 	if mac.IsZero() {
 		return ""
 	}
-	var name string
-	for _, i := range remote.Interfaces.All() {
-		if i.MAC == mac && (i.Kind == swtele.KindPhysical || i.Kind == swtele.KindMgmt) {
-			if name != "" {
-				return port // more than one interface owns this port ID
+	index, seen := ports[remote]
+	if !seen {
+		ports[remote] = nil
+		var name string
+		for _, i := range remote.Interfaces.All() {
+			if i.MAC == mac && portOwner(i) {
+				if name != "" {
+					return port
+				}
+				name = i.Name
 			}
-			name = i.Name
 		}
+		return cmp.Or(name, port)
 	}
-	return cmp.Or(name, port)
+	if index == nil {
+		index = make(map[swtele.MAC]string)
+		for _, i := range remote.Interfaces.All() {
+			if !portOwner(i) || i.MAC.IsZero() {
+				continue
+			}
+			if _, exists := index[i.MAC]; exists {
+				index[i.MAC] = "" // Ambiguous even if a third port claims the same MAC.
+			} else if i.Name != "" {
+				index[i.MAC] = i.Name
+			}
+		}
+		ports[remote] = index
+	}
+	return cmp.Or(index[mac], port)
+}
+
+func portOwner(i *swtele.Interface) bool {
+	return i.Kind == swtele.KindPhysical || i.Kind == swtele.KindMgmt
 }
 
 func (e End) key() portKey { return portKey{e.Device, swtele.InterfaceKey(e.Port)} }
 
 // remoteID distinguishes conflicting managed ports while collapsing aliases
 // and MAC-form port identifiers for the same physical interface.
-func remoteID(d *swtele.Device, n swtele.Neighbor) string {
+func (ports remotePorts) remoteID(d *swtele.Device, n swtele.Neighbor) string {
 	if d != nil {
-		return "dev:" + d.Identity.Mgmt.String() + "/" + swtele.InterfaceKey(remotePort(d, n.Port))
+		return "dev:" + d.Identity.Mgmt.String() + "/" + swtele.InterfaceKey(ports.resolve(d, n.Port))
 	}
 	if k := swtele.HostnameKey(n.System); k != "" {
 		return "name:" + k
@@ -267,7 +297,8 @@ func markStack(g *Graph, d *swtele.Device) {
 // says so, unused when down, and edge only with neighbor or port evidence.
 func (g *Graph) Role(d *swtele.Device, port string) Role {
 	d = g.ledger.ViewOf(d)
-	role := g.roles[portKey{d, swtele.InterfaceKey(port)}]
+	key := portKey{d, swtele.InterfaceKey(port)}
+	role := g.roles[key]
 	if role == RoleInfra || role == RoleStack {
 		return role
 	}
@@ -291,11 +322,11 @@ func (g *Graph) Role(d *swtele.Device, port string) Role {
 	if role == RoleEdge || d.Coverage.Status(swtele.DimNeighbors).Complete() {
 		return RoleEdge
 	}
-	if cfg := d.Config.Port(port); cfg != nil && (cfg.Edge.Or(false) || cfg.Mode == swtele.ModeAccess) {
+	if g.configuredEdges[key] {
 		return RoleEdge
 	}
 	for _, p := range d.L2.STP.Ports {
-		if p.Edge.Or(false) && swtele.InterfaceKey(p.Port) == swtele.InterfaceKey(port) {
+		if p.Edge.Or(false) && swtele.InterfaceKey(p.Port) == key.port {
 			return RoleEdge
 		}
 	}
@@ -366,9 +397,26 @@ func (g *Graph) Connected(a, b *swtele.Device) bool {
 	return a != nil && b != nil && (a == b || g.components[a] != 0 && g.components[a] == g.components[b])
 }
 
+// indexConfiguredEdges records only the fallback evidence. Keeping it apart
+// from neighbor roles avoids propagating a configured edge to aggregate members.
+func (g *Graph) indexConfiguredEdges(d *swtele.Device) {
+	if d.Coverage.Complete(swtele.DimNeighbors) || !d.Coverage.Complete(swtele.DimConfig) || !ledger.ObservedConfig(d) {
+		return
+	}
+	for key, cfg := range d.Config.PortIndex() {
+		if cfg == nil || !cfg.Edge.Or(false) && cfg.Mode != swtele.ModeAccess {
+			continue
+		}
+		if g.configuredEdges == nil {
+			g.configuredEdges = make(map[portKey]bool)
+		}
+		g.configuredEdges[portKey{d, key}] = true
+	}
+}
+
 // Only ports with multiple advertisements need their remote systems
 // compared; most ports on an access switch have a single neighbor.
-func (g *Graph) addNeighbors(l *ledger.Ledger, d *swtele.Device, observations map[[2]portKey]int) {
+func (g *Graph) addNeighbors(ports remotePorts, d *swtele.Device, observations map[[2]portKey]int) {
 	first := make(map[string]int, len(d.Neighbors))
 	var segments map[string]*segment
 	for i, n := range d.Neighbors {
@@ -386,20 +434,20 @@ func (g *Graph) addNeighbors(l *ledger.Ledger, d *swtele.Device, observations ma
 			s = &segment{}
 			segments[k] = s
 			earlier := d.Neighbors[j]
-			s.observe(earlier.Protocol, remoteID(l.Remote(earlier), earlier))
+			s.observe(earlier.Protocol, ports.remoteID(g.ledger.Remote(earlier), earlier))
 		}
-		s.observe(n.Protocol, remoteID(l.Remote(n), n))
+		s.observe(n.Protocol, ports.remoteID(g.ledger.Remote(n), n))
 	}
 	for _, n := range d.Neighbors {
-		r := l.Remote(n)
+		r := g.ledger.Remote(n)
 		shared := false
 		if segments != nil {
 			if s := segments[swtele.InterfaceKey(n.LocalPort)]; s != nil {
-				id := remoteID(r, n)
+				id := ports.remoteID(r, n)
 				shared = s.manyLLDP || !strings.EqualFold(n.Protocol, "lldp") && (s.manyCDP || s.lldp != "" && s.lldp != id)
 			}
 		}
-		g.add(d, n, r, shared, observations)
+		g.add(d, n, r, shared, observations, ports)
 	}
 }
 
@@ -497,7 +545,7 @@ func (g *Graph) mark(d *swtele.Device, port string, r Role) {
 }
 
 // add records the link one advertisement of d describes.
-func (g *Graph) add(d *swtele.Device, n swtele.Neighbor, remote *swtele.Device, shared bool, observations map[[2]portKey]int) {
+func (g *Graph) add(d *swtele.Device, n swtele.Neighbor, remote *swtele.Device, shared bool, observations map[[2]portKey]int, ports remotePorts) {
 	local := End{Device: d, Port: n.LocalPort}
 	switch remote {
 	case nil:
@@ -510,7 +558,7 @@ func (g *Graph) add(d *swtele.Device, n swtele.Neighbor, remote *swtele.Device, 
 		g.mark(d, n.LocalPort, RoleStack)
 		return
 	}
-	far := End{Device: remote, Port: remotePort(remote, n.Port)}
+	far := End{Device: remote, Port: ports.resolve(remote, n.Port)}
 	g.mark(d, local.Port, RoleInfra)
 	g.mark(remote, far.Port, RoleInfra)
 	link := Link{A: local, B: far, State: OneWay, Neighbor: n}

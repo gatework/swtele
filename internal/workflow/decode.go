@@ -11,6 +11,8 @@ import (
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
 )
@@ -138,14 +140,22 @@ func (a *App) decodeCapture(ctx context.Context, c capture.Capture, cfg Configs,
 	if cfg != nil {
 		if err := a.overlayConfig(ctx, r.dev, cfg); err != nil {
 			status, code := evidence.StatusFailed, "config_unreadable"
-			if errors.Is(err, ErrUnsupported) {
+			switch {
+			case errors.Is(err, ErrUnsupported):
 				status, code = evidence.StatusUnsupported, "config_unsupported"
+			case failure.Primary(err) == failure.CodeDrifted:
+				code = "config_identity_mismatch"
+			case failure.Primary(err) == failure.CodeIncomplete:
+				code = "config_missing"
 			}
+			r.dev.Config = nil
 			r.dev.Observe(swtele.DimConfig, status, evidence.Issue{Code: code})
 			r.partial = true
+		} else {
+			r.partial = !r.dev.Coverage.Complete(swtele.DimConfig)
 		}
 	}
-	if !r.partial && parent != nil && r.dev.SameObservation(parent.Identity) {
+	if cfg == nil && parent != nil && r.dev.SameObservation(parent.Identity) {
 		if r.dev.Config == nil && parent.Config != nil {
 			inheritConfig(r.dev, parent)
 		}
@@ -162,19 +172,31 @@ func (a *App) decodeCapture(ctx context.Context, c capture.Capture, cfg Configs,
 }
 
 func (a *App) overlayConfig(ctx context.Context, d *swtele.Device, cfg Configs) error {
-	host := d.Identity.Mgmt
-	text, at, ok, err := cfg.Config(ctx, host)
-	if err != nil || !ok {
+	b, basis, err := cfg.ConfigFor(ctx, d.Identity)
+	if err != nil {
 		return err
 	}
-	if err := a.Decoder.Overlay(ctx, d, text, at); err != nil || d.Config == nil {
+	if b.Device != swtele.ObservationKey(d.Identity) {
+		return failure.New(failure.CodeDrifted, "configuration")
+	}
+	if b.Text == "" || (b.Source != ledger.ConfigSourceSnapshot && b.Source != ledger.ConfigSourceExternal) {
+		return failure.New(failure.CodeIncomplete, "configuration")
+	}
+	if err := a.Decoder.Overlay(ctx, d, b.Text, b.At); err != nil {
 		return err
 	}
-	if source, ok := cfg.(interface{ TimeBasis(host netip.Addr) string }); ok {
-		d.Config.TimeBasis = source.TimeBasis(host)
+	if d.Config == nil || !d.Config.At.Equal(b.At) {
+		return failure.New(failure.CodeProtocol, "configuration")
 	}
-	if d.Config.TimeBasis != "file_mtime" {
-		d.Collect(swtele.DimConfig, at)
+	d.Config.Source = b.Source
+	switch basis {
+	case "observed", "observation":
+		d.Config.TimeBasis = "observed"
+		d.Collect(swtele.DimConfig, b.At)
+	case "file_mtime", "batch_generated":
+		d.Config.TimeBasis = basis
+	default:
+		d.Config.TimeBasis = "unknown"
 	}
 	return nil
 }

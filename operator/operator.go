@@ -45,13 +45,17 @@ type invocationKey struct{}
 
 func operations(s scope) []op.Operation {
 	root := domain.OperatorCommands()
-	// Local recovery accepts an operator-supplied file. Keep these commands
-	// out of linked catalogs, including the automatic operator_cli fallback.
-	if recovery, _, err := root.Find([]string{"evidence"}); err == nil && recovery != root {
-		root.RemoveCommand(recovery)
+	// Local-only commands must also stay out of the automatic operator_cli
+	// fallback. In particular no linked client can mutate maintenance windows.
+	for _, name := range []string{"evidence", "doctor", "silence"} {
+		if local, _, err := root.Find([]string{name}); err == nil && local != root {
+			root.RemoveCommand(local)
+		}
 	}
-	if cmd, _, err := root.Find([]string{"patrol"}); err == nil && cmd != root {
-		root.RemoveCommand(cmd)
+	for _, name := range []string{"patrol", "review"} {
+		if cmd, _, err := root.Find([]string{name}); err == nil && cmd != root {
+			root.RemoveCommand(cmd)
+		}
 	}
 	items := op.Catalog(root, func(ctx context.Context, args []string, out, errOut io.Writer) int {
 		call, ok := ctx.Value(invocationKey{}).(*invocation)
@@ -61,9 +65,27 @@ func operations(s scope) []op.Operation {
 		return call.run(ctx, args, out, errOut)
 	}, routes(root, s.bound))
 	for i := range items {
+		// Keep the native route for CommandLine while publishing a task name.
+		if items[i].ID == "swtele.duty" {
+			items[i].ID = "swtele.triage"
+		}
 		declareResult(&items[i])
 		configure(s, &items[i])
-		items[i] = items[i].WithResultVersions(domain.ResultVersions(items[i].ID)...)
+		switch items[i].ID {
+		case "swtele.situation", "swtele.telemetry.catalog", "swtele.telemetry.coverage", "swtele.telemetry.summary":
+			bindTelemetry(&items[i])
+		case "swtele.triage", "swtele.diagnose":
+			bindInspection(&items[i])
+		case "swtele.intent", "swtele.drift", "swtele.measurement", "swtele.dependencies", "swtele.impact", "swtele.redundancy":
+			bindAtomic(&items[i])
+		}
+		bindDeviceRead(&items[i])
+		versions := domain.ResultVersions(items[i].ID)
+		switch items[i].ID {
+		case "swtele.device", "swtele.device.live", "swtele.device.collect":
+			versions = []int{2}
+		}
+		items[i] = items[i].WithResultVersions(versions...)
 	}
 	extra := append(replay.Operations(items, "swtele", s.environment, s.bound), modelOperation(s))
 	for _, item := range extra {
@@ -73,9 +95,14 @@ func operations(s scope) []op.Operation {
 	if s.bound {
 		bound = cmp.Or(s.environment, "default")
 	}
-	items = patrol.Bind(items, "swtele", ReadPatrol, bound)
+	items = patrol.BindWithReview(items, "swtele", ReadPatrol, bound)
 	if s.bound {
 		return managedAccess(items)
+	}
+	for i := range items {
+		if items[i].ID == "swtele.device.detail" {
+			items[i] = managedAccess(items[i : i+1])[0]
+		}
 	}
 	return items
 }

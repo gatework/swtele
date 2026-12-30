@@ -28,6 +28,23 @@ func CounterDelta(previous, current Opt[uint64], elapsed time.Duration) CounterC
 	}
 }
 
+// ClearAge returns the elapsed time since a device reported a clear.
+// Never cleared, absent and contradictory observations have no age.
+func (c Counters) ClearAge() Opt[time.Duration] {
+	if c.NeverCleared || c.SinceClear.Or(-1) < 0 {
+		return Opt[time.Duration]{}
+	}
+	return c.SinceClear
+}
+
+// ClearedDuring reports an explicit counter clear after the previous sample.
+// A device can accumulate more errors than the old total after a clear, so a
+// numeric decrease alone cannot detect every reset.
+func (c Counters) ClearedDuring(elapsed time.Duration) bool {
+	age, ok := c.ClearAge().Get()
+	return ok && age < elapsed
+}
+
 // InboundErrors returns the larger reported inbound error counter. CRC
 // and input errors may count the same packets.
 func (c Counters) InboundErrors() Opt[uint64] {
@@ -40,6 +57,9 @@ func (c Counters) InboundErrors() Opt[uint64] {
 // InboundGrowth returns the larger measured increase in CRC or input errors.
 // The counters can overlap, so their increases are compared individually.
 func (c Counters) InboundGrowth(previous Counters, elapsed time.Duration) Opt[uint64] {
+	if c.ClearedDuring(elapsed) {
+		return Opt[uint64]{}
+	}
 	crc := CounterDelta(previous.CRC, c.CRC, elapsed).Delta
 	input := CounterDelta(previous.In.Errors, c.In.Errors, elapsed).Delta
 	if input.OK && (!crc.OK || input.V > crc.V) {
@@ -75,8 +95,10 @@ func (l Load) Peak() Opt[float64] {
 }
 
 // Utilization returns each observed rate as a percentage of the up port's speed.
-func (i *Interface) Utilization(config *PortConfig) Load {
-	if !i.Up() || i.Disabled(config) || i.Speed.Or(0) == 0 {
+// The configuration argument is retained for callers using the original API.
+// Configured shutdown cannot invalidate an observed rate on an active link.
+func (i *Interface) Utilization(_ *PortConfig) Load {
+	if !i.Up() || i.Admin == StateDown || i.Speed.Or(0) == 0 {
 		return Load{}
 	}
 	percent := func(rate Opt[float64]) Opt[float64] {
@@ -92,15 +114,18 @@ func (i *Interface) Utilization(config *PortConfig) Load {
 	return Load{In: percent(i.Rates.InBps), Out: percent(i.Rates.OutBps)}
 }
 
-// Disabled reports an administratively down or configured shutdown port.
-func (i *Interface) Disabled(config *PortConfig) bool {
-	return i.Admin == StateDown || config != nil && config.Shutdown.Or(false)
-}
+// Disabled reports an observed administrative shutdown. The configuration
+// argument is retained for compatibility. SparePort also checks reservations.
+func (i *Interface) Disabled(_ *PortConfig) bool { return i.Admin == StateDown }
 
 // SparePort reports an enabled, down physical port with no known fault or
 // aggregation membership. A spare can have unknown or short downtime.
 func (d *Device) SparePort(i *Interface, config *PortConfig) bool {
-	if i.Kind != KindPhysical || i.Oper != StateDown || i.Admin != StateUp || i.Disabled(config) || i.Aggregate != "" || config != nil && config.Aggregate != "" {
+	if i.Kind != KindPhysical || i.Oper != StateDown || i.Admin != StateUp || i.Aggregate != "" || config != nil && (config.Shutdown.Or(false) || config.Aggregate != "") {
+		return false
+	}
+	if len(i.Addresses) > 0 || i.Switching != nil && reservedMode(i.Switching.Mode) ||
+		config != nil && (len(config.Addresses) > 0 || config.VPC != "" || reservedMode(config.Mode)) {
 		return false
 	}
 	// A failed or incomplete exclusion check can hide a reservation or fault.
@@ -116,6 +141,9 @@ func (d *Device) SparePort(i *Interface, config *PortConfig) bool {
 		// An empty cage, a disconnected link or an unspecified cause can still be spare.
 	}
 	key := i.Key()
+	if d.AccessSessions[key] != (AccessSummary{}) || d.stackPort(key) {
+		return false
+	}
 	for _, group := range d.Aggregates {
 		if slices.ContainsFunc(group.Members, func(m AggMember) bool { return InterfaceKey(m.Port) == key }) {
 			return false
@@ -134,6 +162,58 @@ func (d *Device) SparePort(i *Interface, config *PortConfig) bool {
 		}
 	}
 	return true
+}
+
+func reservedMode(mode PortMode) bool {
+	return mode == ModeTrunk || mode == ModeHybrid || mode == ModeRouted
+}
+
+func (d *Device) stackPort(key string) bool {
+	if d.Config != nil && slices.ContainsFunc(d.Config.MADBFD, func(p string) bool { return InterfaceKey(p) == key }) {
+		return true
+	}
+	if d.Stack == nil {
+		return false
+	}
+	if slices.ContainsFunc(d.Stack.Links, func(l StackLink) bool { return InterfaceKey(l.Interface) == key }) {
+		return true
+	}
+	mad := d.Stack.MAD
+	return mad != nil && (InterfaceKey(mad.Interface) == key ||
+		slices.ContainsFunc(mad.Members, func(m MADMember) bool { return InterfaceKey(m.Port) == key }))
+}
+
+// IdleGaps lists observations to verify before reviewing a spare candidate.
+// Even complete local telemetry cannot prove that an owner has released a port.
+func (d *Device) IdleGaps(i *Interface, coverage evidence.Coverage, skew time.Duration) []string {
+	var gaps []string
+	var first, last time.Time
+	for _, dim := range [...]evidence.Dimension{DimInterfaces, DimFlap, DimNeighbors, DimMAC, DimAggregates, DimSTP, DimConfig} {
+		at := d.CollectedAt(dim)
+		if !coverage.Complete(dim) || at.IsZero() || dim == DimConfig && (d.Config == nil || d.Config.TimeBasis != "observed") {
+			gaps = append(gaps, string(dim))
+			continue
+		}
+		if first.IsZero() || at.Before(first) {
+			first = at
+		}
+		if at.After(last) {
+			last = at
+		}
+	}
+	if skew > 0 && last.Sub(first) > skew {
+		gaps = append(gaps, "sample_window")
+	}
+	if i.Flap.Never && (!d.System.Uptime.OK || !coverage.Complete(DimVersion) || d.CollectedAt(DimVersion).IsZero()) {
+		gaps = append(gaps, "uptime")
+	}
+	if i.Switching == nil || i.Switching.Mode == ModeUnknown {
+		gaps = append(gaps, "port_mode")
+	}
+	if i.Desc != "" {
+		gaps = append(gaps, "description")
+	}
+	return gaps
 }
 
 // DownFor reports the observed downtime of an enabled, down port.

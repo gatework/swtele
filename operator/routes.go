@@ -34,6 +34,22 @@ func routes(root *cobra.Command, bound bool) []op.Route {
 		{Path: "trend", Flags: "metric port batches sustained resolution from to"},
 	}
 	items := serviceRoutes(bound)
+	// These read-only workflows deliberately have no .live or .collect routes.
+	items = append(items,
+		op.Route{Path: "device", Action: "detail", Effect: "read", Operands: "target", Flags: "batch"},
+		op.Route{Path: "intent", Effect: "read", Flags: "target port batch compare device-key", Required: "port"},
+		op.Route{Path: "drift", Effect: "read", Flags: "target port batch device-key", Required: "port"},
+		op.Route{Path: "measurement", Effect: "read", Flags: "target port metric batch compare device-key", Required: "metric"},
+		op.Route{Path: "dependencies", Effect: "read", Flags: "target port depth direction batch device-key limit"},
+		op.Route{Path: "impact", Effect: "read", Flags: "target port depth batch device-key limit maintenance vlan compare detail"},
+		op.Route{Path: "redundancy", Effect: "read", Flags: "target port batch device-key limit"},
+		op.Route{Path: "situation", Effect: "read", Flags: "batch compare site-key section limit cursor"},
+		op.Route{Path: "telemetry.catalog", Effect: "read"},
+		op.Route{Path: "telemetry.coverage", Effect: "read", Flags: "batch dimension site-key device-key role limit cursor"},
+		op.Route{Path: "telemetry.summary", Effect: "read", Required: "metric", Flags: "batch compare metric port site-key role limit cursor"},
+		op.Route{Path: "duty", Effect: "read", Flags: "priority port rule category detail changes decisions silenced include-silenced severity exclude-rule batch limit cursor"},
+		op.Route{Path: "diagnose", Effect: "read", Operands: "target", Flags: "device port to symptom site scope vrf vlan compare batch limit"},
+	)
 	for _, read := range reads {
 		cmd, _, _ := root.Find(strings.Split(read.Path, "."))
 		read.Effect = "read"

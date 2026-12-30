@@ -33,23 +33,7 @@ type findingID struct {
 // Keep measurements and display names out of the identity. Sub-objects of
 // the same port (lanes, directions) can appear or clear independently.
 func findingKey(f assess.Finding) findingID {
-	subject := assess.NewSubject("device", findingField(f, "mgmt"))
-	for _, p := range f.Subject.Parts()[1:] {
-		if p.Kind == "interface" {
-			p.Key = swtele.InterfaceKey(p.Key)
-		}
-		subject = subject.Child(p.Kind, p.Key)
-	}
-	for _, key := range []string{"lane", "direction", "component", "vrf", "family", "process", "router_id", "peer_mgmt", "peer_port"} {
-		if value := findingField(f, key); value != "" {
-			if key == "peer_port" {
-				value = swtele.InterfaceKey(value)
-			}
-			subject = subject.Child(key, value)
-		}
-	}
-	path, _ := subject.MarshalText()
-	return findingID{rule: f.Rule, object: string(path)}
+	return findingID{rule: f.Rule, object: workflow.FindingObject(f)}
 }
 
 type deviceRules struct {
@@ -78,6 +62,8 @@ type findingGap struct {
 }
 
 type assessmentSide struct {
+	view     *workflow.View
+	index    *workflow.MeasurementIndex
 	batch    string
 	round    ledger.Round
 	devices  map[string]deviceRules
@@ -91,7 +77,7 @@ func assessmentOf(v *workflow.View, results []workflow.DeviceAssessment) assessm
 			m.Devices = append(m.Devices, d.Identity.Mgmt.String())
 		}
 	}
-	side := assessmentSide{batch: v.Ledger.Batch, round: m.Round(), devices: map[string]deviceRules{}, findings: map[findingID]bool{}}
+	side := assessmentSide{view: v, index: v.Measurements(), batch: v.Ledger.Batch, round: m.Round(), devices: map[string]deviceRules{}, findings: map[findingID]bool{}}
 	for _, d := range results {
 		ran := map[assess.RuleID]bool{}
 		for _, r := range d.Assessment.Rules {
@@ -162,7 +148,11 @@ func (s assessmentSide) coverageGap(d *swtele.Device, f assess.Finding, requires
 }
 
 // changedFindings tests both sides before accepting a transition or attributing a gap.
-func changedFindings(source []workflow.DeviceAssessment, left, right assessmentSide, keep func(assess.Finding) bool, requires map[assess.RuleID][]evidence.Dimension) ([]assess.Finding, []findingGap) {
+func changedFindings(source []workflow.DeviceAssessment, left, right assessmentSide, keep func(assess.Finding) bool, requires map[assess.RuleID][]evidence.Dimension, resolved bool) ([]assess.Finding, []findingGap) {
+	before, after := right, left
+	if resolved {
+		before, after = left, right
+	}
 	var out []assess.Finding
 	var gaps []findingGap
 	for _, d := range source {
@@ -170,15 +160,26 @@ func changedFindings(source []workflow.DeviceAssessment, left, right assessmentS
 			if !keep(f) {
 				continue
 			}
-			batch, reason := left.batch, left.gap(d, f, requires[f.Rule])
+			dims := check.ComparisonDimensions(f, requires[f.Rule])
+			if strings.HasPrefix(string(f.Rule), "lifecycle.") {
+				dims = []evidence.Dimension{swtele.DimVersion}
+			}
+			batch, reason := left.batch, left.gap(d, f, dims)
 			if reason == "" {
-				batch, reason = right.batch, right.gap(d, f, requires[f.Rule])
+				batch, reason = right.batch, right.gap(d, f, dims)
+			}
+			var proof riskProof
+			if reason == "" {
+				proof, batch, reason = verifyRiskTransition(before, after, f, dims)
 			}
 			if reason != "" {
 				gaps = append(gaps, findingGap{batch, d.Device.Identity.Mgmt.String(), f.Rule, f.Subject.String(), findingField(f, "lane"), reason})
 				continue
 			}
 			if !right.findings[findingKey(f)] {
+				if resolved {
+					f = proof.resolved(f, before.batch, after.batch)
+				}
 				out = append(out, f)
 			}
 		}

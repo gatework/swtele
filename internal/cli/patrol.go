@@ -63,9 +63,11 @@ func matchesReceipt(r bootstrap.PatrolRound, round patrol.Round) bool {
 
 type patrolSide struct {
 	assessmentSide
-	policy   string
-	findings map[findingID]assess.Finding
-	gaps     []string
+	policy        string
+	previous      string
+	previousRound ledger.Round
+	findings      map[findingID]assess.Finding
+	gaps          []string
 }
 
 func frozenSide(r bootstrap.PatrolRound) patrolSide {
@@ -75,9 +77,14 @@ func frozenSide(r bootstrap.PatrolRound) patrolSide {
 		return s
 	}
 	v := r.View
+	if base := v.ComparisonBase(); base != nil {
+		s.previous = base.Ledger.Batch
+		s.previousRound = base.Manifest.Round()
+	}
 	if len(r.Risks) == 0 {
 		s.gaps = append(s.gaps, "assessment_unavailable")
 	}
+	bind := v.AssessmentBinder(nil)
 	var results []workflow.DeviceAssessment
 	for _, row := range r.Risks {
 		if row.Scope != "observed" {
@@ -99,15 +106,10 @@ func frozenSide(r bootstrap.PatrolRound) patrolSide {
 		if s.policy != row.Policy || row.PolicySource != "publication" {
 			s.policy = ""
 		}
-		target := &check.Target{Ledger: v.Ledger, Device: d, Graph: v.Graph, MaxSkew: v.Manifest.ObservationSkew}
-		if v.Prev != nil {
-			prev := v.Prev.ByMgmt(addr)
-			if prev.SameObservation(d.Identity) {
-				target.Prev = prev
-			}
-		}
 		s.validate(row.Mgmt, &row.Assessment)
-		results = append(results, workflow.DeviceAssessment{Target: target, Assessment: row.Assessment})
+		result := bind(d)
+		result.Assessment = row.Assessment
+		results = append(results, result)
 	}
 	s.assessmentSide = assessmentOf(v, results)
 	if len(results) != len(v.Manifest.Devices) {
@@ -117,11 +119,6 @@ func frozenSide(r bootstrap.PatrolRound) patrolSide {
 }
 
 func (s *patrolSide) validate(host string, result *assess.Assessment) {
-	for _, rule := range result.Rules {
-		if rule.State == assess.RuleFailed {
-			s.gaps = append(s.gaps, "assessment_failed")
-		}
-	}
 	valid := make([]assess.Finding, 0, len(result.Findings))
 	for _, f := range result.Findings {
 		if len(f.Subject.Parts()) == 0 || findingField(f, "mgmt") != host {
@@ -142,32 +139,21 @@ func (s *patrolSide) validate(host string, result *assess.Assessment) {
 }
 
 func patrolReport(ctx context.Context, q patrol.Query, before, after bootstrap.PatrolRound) (patrol.Report, error) {
+	return comparePatrol(ctx, q, before, after, frozenSide(before), frozenSide(after), nil)
+}
+
+func comparePatrol(ctx context.Context, q patrol.Query, before, after bootstrap.PatrolRound, a, b patrolSide, changes map[findingID]string) (patrol.Report, error) {
 	p := patrol.Report{Before: before.ID, After: after.ID, Source: "swtele_ledger", ObservedAt: after.At.UTC()}
 	if after.ID == "" {
 		p.Gaps = append(p.Gaps, "ledger_unavailable")
 		return p, nil
 	}
-	b := frozenSide(after)
 	p.Gaps = append(p.Gaps, b.gaps...)
 	p.Checked = len(b.devices)
 	if p.Checked == 0 {
 		return p, nil
 	}
-	var a patrolSide
-	if q.Before != "" {
-		a = frozenSide(before)
-		p.Gaps = append(p.Gaps, a.gaps...)
-		switch {
-		case before.ID == "" || after.ID <= before.ID || !after.At.After(before.At):
-			p.Gaps = append(p.Gaps, "not_newer")
-		case a.policy == "" || a.policy != b.policy:
-			p.Gaps = append(p.Gaps, "policy_changed")
-		case !maps.EqualFunc(a.devices, b.devices, func(x, y deviceRules) bool { return x.assessment.Device.SameObservation(y.assessment.Device.Identity) }):
-			p.Gaps = append(p.Gaps, "scope_changed")
-		default:
-			p.Comparable = true
-		}
-	}
+	comparePatrolScope(&p, q, before, after, a, b)
 	catalog, err := check.Catalog()
 	if err != nil {
 		return patrol.Report{}, err
@@ -175,6 +161,10 @@ func patrolReport(ctx context.Context, q patrol.Query, before, after bootstrap.P
 	metas := map[assess.RuleID]assess.Meta{}
 	for _, m := range catalog.Metas() {
 		metas[m.ID] = m
+	}
+	p.Coverage = b.coverage(&p)
+	if q.Before != "" {
+		a.coverage(&p)
 	}
 	ttl := nboot.DefaultRuntimeTTL
 	if q.Profile != nil {
@@ -195,6 +185,9 @@ func patrolReport(ctx context.Context, q patrol.Query, before, after bootstrap.P
 			return patrol.Report{}, err
 		}
 		item := projectRisk(&p, q, a, b, key, f, metas[f.Rule], ttl)
+		if changes != nil {
+			changes[key] = item.Change
+		}
 		switch item.Status {
 		case "pass":
 			item.Summary = "本轮复核通过，上轮发现" + item.Summary
@@ -203,7 +196,46 @@ func patrolReport(ctx context.Context, q patrol.Query, before, after bootstrap.P
 		}
 		p.Items = append(p.Items, item)
 	}
+	if q.Review {
+		correlatePorts(&p, b, keys)
+	}
 	return p, nil
+}
+
+func comparePatrolScope(p *patrol.Report, q patrol.Query, before, after bootstrap.PatrolRound, a, b patrolSide) {
+	if q.Before != "" {
+		p.Gaps = append(p.Gaps, a.gaps...)
+		switch {
+		case before.ID == "" || after.ID <= before.ID || !after.At.After(before.At):
+			p.Gaps = append(p.Gaps, "not_newer")
+		case a.policy == "" || a.policy != b.policy:
+			p.Gaps = append(p.Gaps, "policy_changed")
+		case !maps.EqualFunc(a.devices, b.devices, func(x, y deviceRules) bool { return x.assessment.Device.SameObservation(y.assessment.Device.Identity) }):
+			p.Gaps = append(p.Gaps, "scope_changed")
+		default:
+			p.Comparable = true
+		}
+	}
+}
+
+// The first published sample can establish an interface state but cannot
+// establish the earlier counter interval. Keep that gap on trend evidence
+// alone when no finding depends on it. The full patrol remains unchanged.
+func situationGaps(p patrol.Report, first bool) (gaps, trend []string) {
+	if !first || !p.Comparable || p.Coverage["missing_baseline"] > 0 || !slices.Contains(p.Gaps, "missing_baseline") {
+		return p.Gaps, nil
+	}
+	for _, item := range p.Items {
+		if counterRule(assess.RuleID(item.Rule)) {
+			return p.Gaps, nil
+		}
+	}
+	for _, gap := range p.Gaps {
+		if gap != "missing_baseline" {
+			gaps = append(gaps, gap)
+		}
+	}
+	return gaps, []string{"missing_baseline"}
 }
 
 func patrolFindings(a, b patrolSide) (map[findingID]assess.Finding, []findingID) {
@@ -242,6 +274,23 @@ func patrolSubject(item *patrol.Item, q patrol.Query, src workflow.DeviceAssessm
 	}
 }
 
+func patrolMetadata(item *patrol.Item, q patrol.Query, src workflow.DeviceAssessment, f assess.Finding, key findingID, m assess.Meta) {
+	patrolSubject(item, q, src, f)
+	item.Identity = swtele.ObservationKey(src.Device.Identity) + "|" + key.object
+	item.Layer = "runtime"
+	item.Verify = []string{"核对同一设备和端口的后续观测及对端状态", "复核受影响终端同一时段的业务结果"}
+	if m.Category == assess.CategoryConfiguration || slices.Equal(m.Requires, []evidence.Dimension{swtele.DimConfig}) {
+		item.Layer = "configuration"
+	}
+	for _, dim := range m.Requires {
+		d := patrolDimension(f, dim)
+		item.Dimensions = append(item.Dimensions, string(d))
+		if at := src.Device.CollectedAt(d); at.After(item.ObservedAt) {
+			item.ObservedAt = at
+		}
+	}
+}
+
 func projectRisk(p *patrol.Report, q patrol.Query, a, b patrolSide, key findingID, f assess.Finding, m assess.Meta, ttl time.Duration) patrol.Item {
 	item := patrol.Item{Rule: string(f.Rule), Severity: f.Severity.String(), Summary: cmp.Or(m.Title, "设备生命周期风险"), Change: "incomparable", Status: "unknown", Next: "swtele.risk.history"}
 	host := findingField(f, "mgmt")
@@ -252,7 +301,11 @@ func projectRisk(p *patrol.Report, q patrol.Query, a, b patrolSide, key findingI
 		src = a.devices[host].assessment
 	}
 
-	patrolSubject(&item, q, src, f)
+	m.Requires = check.ComparisonDimensions(f, m.Requires)
+	patrolMetadata(&item, q, src, f, key, m)
+	if f.Rule == "counters.error_growth" && present {
+		projectGrowth(&item, p, a, b, host, old, f)
+	}
 	if prior {
 		item.Evidence = append(item.Evidence, p.Before)
 	}
@@ -264,6 +317,7 @@ func projectRisk(p *patrol.Report, q patrol.Query, a, b patrolSide, key findingI
 		item.Status, item.Impact = "fail", 1
 	}
 	if reason != "" {
+		item.Gaps = append(item.Gaps, reason)
 		p.Gaps = append(p.Gaps, reason)
 		return item
 	}
@@ -272,9 +326,20 @@ func projectRisk(p *patrol.Report, q patrol.Query, a, b patrolSide, key findingI
 	}
 	switch reason := patrolGap(a, b, src, f, m.Requires); {
 	case reason != "":
+		if reason == "missing_sample" && f.Rule == "counters.error_growth" && b.devices[host].assessment.Growth(f).Reset {
+			reason = "counter_reset"
+			item.Summary += " · 计数器重置"
+		}
+		item.Gaps = append(item.Gaps, reason)
 		p.Gaps = append(p.Gaps, reason)
 	case !present:
 		item.Status, item.Change = "pass", "resolved"
+		item.ObservedAt = time.Time{}
+		for _, dim := range m.Requires {
+			if at := b.devices[host].assessment.Device.CollectedAt(patrolDimension(f, dim)); at.After(item.ObservedAt) {
+				item.ObservedAt = at
+			}
+		}
 		item.Evidence = append(item.Evidence, p.After)
 	case !prior:
 		item.Change = "new"
@@ -294,6 +359,9 @@ func patrolGap(a, b patrolSide, src workflow.DeviceAssessment, f assess.Finding,
 		return "missing_proof"
 	}
 	for _, s := range []patrolSide{a, b} {
+		if counterRule(f.Rule) && !s.counterInterval(src.Device) {
+			return "missing_baseline"
+		}
 		if reason := s.gap(src, f, requires); reason != "" {
 			return reason
 		}

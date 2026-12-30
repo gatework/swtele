@@ -9,6 +9,7 @@ package query
 import (
 	"cmp"
 	"slices"
+	"time"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/ledger"
@@ -44,6 +45,10 @@ type Context struct {
 	Ledger *ledger.Ledger
 	Graph  *topology.Graph
 	Prev   *ledger.Ledger
+	// Round restricts port comparisons to the observations in a publication.
+	// A live view can use its decoder coverage directly.
+	Round   *ledger.Round
+	MaxSkew time.Duration
 }
 
 func (c Context) prev(d *swtele.Device) *swtele.Device {

@@ -12,12 +12,59 @@ import (
 
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/set"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/adapter/sqlite"
+	"github.com/gatework/swtele/delta"
 	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/overlay"
 )
+
+func TestConfigPortDiffAndHistory(t *testing.T) {
+	l := newRiskLedger(t)
+	at := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	var batches []string
+	for i := range 3 {
+		d := counterSwitch(at.Add(time.Duration(i)*time.Hour), 1)
+		collected := at.Add(time.Duration(min(i, 1))*time.Hour - time.Minute)
+		d.Observe(swtele.DimConfig, evidence.StatusComplete)
+		d.Collect(swtele.DimConfig, collected)
+		d.Config = &swtele.DeviceConfig{At: collected, TimeBasis: "observation", Source: ledger.ConfigSourceExternal,
+			Ports: map[string]*swtele.PortConfig{"GE1/0/1": {
+				Mode: swtele.ModeTrunk, Desc: "private-note",
+				Allowed: new(set.New(set.Range[int]{Min: 10 + i, Max: 20 + i})),
+			}}}
+		if i == 2 {
+			d.Observe(swtele.DimNeighbors, evidence.StatusFailed)
+		}
+		batches = append(batches, l.save(t, d))
+	}
+	var diff delta.Comparison
+	l.run(t, ExitOK, &diff, "ledger", "diff", batches[0], batches[1], "--kind", "config_port")
+	if len(diff.Changes) != 1 || len(diff.Gaps) != 0 || diff.Changes[0].Added != "21" || diff.Changes[0].Removed != "10" {
+		t.Fatalf("live diff: %+v", diff)
+	}
+	var filled history.BackfillResult
+	l.run(t, ExitOK, &filled, "ledger", "backfill")
+	var changes []history.Change
+	l.run(t, ExitOK, &changes, "ledger", "changes", "--batch", batches[1], "--kind", "config_port")
+	if len(changes) != 1 || changes[0].Previous != batches[0] || changes[0].Change != diff.Changes[0] {
+		t.Fatalf("archived changes: %+v", changes)
+	}
+	l.run(t, ExitError, &diff, "ledger", "diff", batches[1], batches[2], "--kind", "config_port")
+	var gaps []history.ComparisonGap
+	l.run(t, ExitOK, &gaps, "ledger", "changes", "--batch", batches[2], "--kind", "config_port", "--gaps")
+	if len(diff.Changes) != 0 || len(diff.Gaps) != 1 || len(gaps) != 1 || gaps[0].Gap != diff.Gaps[0] || gaps[0].Gap.Reason != "config_time_not_advanced" {
+		t.Fatalf("live and archived gaps: %+v %+v", diff, gaps)
+	}
+	var stdout, stderr bytes.Buffer
+	args := []string{"ledger", "changes", "--batch", batches[1], "--kind", "config_port"}
+	code := Run(t.Context(), args, Env{Home: l.home, Stdout: &stdout, Stderr: &stderr})
+	if code != ExitOK || !strings.Contains(stdout.String(), "新增 21") || !strings.Contains(stdout.String(), "移除 10") || strings.Contains(stdout.String(), "private-note") {
+		t.Fatalf("archived table: exit=%d stdout=%s stderr=%s", code, &stdout, &stderr)
+	}
+}
 
 // Exercise the public command dispatcher across file-only, SQLite-indexed, and expired evidence.
 func TestHistoryArchiveCommands(t *testing.T) {

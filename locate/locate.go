@@ -247,14 +247,16 @@ func gatewaySubnet(d *swtele.Device, ip netip.Addr, vrf string) *swtele.Interfac
 
 // virtualMAC matches first-hop redundancy MACs (VRRP, HSRP v1/v2), which
 // every switch on the segment learns toward the active gateway.
-func virtualMAC(m swtele.MAC) bool {
+func virtualMAC(m swtele.MAC) bool { return virtualProtocol(m) != "" }
+
+func virtualProtocol(m swtele.MAC) string {
 	switch {
 	case m[0] == 0 && m[1] == 0 && m[2] == 0x5e && m[3] == 0 && (m[4] == 1 || m[4] == 2):
-		return true
+		return "vrrp"
 	case m[0] == 0 && m[1] == 0 && m[2] == 0x0c && (m[3] == 0x07 && m[4] == 0xac || m[3] == 0x9f && m[4]&0xf0 == 0xf0):
-		return true
+		return "hsrp"
 	}
-	return false
+	return ""
 }
 
 // Association identifies the source and sample of an external address binding.

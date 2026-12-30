@@ -124,7 +124,7 @@ func (t *Tracer) walkLinks(from *swtele.Device, fromPort string, to *swtele.Devi
 			if l.State != topology.Confirmed || nb == nil || seen[nb] {
 				continue
 			}
-			carriage := linkCarriage(l.A, l.B, vlan)
+			carriage := LinkCarriage(l.A, l.B, vlan)
 			if carriage == "blocked" || carriage == "unknown" && !allowUnchecked {
 				continue
 			}
@@ -149,51 +149,4 @@ func (t *Tracer) walkLinks(from *swtele.Device, fromPort string, to *swtele.Devi
 	}
 	hops[0].In, hops[len(hops)-1].Out = fromPort, toPort
 	return hops, true
-}
-
-// carries reports whether port of d forwards vlan, and whether that is
-// known. An aggregate member answers for its aggregate.
-func carries(d *swtele.Device, port string, vlan int) (ok, known bool) {
-	i := d.Interfaces.Get(port)
-	if i == nil {
-		return true, false
-	}
-	if i.Admin == swtele.StateDown || i.Oper != swtele.StateUnknown && !i.Up() {
-		return false, true
-	}
-	up := i.Up()
-	if i.Aggregate != "" {
-		_, selected, observed := memberStatus(d, i)
-		if observed && !selected {
-			return false, true
-		}
-		up = up && observed
-		agg := d.Interfaces.Get(i.Aggregate)
-		if agg == nil {
-			return true, false
-		}
-		if agg.Admin == swtele.StateDown || agg.Oper != swtele.StateUnknown && !agg.Up() {
-			return false, true
-		}
-		up = up && agg.Up()
-		if agg.Switching != nil {
-			i = agg
-		}
-	}
-	sw := i.Switching
-	if sw == nil || vlan == 0 {
-		return true, false
-	}
-	switch sw.Mode {
-	case swtele.ModeRouted:
-		return false, true
-	case swtele.ModeAccess:
-		p, known := sw.PVID.Get()
-		return !known || p == vlan, known && up
-	case swtele.ModeUnknown, swtele.ModeTrunk, swtele.ModeHybrid:
-	}
-	if sw.Allowed == nil {
-		return true, false
-	}
-	return sw.Allowed.Contains(vlan) || sw.PVID.Or(-1) == vlan, up
 }

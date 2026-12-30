@@ -18,14 +18,23 @@ import (
 
 // Main runs one swtele invocation.
 func Main(args []string) int {
+	return mainArgs(args, false)
+}
+
+// MainSuite runs the same read and collection commands behind netops swtele.
+func MainSuite(args []string) int {
+	return mainArgs(args, true)
+}
+
+func mainArgs(args []string, suite bool) int {
 	return ncli.RunAppProcessArgs("swtele", args, Commands, nil, func(ctx context.Context) int {
-		return run(ctx, args)
+		return run(ctx, args, suite)
 	})
 }
 
-func run(ctx context.Context, args []string) int {
+func run(ctx context.Context, args []string, suite bool) int {
 	home, _ := os.UserHomeDir()
-	env := cli.Env{Stdout: os.Stdout, Stderr: os.Stderr, Environ: nboot.Environ(os.Environ()), Home: home}
+	env := cli.Env{Suite: suite, Stdout: os.Stdout, Stderr: os.Stderr, Environ: nboot.Environ(os.Environ()), Home: home}
 	if foregroundCollection(args, env.Environ) {
 		// Resolve the worker count after Cobra and environment settings agree.
 		env.CollectionLimits = ncboot.LocalCollection

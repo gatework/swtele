@@ -1,9 +1,10 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +15,7 @@ import (
 	nstore "github.com/gatework/netops/v2/store"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/history"
 	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/metrics"
 )
@@ -23,15 +25,17 @@ var ErrNoMetrics = errors.New("store: batch has no current metrics snapshot")
 
 const metricsLimit = 64 << 20
 
-// MetricsWindow reads the last n snapshots ending at batch. Pin LATEST and
-// hold retention until every selected snapshot has been read or migrated.
+// MetricsWindow reads the last n snapshots ending at batch. Coverage reflects
+// what each round sampled, not every field carried by the device model.
+// Use Metrics or MetricsFor to inspect the original snapshot.
 func (s *Store) MetricsWindow(ctx context.Context, batch string, n int, hosts map[string]bool) ([]metrics.Snapshot, error) {
 	w, err := s.SelectedMetricsWindow(ctx, batch, n, ledger.Selection{Hosts: hosts})
 	return w.Snapshots, err
 }
 
-// SelectedMetricsWindow pins the end batch's addresses but evaluates selectors
-// against each sample's recorded identity. Keep excluded samples for deduplication.
+// SelectedMetricsWindow holds the publication lock across the window. It uses
+// each round's receipts, and retains excluded samples for deduplication before
+// applying selectors against the identity recorded at observation time.
 func (s *Store) SelectedMetricsWindow(ctx context.Context, batch string, n int, selection ledger.Selection) (metrics.Window, error) {
 	if n < 1 {
 		return metrics.Window{}, errors.New("store: batch count must be positive")
@@ -61,10 +65,14 @@ func (s *Store) SelectedMetricsWindow(ctx context.Context, batch string, n int, 
 		if err != nil {
 			return metrics.Window{}, err
 		}
+		if err := s.readReceipts(ctx, name, &mf); err != nil {
+			return metrics.Window{}, err
+		}
 		m, err := s.metricsForLocked(ctx, mf, selection.Hosts)
 		if err != nil {
 			return metrics.Window{}, err
 		}
+		m = history.ObservedMetrics(mf, m)
 		out.Snapshots = append(out.Snapshots, m)
 		if len(selection.Selectors) != 0 {
 			out.Excluded[name] = excludedSamples(mf, m, selection)
@@ -93,7 +101,7 @@ func (s *Store) Metrics(ctx context.Context, batch string) (metrics.Snapshot, er
 }
 
 func (s *Store) metricsLocked(ctx context.Context, mf ledger.Manifest) (metrics.Snapshot, error) {
-	m, err := s.readMetrics(ctx, mf)
+	m, err := s.readMetrics(ctx, mf, nil)
 	if !errors.Is(err, ErrNoMetrics) {
 		return m, err
 	}
@@ -107,7 +115,7 @@ func (s *Store) metricsLocked(ctx context.Context, mf ledger.Manifest) (metrics.
 	return m, s.writeMetrics(ctx, m)
 }
 
-func (s *Store) readMetrics(ctx context.Context, mf ledger.Manifest) (metrics.Snapshot, error) {
+func (s *Store) readMetrics(ctx context.Context, mf ledger.Manifest, hosts map[string]bool) (metrics.Snapshot, error) {
 	batch := mf.Batch
 	var m metrics.Snapshot
 	body, err := s.root.Read(ctx, s.batchDir+"/"+batch+"/metrics.json", metricsLimit)
@@ -136,12 +144,37 @@ func (s *Store) readMetrics(ctx context.Context, mf ledger.Manifest) (metrics.Sn
 	case header.Schema != metrics.Schema:
 		return m, fmt.Errorf("%w: metrics schema %d in %s", ledger.ErrRebuildRequired, header.Schema, batch)
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&m); err != nil {
-		return m, fmt.Errorf("store: decode metrics of %s: %w", batch, err)
+	opts := []jsonv2.Options{json.DefaultOptionsV1(), jsonv2.RejectUnknownMembers(true)}
+	if hosts != nil {
+		opts = append(opts, selectedPorts(ctx, hosts))
 	}
-	return m, validateMetrics(m, mf, true)
+	if err := jsonv2.Unmarshal(body, &m, opts...); err != nil {
+		return metrics.Snapshot{}, fmt.Errorf("store: decode metrics of %s: %w", batch, err)
+	}
+	if err := validateMetrics(m, mf, true); err != nil {
+		return metrics.Snapshot{}, err
+	}
+	if hosts != nil {
+		maps.DeleteFunc(m.Devices, func(h string, _ metrics.Device) bool { return !hosts[h] })
+	}
+	return m, nil
+}
+
+// The fallback still verifies every member and sample-time envelope. Skip
+// allocating individual ports outside the selection, just as the offset
+// index does. The decoder validates JSON syntax even for skipped subtrees.
+func selectedPorts(ctx context.Context, hosts map[string]bool) jsonv2.Options {
+	u := jsonv2.UnmarshalFromFunc(func(dec *jsontext.Decoder, _ *map[string]metrics.Port) error {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("store: decode metric ports: %w", err)
+		}
+		// At /devices/<management address>/ports.
+		if hosts[dec.StackPointer().Parent().LastToken()] || dec.PeekKind() != '{' {
+			return errors.ErrUnsupported
+		}
+		return dec.SkipValue()
+	})
+	return jsonv2.WithUnmarshalers(u)
 }
 
 func validateMetrics(m metrics.Snapshot, mf ledger.Manifest, full bool) error {
@@ -195,7 +228,7 @@ func (s *Store) writeMetrics(ctx context.Context, m metrics.Snapshot) error {
 // derivedMetrics runs inside publication. A parent with an old cache can
 // be read from its ledger without writing into the parent's directory.
 func (s *Store) derivedMetrics(ctx context.Context, parent ledger.Manifest, name string, at time.Time, fresh []*swtele.Device, refresh *ledger.Refreshed) (metrics.Snapshot, error) {
-	base, err := s.readMetrics(ctx, parent)
+	base, err := s.readMetrics(ctx, parent, nil)
 	if errors.Is(err, ErrNoMetrics) {
 		base, err = s.rebuildMetrics(ctx, parent.Batch)
 	}

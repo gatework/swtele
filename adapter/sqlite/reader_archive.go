@@ -19,11 +19,11 @@ func ReadHistory(ctx context.Context, root string, visit func(*History) error) e
 			return err
 		}
 		visited = true
-		var clocks bool
-		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hist_metric_clock')").Scan(&clocks); err != nil {
+		var clocks, clears, windows bool
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hist_metric_clock'), EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hist_counter_clear'), EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hist_rate_window')").Scan(&clocks, &clears, &windows); err != nil {
 			return storageError("inspect metric clocks", err)
 		}
-		return visit(&History{db: db, legacyMetrics: !clocks})
+		return visit(&History{db: db, legacyMetrics: !clocks, legacyClears: !clears, legacyWindows: !windows})
 	})
 }
 

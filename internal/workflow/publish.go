@@ -148,11 +148,9 @@ func (pub *collectionBatch) consume(ctx context.Context, fresh capture.Capture, 
 		if old != nil {
 			identity = &swtele.Device{Identity: old.Identity}
 		}
-		// A runtime-only round must be replayable without a previous
-		// configuration backup or an external configuration directory.
-		if native.NotRequested || native.Backup != nil {
-			inputConfig = nil
-		}
+		// An absent or failed native backup is a gap in this round.
+		// An external directory cannot stand in for a device read.
+		inputConfig = nil
 	}
 	r := pub.app.decodeCapture(ctx, c, inputConfig, identity)
 	if r.err == nil && !admitsCapture(rc, r.dev) {

@@ -15,7 +15,32 @@ swtele 是网络设备运行态台账。它解析 H3C Comware、Cisco NX-OS、Ci
 
 [六平台解析能力与已知边界](docs/vendor-coverage.md) · [设计](docs/design.md) · [缺陷与回归用例](docs/review-v0.md) · [联调验证与运行手册](docs/operations.md) · [MCP 操作、权限与固定批次示例](docs/mcp-readiness.md)
 
+## 从一个问题开始
+
+~~~sh
+swtele diag 192.0.2.10
+swtele port edge01 GE1/0/1
+swtele impact edge01 --port GE1/0/1 --maintenance
+swtele patrol
+~~~
+
+从 IP、MAC 或设备名开始诊断。需要检修时可移除一个物理口、一个聚合或整台设备，核实剩余网关路径、冗余和容量。默认只读已发布批次。见[检修推演与结果判读](docs/maintenance.md)。
+
+## 接班先看全网态势
+
+用 `swtele situation` 找出正在恶化的站点、核心链路和覆盖盲区。常规巡检后的局部补采单列，至少三轮的持续劣化只作观察。命令默认只读。CLI 与 MCP 共用[态势判读与遥测查询](docs/situation.md)。
+
+~~~sh
+swtele situation --section sites
+swtele situation --section observations --json
+swtele telemetry catalog
+swtele telemetry coverage --dimension neighbors
+swtele telemetry summary --metric crc --batch "$NEW" --compare "$OLD"
+~~~
+
 ## 每日巡检
+
+用 `swtele review --before "$OLD" --after "$NEW" --json` 或 MCP `swtele_review` 对比台账。端口计数器要核对前驱样本和本轮实采回执。连续两个区间增长才称持续，重置、缺基线或分母缺失时查看对应缺口。计数恢复不证明业务访问恢复。
 
 `swtele patrol` 离线查看台账中的冻结风险，`--changes` 仅列已证变化，`--detail` 显示规则和证据。可用 `swtele ledger list` 选取两次发布，执行 `swtele patrol --before "$OLD" --after "$NEW" --json`。MCP 的 `swtele.patrol` 需要全环境读权限，避免把跨设备链路裁成单端结论。
 
@@ -23,7 +48,9 @@ swtele 是网络设备运行态台账。它解析 H3C Comware、Cisco NX-OS、Ci
 
 ## 安装
 
-使用 Go 1.27 或更高版本，在仓库根目录独立构建。
+v0.31.0 依赖 NetOps v2.14.0。正常安装使用固定发布版本。开发工作树的[联调说明](qa/situation.md)仅供验证配套改动。
+
+发行版使用 Go 1.27 或更高版本，在仓库根目录独立构建。
 
 ```sh
 GOWORK=off make build
@@ -32,6 +59,23 @@ GOWORK=off make build
 构建产物为 `bin/swtele`。升级前请阅读[存储重建说明](docs/adr/0003-publication-identity.md)。旧设备和指标文件、历史库须在独立环境用原始快照重建。跨仓开发时可用 `make check-integration` 和 `make build-integration` 联调同级源码，见[运行手册](docs/operations.md)。
 
 ## 使用
+
+值班先看 `swtele duty`，有具体报障从 `swtele diag` 开始，怀疑台账过期或通知积压时用 `swtele doctor`。三者默认只读。AI 助手可通过 [MCP 排障流程](docs/mcp-readiness.md#从用户报障到复核)查询相同的值班和诊断结果。补采、维护静默和历史处置见[值班手册](docs/duty.md)。
+
+|值班问题|从这里开始|
+|---|---|
+|接班后最先处理哪一项，有哪些恢复尚未确认？|`swtele duty --changes`|
+|为什么核心端口排在前面？|`swtele duty --priority P1 --detail`|
+|有人报丢包，怀疑哪段链路？|`swtele diag 192.0.2.10 --symptom loss --detail`|
+|修复后原问题还有吗？|`swtele diag 192.0.2.10 --symptom loss --compare "$BEFORE"`，其中 `BEFORE` 是报障时的台账批次|
+|端口配置了哪些 VLAN，和上批相比改了什么？|`swtele intent core01 --port GE1/0/24 --batch "$BATCH" --compare "$BEFORE"`|
+|端口的实际状态符合配置吗？|`swtele drift core01 --port GE1/0/24 --batch "$BATCH"`，逐项显示差异和证据缺口|
+|哪些端口配置发生了变化？|`swtele ledger diff "$BEFORE" "$BATCH" --kind config_port`，历史归档用 `swtele ledger changes --kind config_port`|
+|这个接口的 CRC 比上批多了多少？|`swtele measurement 192.0.2.1 --port GE1/0/1 --metric crc --compare "$BEFORE"`|
+|接入交换机连到哪台核心？|`swtele dependencies 192.0.2.2 --direction upstream --depth 2`|
+|聚合口还剩几条活动链路？|`swtele redundancy 192.0.2.1 --port Bridge-Aggregation1`|
+|这个上联端口可能影响哪些下游？|`swtele impact 192.0.2.1 --port GE1/0/1 --depth 2`|
+|本次巡检为什么没有提醒？|`swtele duty --decisions` 查看处置，`swtele doctor` 查看投递队列|
 
 ```
 bin/swtele collect --dry-run                  # 预览本轮设备、命令和上游范围
@@ -147,7 +191,8 @@ observation_skew: 30m
 swtele cache import DIR --environment lab --select site=campus
 swtele devices --environment lab --offline --select site=campus
 swtele optics --environment lab --live --select id=leaf --json
-swtele locate 192.0.2.10 --environment lab --select role=access
+swtele locate 192.0.2.10 --environment lab --site hq --vlan 10 --why
+# --select 会一并限制可用证据，仅选择接入层可能排除网关 ARP。
 ```
 
 `--offline` 只读取本地证据。环境尚无台账时，可用于查看已导入的命令缓存。`--live` 要求所选设备在本轮完整提供查询所需的平台维度。多台设备中有失败时，命令输出成功项并以非零状态退出。`--select` 可重复，同一组内任一子句命中即可。设备位置参数与标志同时使用时取交集。`locate` 和 `path` 的位置参数是端点。`risk`、`flap` 和 `health` 的 `--exclude-rule` 按规则前缀过滤发现。`--exclude` 按选择条件排除设备。

@@ -50,6 +50,9 @@ func ValidateSettings(body []byte) error {
 }
 
 func validateSettings(cfg *Config) error {
+	if err := cfg.Alerts.validate(); err != nil {
+		return errors.Join(nboot.ErrConfig, err)
+	}
 	if cfg.Parallel < 0 || cfg.Parallel > batch.MaxWorkers {
 		return errors.Join(nboot.ErrConfig, nboot.FieldError("parallel"))
 	}

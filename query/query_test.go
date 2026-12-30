@@ -217,7 +217,7 @@ func TestPortEvidence(t *testing.T) {
 	}
 	i.Oper, i.Flap.Never = swtele.StateDown, true
 	d.Config = &swtele.DeviceConfig{Ports: map[string]*swtele.PortConfig{i.Name: {Shutdown: swtele.Some(true)}}}
-	if query.Idle(0)(row()) || !query.Status("admin-down")(row()) {
-		t.Error("configured shutdown port appeared available")
+	if query.Idle(0)(row()) || query.Status("admin-down")(row()) || !query.Status("down")(row()) {
+		t.Error("shutdown intent must prevent reuse without changing the observed admin state")
 	}
 }

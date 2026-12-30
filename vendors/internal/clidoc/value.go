@@ -140,27 +140,66 @@ func decimal(s string) swtele.Opt[float64] {
 	return swtele.Some(v)
 }
 
-var speedPattern = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*([kmgt])(?:b(?:ps|/s)?|bit/s)?(?:\(a\)|\*)?$`)
-
 // Speed parses "1G(a)", "2.5G", "100M", "10Gbps", "25 Gb/s", "1000" (Mb/s)
 // into bit/s; "auto" and nulls are absent.
 func Speed(s string) swtele.Opt[uint64] {
 	s = strings.TrimSpace(s)
-	if m := speedPattern.FindStringSubmatch(s); m != nil {
-		v, err := strconv.ParseFloat(m[1], 64)
-		if err != nil {
-			return swtele.Opt[uint64]{}
-		}
-		mult := map[string]float64{"k": 1e3, "m": 1e6, "g": 1e9, "t": 1e12}[strings.ToLower(m[2])]
-		if bps := v * mult; bps > 0 && bps < 1<<64 && bps == math.Trunc(bps) {
-			return swtele.Some(uint64(bps))
-		}
+	suffix := strings.TrimLeft(s, "0123456789.")
+	whole, fraction, dotted := strings.Cut(s[:len(s)-len(suffix)], ".")
+	if whole == "" || dotted && (fraction == "" || suffix == "") {
 		return swtele.Opt[uint64]{}
 	}
-	if v, err := strconv.ParseUint(s, 10, 64); err == nil && v > 0 && v <= math.MaxUint64/1_000_000 {
-		return swtele.Some(v * 1_000_000)
+	mult := speedScale(suffix)
+	n, err := strconv.ParseUint(whole, 10, 64)
+	if mult == 0 || err != nil {
+		return swtele.Opt[uint64]{}
 	}
-	return swtele.Opt[uint64]{}
+	// Accumulate exact decimal places down to one bit/s. Extra zeros
+	// are harmless, but a nonzero sub-bit digit must not be rounded.
+	scale := mult
+	var tail uint64
+	for _, digit := range strings.TrimRight(fraction, "0") {
+		scale /= 10
+		if scale == 0 || digit < '0' || digit > '9' {
+			return swtele.Opt[uint64]{}
+		}
+		tail += uint64(digit-'0') * scale
+	}
+	if n == 0 && tail == 0 || n > (math.MaxUint64-tail)/mult {
+		return swtele.Opt[uint64]{}
+	}
+	return swtele.Some(n*mult + tail)
+}
+
+func speedScale(suffix string) uint64 {
+	if suffix == "" {
+		return 1e6
+	}
+	suffix = strings.TrimLeft(suffix, " \t\r\n\f")
+	if len(suffix) == 0 {
+		return 0
+	}
+	unit := suffix[1:]
+	switch {
+	case strings.HasSuffix(unit, "*"):
+		unit = strings.TrimSuffix(unit, "*")
+	case len(unit) >= 3 && strings.EqualFold(unit[len(unit)-3:], "(a)"):
+		unit = unit[:len(unit)-3]
+	}
+	if unit != "" && !strings.EqualFold(unit, "b") && !strings.EqualFold(unit, "bps") && !strings.EqualFold(unit, "b/s") && !strings.EqualFold(unit, "bit/s") {
+		return 0
+	}
+	switch suffix[0] {
+	case 'k', 'K':
+		return 1e3
+	case 'm', 'M':
+		return 1e6
+	case 'g', 'G':
+		return 1e9
+	case 't', 'T':
+		return 1e12
+	}
+	return 0
 }
 
 var (

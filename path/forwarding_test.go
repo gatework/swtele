@@ -45,7 +45,15 @@ func (tc forwardingCase) verify(t *testing.T) {
 	}
 	terminal := func(d *swtele.Device, ip netip.Addr, svi, vrf string, vlan int) locate.Location {
 		gw := locate.Gateway{Device: d.Name(), Mgmt: d.Identity.Mgmt.String(), Interface: svi, VRF: vrf, VLAN: vlan}
-		port := locate.Port{Device: d.Name(), Mgmt: gw.Mgmt, Interface: "GE1/0/1", VLAN: vlan, ObservedAt: at, RoleObservedAt: at}
+		for _, dim := range []evidence.Dimension{swtele.DimInterfaces, swtele.DimSTP} {
+			d.Observe(dim, evidence.StatusComplete)
+			d.Collect(dim, at)
+		}
+		name := "GE1/0/1"
+		if vlan == 20 {
+			name = "GE1/0/2"
+		}
+		port := locate.Port{Device: d.Name(), Mgmt: gw.Mgmt, Interface: name, VLAN: vlan, ObservedAt: at, RoleObservedAt: at}
 		return locate.Location{Query: ip.String(), IP: ip, Confidence: locate.Exact, Access: []locate.Port{port}, Gateways: []locate.Gateway{gw}}
 	}
 	addr := func(d *swtele.Device, port, vrf, prefix string) {
@@ -73,6 +81,21 @@ func (tc forwardingCase) verify(t *testing.T) {
 		t.Fatalf("VRF leak and recursive route: %+v", r)
 	}
 
+	if tc.family == "ipv4" {
+		// The same transit network belongs to several isolated links.
+		addr(a, "Ethernet10", "backbone", tc.egress)
+		addr(b, "Ethernet9", "backbone", tc.peer)
+		dst.Gateways[0].VRF = "backbone"
+		b.L3.Forwarding[0].VRF = "backbone"
+		a.L3.Forwarding[1].Entries[1].NextHops = []swtele.NextHop{{Action: "connected", Interface: "Ethernet10"}}
+		if r = trace(); r.Status != path.Partial || len(r.Routes) != 1 || r.Routes[0].Delivered || !strings.Contains(r.Routes[0].Stop.Reason, "邻接") {
+			t.Fatalf("subnet alone established forwarding: %+v", r.Routes)
+		}
+		addr(b, "Ethernet9", "tenant", tc.peer)
+		dst.Gateways[0].VRF = "tenant"
+		b.L3.Forwarding[0].VRF = "tenant"
+		a.L3.Forwarding[1].Entries[1].NextHops = []swtele.NextHop{connected}
+	}
 	if tc.family == "ipv6" {
 		saved := b.L3.Forwarding
 		b.L3.Forwarding = nil

@@ -44,7 +44,7 @@ func (a *app) pathCmd() *cobra.Command {
 				return err
 			}
 			r := s.v.TraceLocations(from.traceLocation(), to.traceLocation(), s.v.LocationOptions())
-			return a.printTrace(cmd, &o, s, r, from, to, detail)
+			return a.endpointFollowUp(cmd, s, a.printTrace(cmd, &o, s, r, from, to, detail), args...)
 		},
 	}
 	cmd.Flags().StringVar(&src.scope, "src-scope", "", "源地址所属网络范围 ID")
@@ -270,8 +270,8 @@ func portState(d *swtele.Device, port string) string {
 	if i.Aggregate != "" {
 		out += "（" + i.Aggregate + "）"
 	}
-	if cfg := d.Config.Port(i.Name); !i.Up() || i.Disabled(cfg) {
-		out += " " + stateText(i, cfg)
+	if !i.Up() || i.Admin == swtele.StateDown {
+		out += " " + stateText(i)
 	}
 	return out
 }
