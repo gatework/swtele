@@ -47,7 +47,7 @@ func operations(s scope) []op.Operation {
 	root := domain.OperatorCommands()
 	// Local-only commands must also stay out of the automatic operator_cli
 	// fallback. In particular no linked client can mutate maintenance windows.
-	for _, name := range []string{"evidence", "doctor", "silence"} {
+	for _, name := range []string{"evidence", "doctor", "silence", "maintenance"} {
 		if local, _, err := root.Find([]string{name}); err == nil && local != root {
 			root.RemoveCommand(local)
 		}

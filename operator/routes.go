@@ -41,7 +41,7 @@ func routes(root *cobra.Command, bound bool) []op.Route {
 		op.Route{Path: "drift", Effect: "read", Flags: "target port batch device-key", Required: "port"},
 		op.Route{Path: "measurement", Effect: "read", Flags: "target port metric batch compare device-key", Required: "metric"},
 		op.Route{Path: "dependencies", Effect: "read", Flags: "target port depth direction batch device-key limit"},
-		op.Route{Path: "impact", Effect: "read", Flags: "target port depth batch device-key limit maintenance vlan compare detail"},
+		op.Route{Path: "impact", Effect: "read", Flags: "target port depth batch device-key limit maintenance each-member vlan compare detail"},
 		op.Route{Path: "redundancy", Effect: "read", Flags: "target port batch device-key limit"},
 		op.Route{Path: "situation", Effect: "read", Flags: "batch compare site-key section limit cursor"},
 		op.Route{Path: "telemetry.catalog", Effect: "read"},

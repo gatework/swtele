@@ -92,6 +92,9 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep(cmdIRFLink, decodeIRFLink, swtele.DimStack),
 	clidoc.NewStep(cmdMAD, decodeMAD, swtele.DimMAD),
 	clidoc.NewStep(cmdSTPDown, decodeSTPDown, swtele.DimSTP),
+	// Additional switch tables are for offline replay only.
+	clidoc.NewStep("display stp brief", decodeSTPBrief, swtele.DimSTP),
+	clidoc.NewStep("display stp region-configuration", decodeMSTConfiguration, swtele.DimSTP),
 	clidoc.NewStep(cmdFlapProtection, decodeFlapProtection, swtele.DimFlap),
 	clidoc.NewStep(cmdLLDPList, decodeLLDPList, swtele.DimNeighbors),
 	clidoc.NewStep(cmdLLDPVerbose, decodeLLDPVerbose, swtele.DimNeighbors),

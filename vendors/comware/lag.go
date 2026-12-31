@@ -30,10 +30,13 @@ func decodeLAG(doc *clidoc.Doc, st *state) {
 			case text == "", aggInfo.MatchString(text):
 			case strings.HasPrefix(text, "Aggregation Mode:"):
 				_, v, _ := clidoc.Label(text)
-				if strings.EqualFold(v, "Dynamic") {
+				switch strings.ToLower(v) {
+				case "dynamic":
 					a.Mode = swtele.AggLACP
-				} else {
+				case "static":
 					a.Mode = swtele.AggStatic
+				default:
+					doc.Issue(clidoc.IssueValue, &l)
 				}
 			case strings.HasPrefix(text, "System ID:"):
 				_, v, _ := strings.Cut(text, ":")
@@ -66,10 +69,13 @@ func decodeLAG(doc *clidoc.Doc, st *state) {
 // "GE1/0/1  S  32768  1" (static).
 func localMember(a *swtele.Aggregate, text string) bool {
 	f := strings.Fields(text)
-	if len(f) < 3 {
+	if len(f) < 3 || (f[1] != "S" && f[1] != "U" && f[1] != "I") {
 		return false
 	}
 	m := swtele.AggMember{Port: longName(f[0]), Status: f[1], Selected: f[1] == "S", Reference: strings.HasSuffix(f[0], "(R)")}
+	if a.Mode == swtele.AggLACP && len(f) >= 5 && clidoc.Int(f[3]).Or(0) > 0 {
+		m.LocalPort = f[3]
+	}
 	if fl := aggFlags.FindStringSubmatch(text); fl != nil {
 		m.Flags = swtele.LACPFlags(fl[1])
 	}
@@ -89,6 +95,10 @@ func remoteMember(a *swtele.Aggregate, text string) bool {
 			continue
 		}
 		m := &a.Members[n]
+		if m.PartnerPort != "" || m.PartnerID != "" || m.PartnerFlags != "" {
+			m.PartnerFlags = ""
+			return false
+		}
 		if strings.HasSuffix(f[0], "(R)") {
 			m.Reference = true
 		}

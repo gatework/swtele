@@ -31,11 +31,14 @@ type diagnosticOptions struct {
 func (a *app) diagnoseCmd() *cobra.Command {
 	var o diagnosticOptions
 	cmd := &cobra.Command{
-		Use: "diagnose <IP|MAC|设备>", Aliases: []string{"diag", "诊断"}, Args: cobra.ExactArgs(1),
+		Use: "diagnose <IP|MAC|设备> [端口]", Aliases: []string{"diag", "诊断"}, Args: cobra.RangeArgs(1, 2),
 		Short:   "根据报障症状检查接入点、设备或路径，默认只读台账",
 		Long:    "从已有台账解释链路、设备和转发风险。端点 IP 不作为联机地址。显式 --collect 仅按需补采清单内设备并自动复核，不能证明业务可达。",
-		Example: "  swtele diag 192.0.2.10 --symptom offline\n  swtele diag edge --port GE1/0/1 --symptom loss --detail\n  swtele diag edge --port GE1/0/1 --compare 2026-12-28_20-20-00\n  swtele diag 192.0.2.10 --to 192.0.2.20 --collect --dry-run",
+		Example: "  swtele diag 192.0.2.10 --symptom offline\n  swtele diag edge GE1/0/1 --symptom loss --detail\n  swtele diag edge --port GE1/0/1 --compare 2026-12-28_20-20-00\n  swtele diag 192.0.2.10 --to 192.0.2.20 --collect --dry-run",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := splitPortArg(cmd, args, &o.Port); err != nil {
+				return err
+			}
 			o.target = strings.TrimSpace(args[0])
 			if err := o.validate(cmd, a); err != nil {
 				return err
@@ -208,7 +211,7 @@ func (a *app) runDiagnosis(cmd *cobra.Command, o diagnosticOptions) error {
 		return a.writeDiagnosis(&o.output, last.result)
 	}
 	a.printDiagnosis(last.result, o.detail)
-	return nil
+	return reportedStatus(last.result.ResultStatus())
 }
 
 // Keep the complete immutable publication base separate from the selected view

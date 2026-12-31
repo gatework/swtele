@@ -28,6 +28,7 @@ func includeLinks(w *sampleWindow, hops []Hop) bool {
 		if len(hops) == 1 && h.VLAN == 0 {
 			continue // A local router address has no L2 terminal.
 		}
+		*w = w.With(h.Device.L2.STP.ObservedThrough)
 		dims := []evidence.Dimension{swtele.DimInterfaces, swtele.DimSTP}
 		if len(hops) > 1 {
 			dims = append(dims, swtele.DimNeighbors)

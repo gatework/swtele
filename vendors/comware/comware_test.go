@@ -206,7 +206,7 @@ func TestDecode(t *testing.T) {
 	}
 
 	a := dev.Aggregate("BAGG100")
-	if a == nil || a.Mode != swtele.AggLACP || len(a.Members) != 2 || !a.Members[0].Reference || a.Members[1].Selected || a.Members[1].PartnerFlags != "EF" {
+	if a == nil || a.Mode != swtele.AggLACP || len(a.Members) != 2 || !a.Members[0].Reference || a.Members[0].LocalPort != "1" || a.Members[0].PartnerPort != "29" || a.Members[1].Selected || a.Members[1].PartnerFlags != "EF" {
 		t.Errorf("aggregate %+v", a)
 	}
 

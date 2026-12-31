@@ -110,6 +110,8 @@ func fleet() *ledger.Ledger {
 	}
 	devices := []*swtele.Device{core, access}
 	for _, d := range devices {
+		d.Observe(swtele.DimARP, evidence.StatusComplete)
+		d.Observe(swtele.DimMAC, evidence.StatusComplete)
 		d.Collect(swtele.DimARP, time.Unix(0, 0))
 		d.Collect(swtele.DimMAC, time.Unix(0, 0))
 		d.Collect(swtele.DimNeighbors, time.Unix(0, 0))
@@ -228,5 +230,25 @@ func TestPartialFDBCannotVerifyEdge(t *testing.T) {
 	p := locate.New(l, topology.Build(l), locate.Options{}).Locate("192.0.2.10")
 	if p.Confidence != locate.Candidate || len(p.Access) != 0 || len(p.Candidates) != 1 {
 		t.Fatal(p)
+	}
+}
+
+func TestIPAttachmentNeedsCompleteARP(t *testing.T) {
+	t.Parallel()
+	for _, status := range []evidence.Status{evidence.StatusPartial, evidence.StatusFailed, evidence.StatusUnsupported, evidence.StatusNotRequested} {
+		t.Run(string(status), func(t *testing.T) {
+			t.Parallel()
+			l := fleet()
+			core := l.Device("core")
+			core.Coverage = core.Coverage.With(swtele.DimARP, status)
+			x := locate.New(l, topology.Build(l), locate.Options{VLAN: 10, MaxSkew: time.Minute})
+			got := x.Locate("192.0.2.10")
+			if got.Confidence != locate.Candidate || len(got.Bindings) != 1 || len(got.Access) != 0 || len(got.Candidates) != 1 || got.Candidates[0].Reason == "" || len(x.Sightings()) != 0 {
+				t.Fatalf("unverified address promoted to endpoint: %+v", got)
+			}
+			if m := x.Locate("aaaa-0000-0001"); m.Confidence != locate.Exact || len(m.Access) != 1 {
+				t.Fatalf("independent MAC lookup: %+v", m)
+			}
+		})
 	}
 }

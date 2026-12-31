@@ -17,14 +17,18 @@ swtele 是网络设备运行态台账。它解析 H3C Comware、Cisco NX-OS、Ci
 
 ## 从一个问题开始
 
+已有配置和台账时可直接查询。首次运行若缺少项目配置，先显式执行 `netops settings init`。普通查询不会创建配置或登录设备。
+
 ~~~sh
-swtele diag 192.0.2.10
-swtele port edge01 GE1/0/1
-swtele impact edge01 --port GE1/0/1 --maintenance
-swtele patrol
+swtele
+swtele 192.0.2.10
+swtele 0200-0000-0001
+swtele edge01
+swtele edge01 GE1/0/1
+swtele maintenance edge01 Po1 --each-member
 ~~~
 
-从 IP、MAC 或设备名开始诊断。需要检修时可移除一个物理口、一个聚合或整台设备，核实剩余网关路径、冗余和容量。默认只读已发布批次。见[检修推演与结果判读](docs/maintenance.md)。
+不带参数先看值班摘要，查看所有命令用 `swtele --help`。输入 IP、MAC 或设备名开始诊断，设备名加端口直接查该口。只有目标不唯一时才列出候选，不会等待读取标准输入。需要检修时可移除一个物理口、一个聚合或整台设备，核实剩余网关路径、冗余和容量。默认只读已发布批次。见[检修推演与结果判读](docs/maintenance.md)。
 
 ## 接班先看全网态势
 
@@ -48,7 +52,7 @@ swtele telemetry summary --metric crc --batch "$NEW" --compare "$OLD"
 
 ## 安装
 
-v0.31.0 依赖 NetOps v2.14.0。正常安装使用固定发布版本。开发工作树的[联调说明](qa/situation.md)仅供验证配套改动。
+SWTele v0.32.0 使用 NetOps v2.17.0 和 net-connector v0.33.0。独立构建使用仓库中已生成的清单，见[命令清单与离线证据](docs/vendor-coverage.md#离线转发证据)。
 
 发行版使用 Go 1.27 或更高版本，在仓库根目录独立构建。
 
@@ -60,7 +64,7 @@ GOWORK=off make build
 
 ## 使用
 
-值班先看 `swtele duty`，有具体报障从 `swtele diag` 开始，怀疑台账过期或通知积压时用 `swtele doctor`。三者默认只读。AI 助手可通过 [MCP 排障流程](docs/mcp-readiness.md#从用户报障到复核)查询相同的值班和诊断结果。补采、维护静默和历史处置见[值班手册](docs/duty.md)。
+接班先运行 `swtele`，需要完整队列时用 `swtele duty`，有具体报障从 `swtele diag` 开始，怀疑台账过期或通知积压时用 `swtele doctor`。三者默认只读。AI 助手可通过 [MCP 排障流程](docs/mcp-readiness.md#从用户报障到复核)查询相同的值班和诊断结果。补采、维护静默和历史处置见[值班手册](docs/duty.md)。
 
 |值班问题|从这里开始|
 |---|---|

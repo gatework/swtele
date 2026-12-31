@@ -75,7 +75,7 @@ func TestDiagnoseAliasesAndFollowups(t *testing.T) {
 		}
 		diagnosticCLI(t, l.home, 0, strings.Fields(command)[1:]...)
 	}
-	text := diagnosticCLI(t, l.home, 0, "诊断", "192.0.2.1", "--device", "--port", "GE1/0/1", "--detail", "--offline")
+	text := diagnosticCLI(t, l.home, 1, "诊断", "192.0.2.1", "--device", "--port", "GE1/0/1", "--detail", "--offline")
 	if !strings.Contains(text, "错包增长") || !strings.Contains(text, "CRC") || !strings.Contains(text, "反证") {
 		t.Fatalf("unusable text diagnosis: %s", text)
 	}

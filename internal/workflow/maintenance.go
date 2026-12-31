@@ -14,6 +14,8 @@ import (
 // MaintenanceOptions binds the offline model to one published observation.
 // A comparison checks independently observed facts, never simulated recovery.
 type MaintenanceOptions struct {
+	EachMember      bool
+	budget          *int // shared across member scenarios and comparison batches
 	Network         catalog.Snapshot
 	VLAN            int
 	Now             time.Time
@@ -25,44 +27,63 @@ type MaintenanceOptions struct {
 // MaintenanceReport concerns observed forwarding only. No control-plane
 // convergence, traffic rebalancing or application reachability is assumed.
 type MaintenanceReport struct {
-	Object          string            `json:"object"`
-	Verdict         string            `json:"verdict"`
-	ObservedAt      time.Time         `json:"observed_at,omitzero"`
-	Historical      bool              `json:"historical"`
-	ServiceVerified bool              `json:"service_verified"`
-	Group           string            `json:"group,omitempty"`
-	Bundle          *BundleAssessment `json:"bundle,omitempty"`
-	StackSplit      *bool             `json:"stack_split,omitempty"`
-	Risks           []string          `json:"risks"`
-	Gaps            []string          `json:"gaps"`
-	Paths           []MaintenancePath `json:"paths"`
-	Lost            int               `json:"lost"`
-	Degraded        int               `json:"degraded"`
-	Unknown         int               `json:"unknown"`
-	Preexisting     int               `json:"preexisting"`
-	Compare         string            `json:"compare,omitempty"`
-	Comparison      string            `json:"comparison,omitempty"`
+	RecheckBatch            string            `json:"recheck_batch,omitempty"`
+	MemberScenarios         []MemberScenario  `json:"member_scenarios,omitempty"`
+	UnverifiedMembers       int               `json:"unverified_members,omitempty"`
+	PeerDeviceKey           string            `json:"peer_device_key,omitempty"`
+	PeerGroup               string            `json:"peer_group,omitempty"`
+	PeerPort                string            `json:"peer_port,omitempty"`
+	PeerBundle              *BundleAssessment `json:"peer_bundle,omitempty"`
+	EffectiveCapacityBefore *uint64           `json:"effective_capacity_before,omitempty"`
+	EffectiveCapacityAfter  *uint64           `json:"effective_capacity_after,omitempty"`
+	PreviousBundle          *ObservedBundle   `json:"previous_bundle,omitempty"`
+	PreviousPeerBundle      *ObservedBundle   `json:"previous_peer_bundle,omitempty"`
+	ObservedChanges         []string          `json:"observed_changes,omitempty"`
+	Object                  string            `json:"object"`
+	Verdict                 string            `json:"verdict"`
+	ObservedAt              time.Time         `json:"observed_at,omitzero"`
+	Historical              bool              `json:"historical"`
+	ServiceVerified         bool              `json:"service_verified"`
+	Group                   string            `json:"group,omitempty"`
+	Bundle                  *BundleAssessment `json:"bundle,omitempty"`
+	StackSplit              *bool             `json:"stack_split,omitempty"`
+	Risks                   []string          `json:"risks"`
+	Gaps                    []string          `json:"gaps"`
+	Paths                   []MaintenancePath `json:"paths"`
+	Lost                    int               `json:"lost"`
+	Degraded                int               `json:"degraded"`
+	Unknown                 int               `json:"unknown"`
+	Preexisting             int               `json:"preexisting"`
+	Compare                 string            `json:"compare,omitempty"`
+	Comparison              string            `json:"comparison,omitempty"`
 }
 
 // MaintenancePath represents one origin, VLAN and destination. Each hop
 // must be confirmed in both directions. Count endpoint ports once per origin.
 type MaintenancePath struct {
-	Origin        string            `json:"origin_key"`
-	Destination   string            `json:"destination_key,omitempty"`
-	Goal          string            `json:"goal"`
-	VLAN          int               `json:"vlan,omitempty"`
-	EdgePorts     int               `json:"edge_ports"`
-	Before        string            `json:"before"`
-	After         string            `json:"after"`
-	ExitsBefore   *MaintenanceExits `json:"exits_before,omitempty"`
-	ExitsAfter    *MaintenanceExits `json:"exits_after,omitempty"`
-	SharedTransit string            `json:"shared_transit_key,omitempty"`
-	BeforePath    []MaintenanceHop  `json:"before_path,omitempty"`
-	AfterPath     []MaintenanceHop  `json:"after_path,omitempty"`
-	State         string            `json:"state"`
-	Risks         []string          `json:"risks,omitempty"`
-	Gaps          []string          `json:"gaps,omitempty"`
-	Previous      string            `json:"previous_observed,omitempty"`
+	PreviousExits         *MaintenanceExits `json:"previous_exits,omitempty"`
+	PreviousPath          []MaintenanceHop  `json:"previous_path,omitempty"`
+	ObservedChanges       []string          `json:"observed_changes,omitempty"`
+	ObservedSharedTransit string            `json:"observed_shared_transit_key,omitempty"`
+	PreviousSharedTransit string            `json:"previous_shared_transit_key,omitempty"`
+	observedRoutes        []MaintenanceHop
+	observationGap        bool
+	Origin                string            `json:"origin_key"`
+	Destination           string            `json:"destination_key,omitempty"`
+	Goal                  string            `json:"goal"`
+	VLAN                  int               `json:"vlan,omitempty"`
+	EdgePorts             int               `json:"edge_ports"`
+	Before                string            `json:"before"`
+	After                 string            `json:"after"`
+	ExitsBefore           *MaintenanceExits `json:"exits_before,omitempty"`
+	ExitsAfter            *MaintenanceExits `json:"exits_after,omitempty"`
+	SharedTransit         string            `json:"shared_transit_key,omitempty"`
+	BeforePath            []MaintenanceHop  `json:"before_path,omitempty"`
+	AfterPath             []MaintenanceHop  `json:"after_path,omitempty"`
+	State                 string            `json:"state"`
+	Risks                 []string          `json:"risks,omitempty"`
+	Gaps                  []string          `json:"gaps,omitempty"`
+	Previous              string            `json:"previous_observed,omitempty"`
 }
 
 // MaintenanceHop contains public identifiers only, including on a key-only read.
@@ -74,6 +95,8 @@ type MaintenanceHop struct {
 }
 
 type withdrawal struct {
+	peerGap     string
+	localEdge   bool
 	v           *View
 	root        *swtele.Device
 	port, group string
@@ -81,7 +104,7 @@ type withdrawal struct {
 	report      *MaintenanceReport
 	obs         networkEvidence
 	refs        map[*swtele.Device]map[evidence.Dimension]ObservationRef
-	budget      int
+	budget      *int
 }
 
 func addCode(list *[]string, code string) {
@@ -118,6 +141,15 @@ func (w *withdrawal) risk(code string) { addCode(&w.report.Risks, code) }
 // Maintenance builds a separate removal mask over an immutable ledger. No
 // current or historical observation is overwritten by the simulation.
 func (v *View) Maintenance(ctx context.Context, d *swtele.Device, port string, o MaintenanceOptions) (ExposureReport, error) {
+	if err := ctx.Err(); err != nil {
+		return ExposureReport{}, err
+	}
+	if o.budget == nil {
+		o.budget = new(1 << 20)
+	}
+	if o.EachMember {
+		return v.maintenanceMembers(ctx, d, port, o)
+	}
 	r := v.Exposure(d, port, 3)
 	m := &MaintenanceReport{Object: "device", Verdict: "unknown", Paths: []MaintenancePath{}, Gaps: []string{}, Risks: []string{}}
 	r.Maintenance = m
@@ -125,9 +157,10 @@ func (v *View) Maintenance(ctx context.Context, d *swtele.Device, port string, o
 		m.Historical = true
 		o.Now = v.Ledger.At
 	}
-	w := &withdrawal{v: v, root: d, port: swtele.InterfaceKey(port), opts: o, report: m, obs: v.networkEvidence(), refs: map[*swtele.Device]map[evidence.Dimension]ObservationRef{}, budget: 1 << 20}
+	w := &withdrawal{v: v, root: d, port: swtele.InterfaceKey(port), opts: o, report: m, obs: v.networkEvidence(), refs: map[*swtele.Device]map[evidence.Dimension]ObservationRef{}, budget: o.budget}
+	w.scopeMACs(&r)
 	if w.prepare(port) {
-		if err := w.analyze(ctx); err != nil {
+		if err := w.analyze(ctx, &r); err != nil {
 			return ExposureReport{}, err
 		}
 	}
@@ -212,68 +245,40 @@ func (w *withdrawal) member(i *swtele.Interface) bool {
 			w.group = swtele.InterfaceKey(a.Name)
 		}
 	}
-	if w.group == "" && w.v.Graph.Role(w.root, i.Name) == topology.RoleEdge {
-		if i.Switching == nil || i.Switching.Mode != swtele.ModeAccess {
-			w.gap("attachment_unverified")
-			return true
-		}
-		if w.opts.VLAN != 0 && i.Switching.PVID.OK && w.opts.VLAN != i.Switching.PVID.V {
-			w.gap("vlan_mismatch")
-			return true
-		}
-		if i.Up() && i.Admin != swtele.StateDown && w.ref(w.root, swtele.DimInterfaces).Gap == "" {
-			w.risk("local_attachment_removed")
-		} else if i.Oper == swtele.StateDown || i.Admin == swtele.StateDown {
-			w.risk("already_down")
-		} else {
-			w.gap("port_incomplete")
-		}
+	if w.group != "" {
+		return true
 	}
+	w.localAttachment(i)
 	return true
 }
 
-func (w *withdrawal) bundle(group, port string) {
-	v := w.v
-	if prev := w.opts.Previous; prev != nil {
-		d := prev.Ledger.ByMgmt(w.root.Identity.Mgmt)
-		if d != nil && d.SameObservation(w.root.Identity) && !w.obs.index.hardwareChanged(w.root, prev.Measurements(), d) {
-			v = v.WithPrevious(prev)
-		}
-	}
-	b := v.MaintenanceBundle(w.root, group, port)
-	if b.InBPS != nil || b.OutBPS != nil {
-		if gap := w.ref(w.root, swtele.DimRates).Gap; gap != "" {
-			addCode(&b.Gaps, gap)
-			b.InBPS, b.OutBPS = nil, nil
-		}
-	}
-	w.report.Bundle = &b
-	w.gap(w.ref(w.root, swtele.DimAggregates).Gap)
-	for _, g := range b.Gaps {
-		w.gap(g)
-	}
-	for _, r := range b.Risks {
-		w.risk(r)
-	}
-	if b.ActiveAfter == nil || b.ActiveBefore == nil {
+func (w *withdrawal) localAttachment(i *swtele.Interface) {
+	ap := w.apUplink(w.root, i.Name)
+	if ap && i.Switching != nil && i.Switching.Mode != swtele.ModeAccess {
+		w.localEdge = true
 		return
 	}
-	switch {
-	case *b.ActiveBefore == 0:
-		w.risk("already_down")
-	case *b.ActiveAfter == 0:
-		w.risk("bundle_lost")
-	case *b.ActiveAfter == 1 && *b.ActiveBefore > 1:
-		w.risk("last_member")
-	case *b.ActiveAfter < *b.ActiveBefore:
-		w.risk("capacity_reduced")
-	}
-	if b.CapacityAfter != nil && *b.ActiveAfter > 0 {
-		if b.InBPS != nil && *b.InBPS > float64(*b.CapacityAfter) {
-			w.risk("in_overload")
+	role := w.v.Graph.Role(w.root, i.Name)
+	if ap || role == topology.RoleEdge || role == topology.RoleUnused && i.Switching != nil && i.Switching.Mode == swtele.ModeAccess {
+		w.localEdge = true
+		if i.Switching == nil || i.Switching.Mode != swtele.ModeAccess {
+			w.gap("attachment_unverified")
+			return
 		}
-		if b.OutBPS != nil && *b.OutBPS > float64(*b.CapacityAfter) {
-			w.risk("out_overload")
+		if w.opts.VLAN != 0 && !i.Switching.PVID.OK {
+			w.gap("vlan_unknown")
+			return
+		}
+		if w.opts.VLAN != 0 && w.opts.VLAN != i.Switching.PVID.V {
+			w.gap("vlan_mismatch")
+			return
+		}
+		if i.Up() && !i.ForwardingDown() && w.ref(w.root, swtele.DimInterfaces).Gap == "" {
+			w.risk("local_attachment_removed")
+		} else if i.ForwardingDown() {
+			w.risk("already_down")
+		} else {
+			w.gap("port_incomplete")
 		}
 	}
 }
@@ -289,6 +294,9 @@ func (m *MaintenanceReport) finish() {
 			m.Unknown++
 		case "preexisting":
 			m.Preexisting++
+			if p.After == "unknown" {
+				m.Unknown++
+			}
 		}
 		for _, g := range p.Gaps {
 			addCode(&m.Gaps, g)
@@ -301,11 +309,14 @@ func (m *MaintenanceReport) finish() {
 		addCode(&m.Gaps, "paths_unverified")
 	}
 	switch {
-	case slices.Contains(m.Gaps, "stale_evidence") || slices.Contains(m.Gaps, "invalid_evidence_time") || slices.Contains(m.Gaps, "reused_sample"):
-		m.Verdict = "unknown"
+	// Fresh evidence of a lost attachment is actionable even when an
+	// independent VLAN could not be assessed. Each witness checks its clock.
 	case m.Lost > 0 || slices.Contains(m.Risks, "local_attachment_removed") || slices.Contains(m.Risks, "stack_split"):
 		m.Verdict = "loss"
-	case slices.Contains(m.Risks, "in_overload") || slices.Contains(m.Risks, "out_overload"):
+	case slices.Contains(m.Gaps, "stale_evidence") || slices.Contains(m.Gaps, "invalid_evidence_time") || slices.Contains(m.Gaps, "reused_sample"):
+		m.Verdict = "unknown"
+	case slices.Contains(m.Risks, "in_overload") || slices.Contains(m.Risks, "out_overload") ||
+		slices.Contains(m.Risks, "peer_in_overload") || slices.Contains(m.Risks, "peer_out_overload"):
 		m.Verdict = "overload"
 	case m.Degraded > 0 || len(m.Risks) > 0:
 		m.Verdict = "risk"

@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"math"
+	"slices"
 	"time"
 
 	"github.com/gatework/netops/v2/cache"
@@ -12,10 +13,20 @@ import (
 	"github.com/gatework/swtele/topology"
 )
 
+// ObservedBundle summarizes the selected members seen in a historical batch.
+// Capacity is the sum of line rates, not available traffic headroom.
+type ObservedBundle struct {
+	Active   *int     `json:"active,omitempty"`
+	Capacity *uint64  `json:"capacity,omitempty"`
+	Members  []string `json:"members,omitempty"`
+	MinLinks *int     `json:"min_links,omitempty"`
+}
+
 // BundleAssessment compares selected operational members before and after
 // one withdrawal. Capacity is an upper bound, rates are observed demand
 // before the change. A nil measurement never represents a measured zero.
 type BundleAssessment struct {
+	ActivePorts    []string           `json:"active_ports,omitempty"`
 	ActiveBefore   *int               `json:"active_before,omitempty"`
 	ActiveAfter    *int               `json:"active_after,omitempty"`
 	CapacityBefore *uint64            `json:"capacity_before,omitempty"`
@@ -77,6 +88,13 @@ func (v *View) MaintenanceBundle(d *swtele.Device, group, remove string) BundleA
 	if !ok {
 		return unknown
 	}
+	// A selected physical member cannot override an explicit group failure.
+	// With contradictory evidence, an operational capacity is unverified.
+	logical := d.Interfaces.Get(a.Name)
+	if before > 0 && (a.ForwardingDown() || logical != nil && logical.ForwardingDown()) {
+		unknown.Risks = []string{"already_down"}
+		return unknown
+	}
 	remaining := *a
 	remaining.Members = nil
 	key := swtele.InterfaceKey(remove)
@@ -95,7 +113,13 @@ func (v *View) MaintenanceBundle(d *swtele.Device, group, remove string) BundleA
 	after := len(remaining.Members)
 	out := BundleAssessment{ActiveBefore: &before, ActiveAfter: &after,
 		CapacityBefore: memberCapacity(d, *a), CapacityAfter: memberCapacity(d, remaining)}
-	if a.MinLinks.OK {
+	for _, m := range a.Members {
+		if m.Selected {
+			out.ActivePorts = append(out.ActivePorts, PublicPort(m.Port))
+		}
+	}
+	slices.Sort(out.ActivePorts)
+	if a.MinLinks.OK && a.MinLinks.V > 0 {
 		out.MinLinks = &a.MinLinks.V
 		if after < a.MinLinks.V {
 			out.Risks = append(out.Risks, "min_links")
@@ -161,7 +185,7 @@ func (b *BundleAssessment) checkSurvivors(x *MeasurementIndex, d *swtele.Device,
 // actionable signal. Counter measurements enforce identity and clock checks.
 func (x *MeasurementIndex) survivorRisk(d *swtele.Device, port string, w topology.Window, before *MeasurementIndex) string {
 	i := d.Interfaces.Get(port)
-	if i.Protocol == swtele.StateDown {
+	if i.ForwardingDown() {
 		return "protocol_down"
 	}
 	if i.Duplex == swtele.DuplexHalf {

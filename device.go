@@ -215,6 +215,15 @@ func (d *Device) Collect(dim evidence.Dimension, at time.Time) {
 	if d.Collected == nil {
 		d.Collected = map[evidence.Dimension]time.Time{}
 	}
+	if old := d.Collected[dim]; dim == DimSTP && !old.IsZero() && !old.Equal(at) {
+		latest := at
+		if old.After(at) {
+			latest = old
+		}
+		if latest.After(d.L2.STP.ObservedThrough) {
+			d.L2.STP.ObservedThrough = latest.UTC()
+		}
+	}
 	if old, ok := d.Collected[dim]; !ok || at.Before(old) {
 		d.Collected[dim] = at.UTC()
 	}

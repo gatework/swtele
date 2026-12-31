@@ -1,6 +1,11 @@
 package swtele
 
-import "net/netip"
+import (
+	"net/netip"
+	"time"
+
+	"github.com/gatework/netops/v2/set"
+)
 
 // AggMode is the aggregation protocol.
 type AggMode string
@@ -10,19 +15,37 @@ const (
 	AggUnknown AggMode = ""
 	AggStatic  AggMode = "static"
 	AggLACP    AggMode = "lacp"
+	AggPAgP    AggMode = "pagp"
 )
 
 // Aggregate is a link aggregation group.
 type Aggregate struct {
 	Name     string  `json:"name"`
 	Mode     AggMode `json:"mode,omitempty"`
+	Status   string  `json:"status,omitempty"` // Summary state, including the switching or routing layer.
 	SystemID string  `json:"system_id,omitempty"`
 	// MinLinks is the observed minimum number of active links, if supplied.
 	MinLinks Opt[int]    `json:"min_links,omitzero"`
 	Members  []AggMember `json:"members,omitempty"`
 }
 
-// Selected returns the members carrying traffic.
+// ForwardingDown reports an explicit down or minimum-links failure in the
+// observed port-channel summary. An absent summary is not a failure.
+func (a *Aggregate) ForwardingDown() bool {
+	switch a.Status {
+	case "SD", "RD", "SM", "RM":
+		return true
+	default:
+		return false
+	}
+}
+
+// Routed reports a group explicitly advertised as a routed port-channel.
+func (a *Aggregate) Routed() bool {
+	return a.Status == "RU" || a.Status == "RD" || a.Status == "RM"
+}
+
+// Selected returns members selected by the switch, before protocol checks.
 func (a *Aggregate) Selected() []AggMember {
 	var out []AggMember
 	for _, m := range a.Members {
@@ -44,6 +67,7 @@ type AggMember struct {
 	Flags        LACPFlags `json:"flags,omitempty"`
 	PartnerFlags LACPFlags `json:"partner_flags,omitempty"`
 	PartnerID    string    `json:"partner_system,omitempty"`
+	LocalPort    string    `json:"local_port,omitempty"` // Actor port index in the LACP table.
 	PartnerPort  string    `json:"partner_port,omitempty"`
 }
 
@@ -53,7 +77,7 @@ func (m AggMember) Operational(i *Interface, group string) (active, known bool) 
 	switch {
 	case i == nil || i.Kind != KindPhysical || i.Aggregate != "" && InterfaceKey(i.Aggregate) != InterfaceKey(group):
 		return false, false
-	case i.Admin == StateDown || i.DownCause == CauseAdmin:
+	case i.Admin == StateDown || i.DownCause == CauseAdmin || i.Protocol == StateDown:
 		return false, !m.Selected
 	case i.Admin != StateUp:
 		return false, false
@@ -74,6 +98,9 @@ func (m AggMember) LACPAbnormal() bool {
 // C aggregation, D synchronization, E collecting, F distributing, G
 // defaulted, H expired.
 type LACPFlags string
+
+// LACPNone is an observed all-zero state, distinct from no observation.
+const LACPNone LACPFlags = "-"
 
 // Healthy reports an actor or partner that is aggregated, in sync,
 // collecting and distributing (CDEF), and not defaulted or expired.
@@ -142,25 +169,38 @@ func (e MACEntry) OnPort() bool {
 
 // STP is the spanning-tree state of a device.
 type STP struct {
-	Enabled        Opt[bool] `json:"enabled,omitzero"`
-	Mode           string    `json:"mode,omitempty"`
-	Priority       Opt[int]  `json:"priority,omitzero"`
-	BPDUProtection Opt[bool] `json:"bpdu_protection,omitzero"`
-	RootBridge     string    `json:"root_bridge,omitempty"`
-	Ports          []STPPort `json:"ports,omitempty"`
+	// CollectedAt(DimSTP) is the oldest observation. With separate mapping
+	// and state tables, the latest observation also bounds correlation.
+	ObservedThrough time.Time     `json:"observed_through,omitzero"`
+	Enabled         Opt[bool]     `json:"enabled,omitzero"`
+	Mode            string        `json:"mode,omitempty"`
+	Priority        Opt[int]      `json:"priority,omitzero"`
+	BPDUProtection  Opt[bool]     `json:"bpdu_protection,omitzero"`
+	RootBridge      string        `json:"root_bridge,omitempty"`
+	Instances       []STPInstance `json:"instances,omitempty"`
+	Ports           []STPPort     `json:"ports,omitempty"`
 }
 
 // IsZero reports that nothing is known about STP.
 func (s STP) IsZero() bool {
-	return !s.Enabled.OK && s.Mode == "" && !s.Priority.OK && !s.BPDUProtection.OK && s.RootBridge == "" && len(s.Ports) == 0
+	return s.ObservedThrough.IsZero() && !s.Enabled.OK && s.Mode == "" && !s.Priority.OK && !s.BPDUProtection.OK && s.RootBridge == "" && len(s.Instances) == 0 && len(s.Ports) == 0
+}
+
+// STPInstance binds an operational MST instance to its reported VLANs.
+// Instance zero is explicit. Unlisted VLANs have no inferred mapping.
+type STPInstance struct {
+	ID    int          `json:"id"`
+	VLANs set.Set[int] `json:"vlans"`
 }
 
 // STPPort is the spanning-tree state of one port.
 type STPPort struct {
-	Port   string    `json:"port"`
-	Role   string    `json:"role,omitempty"`
-	State  string    `json:"state,omitempty"`
-	Edge   Opt[bool] `json:"edge,omitzero"`
-	Down   bool      `json:"down,omitempty"`
-	Reason string    `json:"reason,omitempty"`
+	Instance Opt[int]  `json:"instance,omitzero"`
+	VLAN     Opt[int]  `json:"vlan,omitzero"`
+	Port     string    `json:"port"`
+	Role     string    `json:"role,omitempty"`
+	State    string    `json:"state,omitempty"`
+	Edge     Opt[bool] `json:"edge,omitzero"`
+	Down     bool      `json:"down,omitempty"`
+	Reason   string    `json:"reason,omitempty"`
 }

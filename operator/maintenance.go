@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	op "github.com/gatework/netops/v2/operator"
+	"github.com/gatework/swtele/internal/workflow"
 )
 
 // Carry the exact public object and observation, and only an environment
@@ -13,25 +14,27 @@ func maintenanceAction(doc, input fields) error {
 	if !ok || len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
-	var r struct {
-		Batch string `json:"batch"`
-		Key   string `json:"device_key"`
-		Port  string `json:"port"`
-	}
+	var r workflow.ExposureReport
 	if json.Unmarshal(raw, &r) != nil {
 		return op.ErrResult
 	}
-	if r.Key == "" || r.Batch == "" {
+	if r.Batch != "" && len(r.Candidates) > 0 && input["target"] != nil && input["device-key"] == nil {
+		var actions []fields
+		for _, c := range r.Candidates {
+			args := fields{"device-key": c.DeviceKey, "batch": r.Batch}
+			for _, key := range []string{"environment", "port", "maintenance", "each-member", "detail", "depth", "vlan", "compare", "limit"} {
+				if v, ok := input[key]; ok {
+					args[key] = v
+				}
+			}
+			actions = append(actions, fields{"operation": "swtele.impact", "arguments": args})
+		}
+		doc["next_actions"] = actions
 		return nil
 	}
-	args := fields{"device-key": r.Key, "batch": r.Batch}
-	if env, ok := input["environment"].(string); ok && env != "" {
-		args["environment"] = env
+	if r.DeviceKey == "" || r.Batch == "" || r.Maintenance == nil && input["maintenance"] != true {
+		return nil
 	}
-	if r.Port != "" {
-		args["port"] = r.Port
-	}
-	next := "swtele.redundancy"
 	var page struct {
 		NextOffset int `json:"next_offset"`
 	}
@@ -40,19 +43,7 @@ func maintenanceAction(doc, input fields) error {
 			return op.ErrResult
 		}
 	}
-	detail := input["detail"] == true
-	if !detail || page.NextOffset > 0 {
-		next = "swtele.impact"
-		args["maintenance"], args["detail"] = true, true
-		for _, name := range []string{"vlan", "compare", "offset", "limit"} {
-			if v, ok := input[name]; ok {
-				args[name] = v
-			}
-		}
-		if detail {
-			args["offset"] = page.NextOffset
-		}
-	}
-	doc["next_actions"] = []fields{{"operation": next, "arguments": args}}
+	next := r.MaintenanceAction(input, page.NextOffset)
+	doc["next_actions"] = []fields{{"operation": next.Operation, "arguments": next.Arguments}}
 	return nil
 }

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"net/netip"
 	"slices"
 	"strings"
@@ -22,7 +23,7 @@ func TestPortShortcutAndMaintenanceFollowUp(t *testing.T) {
 		strings.Contains(body, "MTU") || !strings.Contains(body, "1 个 MAC") {
 		t.Fatalf("missing concise, scoped follow-up: %s", body)
 	}
-	diagnosticCLI(t, l.home, 0, strings.Fields(cmd)[1:]...)
+	diagnosticCLI(t, l.home, ExitError, strings.Fields(cmd)[1:]...)
 	for _, args := range [][]string{{"port", "edge", "GE1/0/1", "--detail"}, {"port", "edge", "--port", "GE1/0/1"}} {
 		if text := diagnosticCLI(t, l.home, 0, args...); !strings.Contains(text, "MTU") || !strings.Contains(text, "192.0.2.10") {
 			t.Fatalf("details lost: %s", text)
@@ -53,9 +54,27 @@ func TestPortShortcutRequiresExactIdentity(t *testing.T) {
 	}
 	b.Identity.Name = "edge"
 	a.Observed, b.Observed = at.Add(time.Minute), at.Add(time.Minute)
-	l.save(t, a, b)
+	batch := l.save(t, a, b)
+	body := diagnosticCLI(t, l.home, ExitError, "edge", "GE1/0/1", "--detail")
+	for _, ip := range []string{"192.0.2.1", "192.0.2.2"} {
+		if !strings.Contains(body, "swtele port "+ip+" GE1/0/1 --detail --batch "+batch) {
+			t.Fatal(body)
+		}
+	}
+	raw := diagnosticCLI(t, l.home, ExitError, "port", "edge", "GE1/0/1", "--json")
+	var doc struct {
+		Status   string
+		Result   []observedPort
+		Evidence struct {
+			Batch      string
+			Candidates []struct{ Mgmt string }
+		}
+	}
+	if json.Unmarshal([]byte(raw), &doc) != nil || doc.Status != "partial" || doc.Result == nil || len(doc.Result) != 0 || doc.Evidence.Batch != batch || len(doc.Evidence.Candidates) != 2 || doc.Evidence.Candidates[1].Mgmt != "192.0.2.2" {
+		t.Fatal(raw)
+	}
 	for _, args := range [][]string{
-		{"edge", "GE1/0/1"}, {"edge*", "GE1/0/1"}, {"edge", "GE1/0/*"}, {"192.0.2.1", "GE1/0/99"}, {"edge", "GE1/0/1", "--port", "GE1/0/2"},
+		{"edge*", "GE1/0/1"}, {"edge", "GE1/0/*"}, {"192.0.2.1", "GE1/0/99"}, {"edge", "GE1/0/1", "--port", "GE1/0/2"},
 	} {
 		diagnosticCLI(t, l.home, ExitUsage, append([]string{"port"}, args...)...)
 	}

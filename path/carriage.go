@@ -1,8 +1,6 @@
 package path
 
 import (
-	"strings"
-
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/topology"
 )
@@ -20,7 +18,7 @@ func LinkCarriage(a, b topology.End, vlan int) string {
 	if tag == "blocked" {
 		return tag
 	}
-	if out.state != "allowed" || in.state != "allowed" {
+	if out.state != "allowed" || in.state != "allowed" || out.conflict(in) {
 		return "unknown"
 	}
 	return tag
@@ -60,6 +58,15 @@ func tagCarriage(out, in *swtele.Switchport, vlan int) string {
 type portAssessment struct {
 	sw            *swtele.Switchport
 	state, reason string
+	group         *swtele.Aggregate
+	link          *swtele.AggMember
+}
+
+func (a *portAssessment) conflict(b portAssessment) bool {
+	if a.link == nil || b.link == nil {
+		return false
+	}
+	return a.link.PartnerConflict(*b.link, b.group.SystemID) || b.link.PartnerConflict(*a.link, a.group.SystemID)
 }
 
 func (a *portAssessment) record(state, reason string) {
@@ -94,7 +101,7 @@ func assessPort(end topology.End, vlan int) portAssessment {
 		a.sw = i.Switching
 	}
 	a.membership(vlan)
-	a.spanningTree(&d.L2.STP, end.Port, logical)
+	a.spanningTree(&d.L2.STP, end.Port, logical, vlan)
 	return a
 }
 
@@ -118,6 +125,10 @@ func (a *portAssessment) membership(vlan int) {
 		a.record("blocked", "三层端口不承载二层 VLAN")
 	case sw.Allowed != nil && !sw.Allowed.Contains(vlan):
 		a.record("blocked", "端口未放行此 VLAN")
+	case sw.Disabled != nil && sw.Disabled.Contains(vlan):
+		a.record("blocked", "此 VLAN 已在端口上禁用")
+	case sw.Passing != nil && !sw.Passing.Contains(vlan):
+		a.record("blocked", "此 VLAN 未在端口上生效")
 	case sw.Mode == swtele.ModeAccess:
 		if !sw.PVID.OK {
 			a.record("unknown", "缺少接入口 PVID")
@@ -139,10 +150,12 @@ func (a *portAssessment) member(d *swtele.Device, i *swtele.Interface) {
 		a.record("blocked", "聚合成员未选中")
 		return
 	}
-	for _, member := range group.Members {
+	for j := range group.Members {
+		member := &group.Members[j]
 		if swtele.InterfaceKey(member.Port) != i.Key() {
 			continue
 		}
+		a.group, a.link = group, member
 		if group.Mode == swtele.AggLACP && (member.Flags == "" || member.PartnerFlags == "") {
 			a.record("unknown", "LACP 收发状态待核实")
 		}
@@ -150,9 +163,7 @@ func (a *portAssessment) member(d *swtele.Device, i *swtele.Interface) {
 			a.record("blocked", "LACP 未同步或收发未就绪")
 		}
 	}
-	if group.MinLinks.OK && len(group.Selected()) < group.MinLinks.V {
-		a.record("blocked", "选中成员不足最小活动成员数")
-	}
+	a.logicalGroup(d, group.Name)
 }
 
 // Some platforms advertise the logical interface instead of a member.
@@ -161,6 +172,10 @@ func (a *portAssessment) logicalGroup(d *swtele.Device, name string) {
 	group := d.Aggregate(name)
 	if group == nil || len(group.Members) == 0 {
 		a.record("unknown", "缺少聚合成员观测")
+		return
+	}
+	if group.ForwardingDown() || group.Routed() {
+		a.record("blocked", "聚合组未运行或为三层接口")
 		return
 	}
 	eligible, uncertain := 0, false
@@ -189,37 +204,5 @@ func (a *portAssessment) logicalGroup(d *swtele.Device, name string) {
 		} else {
 			a.record("blocked", "活动聚合成员不足")
 		}
-	}
-}
-
-func (a *portAssessment) spanningTree(stp *swtele.STP, port, logical string) {
-	port, logical = swtele.InterfaceKey(port), swtele.InterfaceKey(logical)
-	mode := strings.ToLower(strings.TrimSpace(stp.Mode))
-	single := mode == "stp" || mode == "rstp"
-	checked := !stp.Enabled.Or(true)
-	for _, p := range stp.Ports {
-		key := swtele.InterfaceKey(p.Port)
-		if key != port && key != logical {
-			continue
-		}
-		if p.Down {
-			a.record("blocked", "生成树保护已关闭端口")
-			return
-		}
-		// The model has no VLAN-to-instance mapping. An MST or PVST row
-		// may be for another VLAN, including when it says discarding.
-		if !single || key != logical {
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(p.State)) {
-		case "blocking", "discarding", "blocked", "learning", "listening", "disabled":
-			a.record("blocked", "生成树未转发")
-			return
-		case "forwarding":
-			checked = true
-		}
-	}
-	if !checked {
-		a.record("unknown", "缺少此 VLAN 对应的生成树转发状态")
 	}
 }

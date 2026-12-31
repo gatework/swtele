@@ -174,7 +174,7 @@ func (x *Locator) Locate(query string) Location {
 	} else if x.ownedMAC(&loc) {
 		return loc
 	}
-	x.place(&loc)
+	x.place(&loc, ip.IsValid())
 	if len(loc.Access) > 1 {
 		loc.VPC = x.vpcCandidate(&loc)
 		if loc.VPC == nil {
@@ -363,7 +363,7 @@ func (x *Locator) sightings(includeCandidates bool, ip netip.Addr, mac swtele.MA
 			if scoped.ownedAddress(&loc) {
 				continue
 			}
-			scoped.place(&loc)
+			scoped.place(&loc, true)
 			if s, ok := scoped.sighting(&loc, n.site, n.vrf, n.vlan, includeCandidates); ok {
 				out = append(out, s)
 			}
@@ -399,7 +399,7 @@ func (x *Locator) conflictSightings(loc Location, site, vrf string, vlan int) []
 	for _, mac := range order {
 		s := byMAC[mac]
 		l := s.Location()
-		x.place(&l)
+		x.place(&l, true)
 		s.Ports = slices.Concat(l.Access, l.Candidates)
 		rows = append(rows, *s)
 	}
@@ -474,7 +474,8 @@ func (x *Locator) resolveIP(loc *Location, includeGateways bool) {
 // ports. A port facing a managed device is transit even when that device
 // has aged the entry out: the endpoint sits further along. Edge ports, and
 // ports facing an unmanaged neighbor (an AP, a desk switch), are terminal.
-func (x *Locator) place(loc *Location) {
+func (x *Locator) place(loc *Location, byIP bool) {
+	bindings, missingARP := x.supportingBindings(loc, byIP)
 	if virtualMAC(loc.MAC) {
 		loc.Notes = append(loc.Notes, "该 MAC 为 VRRP/HSRP 虚拟网关地址")
 	}
@@ -505,7 +506,12 @@ func (x *Locator) place(loc *Location) {
 		case peer.Device != nil, p.Role == string(topology.RoleStack), p.Role == string(topology.RoleUnused):
 			loc.Path = append(loc.Path, p)
 		case p.Role == string(topology.RoleEdge), p.Role == string(topology.RoleInfra) && hasPeer:
-			if p.Reason = x.attachmentEvidence(loc.Bindings, r.Device, &p, hasPeer); p.Reason != "" {
+			if missingARP {
+				p.Reason = "ARP 表不完整，地址绑定待核实"
+			} else {
+				p.Reason = x.attachmentEvidence(bindings, r.Device, &p, hasPeer)
+			}
+			if p.Reason != "" {
 				loc.Candidates = append(loc.Candidates, p)
 			} else {
 				loc.Access = append(loc.Access, p)
@@ -665,4 +671,22 @@ func (x *Locator) pickGateways(loc *Location) {
 	if len(gw) > 0 {
 		loc.Gateways, loc.Seen = gw, append(loc.Seen, rest...)
 	}
+}
+
+// A partial reporter can contribute a candidate or a conflict, but cannot
+// establish a unique address binding. The complete reporter must also pass
+// attachmentEvidence's time window and adjacency checks.
+func (x *Locator) supportingBindings(loc *Location, byIP bool) ([]Binding, bool) {
+	var bindings []Binding
+	for _, b := range loc.Bindings {
+		if d := x.l.Device(b.Mgmt); d != nil && d.Coverage.Complete(swtele.DimARP) {
+			bindings = append(bindings, b)
+		}
+	}
+	needARP := byIP || x.options.VRF != "" && len(loc.Bindings) != 0
+	if needARP && len(bindings) == 0 {
+		loc.Notes = append(loc.Notes, "ARP 表不完整，地址绑定待核实")
+		return nil, true
+	}
+	return bindings, false
 }

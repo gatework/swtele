@@ -4,7 +4,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/topology"
 )
@@ -42,7 +41,7 @@ func portEvidence(d *swtele.Device, port string, peer bool) []time.Time {
 }
 
 func (x *Locator) attachmentEvidence(bindings []Binding, edge *swtele.Device, p *Port, peer bool) string {
-	if s := edge.Coverage.Status(swtele.DimMAC); s == evidence.StatusPartial || s == evidence.StatusFailed || s == evidence.StatusUnsupported {
+	if !edge.Coverage.Complete(swtele.DimMAC) {
 		return "MAC 表不完整，无法确认唯一接入口"
 	}
 	if len(bindings) > 0 && !slices.ContainsFunc(bindings, func(b Binding) bool { return x.g.Connected(x.l.Device(b.Mgmt), edge) }) {
@@ -76,7 +75,7 @@ func (x *Locator) attachmentEvidence(bindings []Binding, edge *swtele.Device, p 
 // lookup after an external observation has widened its required interval.
 func (x *Locator) BindingConnected(b Binding, p Port, w topology.Window) bool {
 	from, to := x.l.Device(b.Mgmt), x.l.Device(p.Mgmt)
-	if from == nil || to == nil {
+	if from == nil || to == nil || !from.Coverage.Complete(swtele.DimARP) {
 		return false
 	}
 	if x.options.MaxSkew <= 0 {

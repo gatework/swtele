@@ -242,7 +242,7 @@ func decodePortChannel(ctx context.Context, doc *clidoc.Doc, st *state) error {
 		doc.Issue("missing_port_channel_header", nil)
 	}
 	for _, g := range summary.Groups {
-		a := swtele.Aggregate{Name: longName(g.Name), Mode: swtele.AggStatic}
+		a := swtele.Aggregate{Name: longName(g.Name), Mode: swtele.AggStatic, Status: string(g.State)}
 		a.MinLinks = st.minLinks[swtele.InterfaceKey(a.Name)]
 		if g.Protocol == nxparse.LACP {
 			a.Mode = swtele.AggLACP

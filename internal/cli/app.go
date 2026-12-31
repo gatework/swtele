@@ -55,6 +55,7 @@ type Env struct {
 }
 
 type app struct {
+	summary         bool
 	lastWatch       watchPublication
 	command         *cobra.Command
 	parallel        int
@@ -79,7 +80,17 @@ type app struct {
 }
 
 // Run executes args and returns the exit code.
-func Run(ctx context.Context, args []string, env Env) (exitCode int) {
+func Run(ctx context.Context, args []string, env Env) int {
+	// Linked invocations have already passed operation and argument validation.
+	if env.existingInventory {
+		return (Entry{Args: args}).Run(ctx, env)
+	}
+	return Prepare(args).Run(ctx, env) //nolint:contextcheck // Prepare builds offline metadata only. Cobra receives ctx in Entry.Run.
+}
+
+// Run executes the already resolved entry without a second argument rewrite.
+func (entry Entry) Run(ctx context.Context, env Env) (exitCode int) {
+	args := entry.Args
 	ctx = term.WithRequest(ctx)
 	if env.Now == nil {
 		env.Now = time.Now
@@ -88,12 +99,12 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 	output := delivery.Output
 	defer delivery.Finish(&exitCode)
 	env.Stdout = output
-	a := &app{env: env}
+	a := &app{env: env, summary: entry.summary}
 	root := a.root() //nolint:contextcheck // cobra hands ctx to every command through cmd.Context()
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return fmt.Errorf("%w: %w", ncli.ErrUsage, err) })
 	(ncli.Workflows{
 		Query:    []string{"inventory", "network", "assets", "devices", "device", "port", "locate", "endpoints", "discover", "path", "route", "topology"},
-		Inspect:  []string{"patrol", "review", "situation", "telemetry", "duty", "intent", "drift", "measurement", "dependencies", "redundancy", "impact", "doctor", "diagnose", "silence", "capacity", "errors", "flap", "health", "optics", "report", "risk", "trend"},
+		Inspect:  []string{"patrol", "review", "situation", "telemetry", "duty", "intent", "drift", "measurement", "dependencies", "redundancy", "impact", "maintenance", "doctor", "diagnose", "silence", "capacity", "errors", "flap", "health", "optics", "report", "risk", "trend"},
 		Collect:  []string{"collect", "watch"},
 		Evidence: []string{"cache", "snapshot", "evidence", "ledger", "history"},
 		Settings: []string{"settings"},
@@ -123,18 +134,11 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 			err = errors.Join(err, a.readErr)
 		}
 	}
-	err = a.readHint(output, err)
+	err = a.readHint(ctx, output, err)
 	err = publicError(err)
 	ncli.ConfigureFailure(output, cmd, args, err)
-	diagnose := func() {
-		if token, ok := output.FailureDiagnostic(ncli.ExitCode(err)); ok {
-			if env.Stderr != nil {
-				log, _ := nboot.Logger(env.Stderr, "error", true)
-				log.ErrorContext(ctx, "command failed", "module", bootstrap.App, "request_id", term.RequestID(ctx), "issue", token, "exit_code", ncli.ExitCode(err))
-			}
-			return
-		}
-		fmt.Fprintln(env.Stderr, errText(err))
+	if status, ok := errors.AsType[reportedOutcomeError](err); ok && a.readErr == nil {
+		return status.ExitStatus()
 	}
 	switch {
 	case err == nil && a.thresholdHit:
@@ -143,15 +147,30 @@ func Run(ctx context.Context, args []string, env Env) (exitCode int) {
 		return ncli.ExitCode(nil)
 	case errors.Is(err, context.Canceled):
 		if _, committed := errors.AsType[*workflow.BatchCommittedError](err); committed {
-			diagnose()
+			a.printFailure(ctx, output, err)
 		}
 		return ncli.ExitCode(err)
 	case errors.Is(err, errFindings):
 		return ExitFindings
 	default:
-		diagnose()
+		a.printFailure(ctx, output, err)
 		return ncli.ExitCode(err)
 	}
+}
+
+func (a *app) printFailure(ctx context.Context, output *term.CommandOutput, err error) {
+	if token, ok := output.FailureDiagnostic(ncli.ExitCode(err)); ok {
+		if a.env.Stderr != nil {
+			log, _ := nboot.Logger(a.env.Stderr, "error", true)
+			log.ErrorContext(ctx, "command failed", "module", bootstrap.App, "request_id", term.RequestID(ctx), "issue", token, "exit_code", ncli.ExitCode(err))
+		}
+		return
+	}
+	message := errText(err)
+	if a.env.Suite {
+		message = strings.Replace(message, errUsageHint, "（运行 netops swtele --help 查看用法）", 1)
+	}
+	fmt.Fprintln(a.env.Stderr, message)
 }
 
 func validatePatrolFlags(cmd *cobra.Command) error {
@@ -171,16 +190,6 @@ func (a *app) commandPrefix() []string {
 		return []string{"netops", "swtele"}
 	}
 	return []string{"swtele"}
-}
-
-func (a *app) suiteExamples(cmd *cobra.Command) {
-	if !a.env.Suite {
-		return
-	}
-	cmd.Example = strings.ReplaceAll(cmd.Example, "  swtele ", "  netops swtele ")
-	for _, c := range cmd.Commands() {
-		a.suiteExamples(c)
-	}
 }
 
 func (a *app) root() *cobra.Command {
@@ -251,7 +260,7 @@ func (a *app) root() *cobra.Command {
 		rf(a.findingsCmd("health [选择器...]", "运行", shortHealth, []string{"health.", "stack.", "lag.", "routing.", "stp."}, "  swtele health --severity high"), dimsHealth, nil))
 	a.addAtomicQueries(root)
 	a.registerArchive(root)
-	a.suiteExamples(root)
+	ncli.SetHelpProgram(root, a.commandPrefix()...)
 	return root
 }
 
@@ -355,7 +364,7 @@ type readHintError struct {
 
 func (e *readHintError) Error() string { return e.text }
 func (e *readHintError) Unwrap() error { return e.cause }
-func (a *app) readHint(output *term.CommandOutput, err error) error {
+func (a *app) readHint(ctx context.Context, output *term.CommandOutput, err error) error {
 	if a.historicalQuery || !errors.Is(err, ledger.ErrNoBatch) || a.env.existingInventory || errors.Is(err, operator.ErrDenied) {
 		return err
 	}
@@ -368,6 +377,21 @@ func (a *app) readHint(output *term.CommandOutput, err error) error {
 	if a.offline && a.batch == "" {
 		args = []string{"snapshot", "list"}
 		message = "暂无台账，先检查已有快照。"
+	}
+	if a.summary && a.batch == "" && !a.offline {
+		// A pinned read never needs current inventory. Inspect it locally only
+		// after proving there is no publication to show.
+		local := *a
+		local.offline, local.res = true, nil
+		r, loadErr := local.openResources(ctx, bootstrap.Settings{ReadOnly: true, Query: true, ExistingInventory: true, NativeOnly: true})
+		switch {
+		case loadErr != nil:
+			args = []string{"settings", "show"}
+			message = "暂无台账，无法读取本地设备清单，请核对当前环境的清单配置。"
+		case r.Inventory == nil || r.Inventory.Len() == 0:
+			args = []string{"inventory", "list"}
+			message = "暂无台账，当前环境的设备清单为空。请先核对清单并添加设备。"
+		}
 	}
 	next := a.diagnosticCommand(nil, "", args...)
 	// Never echo file names or credential paths into machine diagnostics.

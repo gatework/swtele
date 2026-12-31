@@ -27,12 +27,18 @@ func MainSuite(args []string) int {
 }
 
 func mainArgs(args []string, suite bool) int {
-	return ncli.RunAppProcessArgs("swtele", args, Commands, nil, func(ctx context.Context) int {
-		return run(ctx, args, suite)
+	entry := cli.Prepare(args)
+	commands := Commands
+	if suite {
+		commands = SuiteCommands
+	}
+	return ncli.RunAppProcessArgs("swtele", entry.Args, commands, nil, func(ctx context.Context) int {
+		return run(ctx, entry, suite)
 	})
 }
 
-func run(ctx context.Context, args []string, suite bool) int {
+func run(ctx context.Context, entry cli.Entry, suite bool) int {
+	args := entry.Args
 	home, _ := os.UserHomeDir()
 	env := cli.Env{Suite: suite, Stdout: os.Stdout, Stderr: os.Stderr, Environ: nboot.Environ(os.Environ()), Home: home}
 	if foregroundCollection(args, env.Environ) {
@@ -49,7 +55,7 @@ func run(ctx context.Context, args []string, suite bool) int {
 		}
 		ctx = limited
 	}
-	return cli.Run(ctx, args, env)
+	return entry.Run(ctx, env)
 }
 
 func foregroundCollection(args []string, env map[string]string) bool {
@@ -58,3 +64,10 @@ func foregroundCollection(args []string, env map[string]string) bool {
 
 // Commands exposes a fresh tree for offline discovery without starting the application.
 func Commands() *cobra.Command { return cli.OperatorCommands() }
+
+// SuiteCommands keeps offline examples copyable when mounted below netops.
+func SuiteCommands() *cobra.Command {
+	root := Commands()
+	ncli.SetHelpProgram(root, "netops", "swtele")
+	return root
+}
