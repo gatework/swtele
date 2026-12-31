@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gatework/netops/v2/assess"
 	"github.com/gatework/netops/v2/evidence"
@@ -16,15 +17,23 @@ import (
 
 // Do not interpret a skipped rule as a clean result. A narrow acquisition
 // need not cover unrelated disabled, unsupported or unrequested checks.
-func (s *patrolSide) coverage(p *patrol.Report) map[string]int {
+func (s *patrolSide) coverage(p *patrol.Report, clock func(d *swtele.Device, c evidence.Coverage, id assess.RuleID) string) map[string]int {
 	totals := make(map[string]int)
 	for _, row := range s.devices {
 		d := row.assessment.Device
 		covered := check.Coverage(s.round.Coverage(d))
 		for _, r := range row.assessment.Assessment.Rules {
 			key := patrolRuleCoverage(r, covered)
-			if (key == "passed" || key == "findings") && counterRule(r.Rule) && !s.counterInterval(d) {
-				key = "missing_baseline"
+			if r.State == assess.RuleRan {
+				if clock != nil {
+					if gap := clock(d, covered, r.Rule); gap != "" {
+						totals[gap]++
+						continue
+					}
+				}
+				if counterRule(r.Rule) && !s.counterInterval(d) {
+					key = "missing_baseline"
+				}
 			}
 			totals[key]++
 		}
@@ -32,6 +41,11 @@ func (s *patrolSide) coverage(p *patrol.Report) map[string]int {
 	for _, g := range []struct{ key, code string }{{"failed", "assessment_failed"}, {"incomplete", "incomplete_assessment"}, {"missing_baseline", "missing_baseline"}} {
 		if totals[g.key] > 0 {
 			p.Gaps = append(p.Gaps, g.code)
+		}
+	}
+	for _, code := range []string{"future_evidence", "missing_proof", "incomplete_assessment", "stale_evidence"} {
+		if totals[code] > 0 {
+			p.Gaps = append(p.Gaps, code)
 		}
 	}
 	if len(s.devices) > 0 && totals["passed"]+totals["findings"] == 0 {
@@ -174,4 +188,33 @@ func correlatePorts(p *patrol.Report, b patrolSide, keys []findingID) {
 			}
 		}
 	}
+}
+
+// For a routing rule the catalog uses a synthetic dimension. A clean
+// outcome covers every complete protocol, while an individual peer
+// finding uses only its own protocol in patrolClock.
+func ruleClock(q patrol.Query, d *swtele.Device, c evidence.Coverage, dims []evidence.Dimension, runtime time.Duration) string {
+	gap := ""
+	for _, dim := range dims {
+		if !c.Complete(dim) {
+			return "incomplete_assessment"
+		}
+		actual := []evidence.Dimension{dim}
+		if dim == check.DimRoutingPeers {
+			actual = []evidence.Dimension{swtele.DimBGP, swtele.DimOSPF}
+		}
+		for _, sample := range actual {
+			if !c.Complete(sample) {
+				continue
+			}
+			reason := patrolAge(q.Now, d.CollectedAt(sample), patrolTTL(q.Profile, sample, runtime))
+			if reason != "" {
+				if reason != "stale_evidence" {
+					return reason
+				}
+				gap = reason
+			}
+		}
+	}
+	return gap
 }
