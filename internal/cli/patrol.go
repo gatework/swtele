@@ -51,7 +51,10 @@ func Patrol(ctx context.Context, q patrol.Query) (patrol.Report, error) {
 	if err != nil {
 		return patrol.Report{}, err
 	}
-	if q.Scheduled && (!matchesReceipt(before, q.BeforeRound) || !matchesReceipt(after, q.AfterRound)) {
+	// A single scheduler receipt can support a current observation even
+	// when there is no predecessor. Bind each supplied side independently.
+	if (q.Scheduled || q.AfterRound.Job != "") && !matchesReceipt(after, q.AfterRound) ||
+		(q.Scheduled || q.BeforeRound.Job != "") && !matchesReceipt(before, q.BeforeRound) {
 		return patrol.Report{Gaps: []string{"ledger_receipt_mismatch"}}, nil
 	}
 	return patrolReport(ctx, q, before, after)
@@ -162,21 +165,28 @@ func comparePatrol(ctx context.Context, q patrol.Query, before, after bootstrap.
 	for _, m := range catalog.Metas() {
 		metas[m.ID] = m
 	}
-	p.Coverage = b.coverage(&p)
-	if q.Before != "" {
-		a.coverage(&p)
-	}
 	ttl := nboot.DefaultRuntimeTTL
 	if q.Profile != nil {
 		ttl = cmp.Or(q.Profile.RuntimeTTL, ttl)
 	}
+	// The baseline is historical. Only the current side must satisfy
+	// the freshness policy, and only for dimensions the rule used.
+	p.Coverage = b.coverage(&p, func(d *swtele.Device, c evidence.Coverage, id assess.RuleID) string {
+		m, ok := metas[id]
+		if !ok || len(m.Requires) == 0 {
+			return patrolAge(q.Now, after.At, ttl)
+		}
+		return ruleClock(q, d, c, m.Requires, ttl)
+	})
+	if q.Before != "" {
+		a.coverage(&p, nil)
+	}
+	if p.Coverage["passed"]+p.Coverage["findings"] == 0 {
+		p.Comparable = false
+	}
 	if after.At.After(q.Now) || after.At.IsZero() {
 		p.Comparable = false
 		p.Gaps = append(p.Gaps, "invalid_evidence_time")
-	}
-	if q.Now.Sub(after.At) > ttl {
-		p.Comparable = false
-		p.Gaps = append(p.Gaps, "stale_evidence")
 	}
 	all, keys := patrolFindings(a, b)
 	for _, key := range keys {
@@ -313,8 +323,11 @@ func projectRisk(p *patrol.Report, q patrol.Query, a, b patrolSide, key findingI
 		item.Evidence = append(item.Evidence, p.After)
 	}
 	reason := patrolClock(q, b, f, m.Requires, ttl)
-	if present && !p.ObservedAt.After(q.Now) && !p.ObservedAt.IsZero() && (reason == "" || reason == "stale_evidence") {
-		item.Status, item.Impact = "fail", 1
+	if reason == "" && len(m.Requires) == 0 {
+		reason = patrolAge(q.Now, p.ObservedAt, ttl)
+	}
+	if present && !p.ObservedAt.After(q.Now) && !p.ObservedAt.IsZero() {
+		projectFailure(&item, reason)
 	}
 	if reason != "" {
 		item.Gaps = append(item.Gaps, reason)
@@ -352,6 +365,16 @@ func projectRisk(p *patrol.Report, q patrol.Query, a, b patrolSide, key findingI
 		item.Change = "persistent"
 	}
 	return item
+}
+
+// Expired findings stay visible, but only fresh evidence establishes impact.
+func projectFailure(item *patrol.Item, gap string) {
+	switch gap {
+	case "":
+		item.Status, item.Impact = "fail", 1
+	case "stale_evidence":
+		item.Status, item.Confirmation = "fail", "needs_verification"
+	}
 }
 
 func patrolGap(a, b patrolSide, src workflow.DeviceAssessment, f assess.Finding, requires []evidence.Dimension) string {
@@ -424,18 +447,28 @@ func patrolClock(q patrol.Query, b patrolSide, f assess.Finding, requires []evid
 		}
 		for _, dim := range requires {
 			dim = patrolDimension(f, dim)
-			at := after.Device.CollectedAt(dim)
-			switch {
-			case !b.round.Status(after.Device, dim).Complete():
+			if !b.round.Status(after.Device, dim).Complete() {
 				return "incomplete_assessment"
-			case at.IsZero():
-				return "missing_proof"
-			case at.After(q.Now):
-				return "future_evidence"
-			case q.Now.Sub(at) > patrolTTL(q.Profile, dim, runtime):
-				gap = "stale_evidence"
+			}
+			if reason := patrolAge(q.Now, after.Device.CollectedAt(dim), patrolTTL(q.Profile, dim, runtime)); reason != "" {
+				if reason != "stale_evidence" {
+					return reason
+				}
+				gap = reason
 			}
 		}
 	}
 	return gap
+}
+
+func patrolAge(now, at time.Time, ttl time.Duration) string {
+	switch {
+	case at.IsZero():
+		return "missing_proof"
+	case at.After(now):
+		return "future_evidence"
+	case now.Sub(at) > ttl:
+		return "stale_evidence"
+	}
+	return ""
 }

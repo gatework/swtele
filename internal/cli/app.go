@@ -173,18 +173,6 @@ func (a *app) printFailure(ctx context.Context, output *term.CommandOutput, err 
 	fmt.Fprintln(a.env.Stderr, message)
 }
 
-func validatePatrolFlags(cmd *cobra.Command) error {
-	if cmd.Name() != "patrol" && cmd.Name() != "review" {
-		return nil
-	}
-	for _, name := range []string{"batch", "settings", "no-settings", "env-file", "parallel", "fail-on"} {
-		if cmd.Flags().Changed(name) {
-			return fmt.Errorf("%w: patrol 不支持 --%s，请用 --environment 并按需指定 --before、--after", ncli.ErrUsage, name)
-		}
-	}
-	return nil
-}
-
 func (a *app) commandPrefix() []string {
 	if a.env.Suite {
 		return []string{"netops", "swtele"}
@@ -200,9 +188,6 @@ func (a *app) root() *cobra.Command {
 	root.PersistentFlags().IntVar(&a.parallel, "parallel", 0, "在线采集并发设备数")
 	root.PersistentFlags().BoolVar(&a.offline, "offline", false, "只读取本地证据")
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
-		if err := validatePatrolFlags(cmd); err != nil {
-			return err
-		}
 		a.historicalQuery = cmd.Flags().Changed("at")
 		configureListResult(cmd)
 		if err := validateQuery(cmd, args); err != nil {
@@ -246,8 +231,13 @@ func (a *app) root() *cobra.Command {
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	ledger := &cobra.Command{Use: "ledger", Short: "管理设备台账批次"}
 	ledger.AddCommand(a.buildCmd(), a.batchesCmd(), a.diffCmd())
-	root.AddCommand(patrol.ReviewCommand("swtele", Patrol, nboot.Env{App: "swtele", Home: a.env.Home, Environ: a.env.Environ}))
-	root.AddCommand(patrol.Command("swtele", Patrol, nboot.Env{App: "swtele", Home: a.env.Home, Environ: a.env.Environ}))
+	layout := nboot.Env{App: "swtele", Home: a.env.Home, Environ: a.env.Environ}
+	duty := patrol.Command("swtele", Patrol, layout)
+	review := patrol.ReviewCommand("swtele", Patrol, layout)
+	for _, cmd := range []*cobra.Command{duty, review} {
+		ncli.ExcludeInheritedFlags(cmd, "batch", "settings", "no-settings", "env-file", "parallel", "fail-on")
+	}
+	root.AddCommand(duty, review)
 	root.AddCommand(a.settingsCommand(), a.evidenceCmd(), a.diagnoseCmd(), a.dutyCmd(), a.situationCmd(), a.telemetryCmd(), a.doctorCmd(), a.silenceCmd())
 	root.AddCommand(a.cacheCommand(cachecmd.Command), a.cacheCommand(cachecmd.Snapshots), ledger, a.inventoryCmd(), a.networkCmd(),
 		rf(a.devicesCmd(), dimsAll, nil), rf(a.deviceCmd(), dimsAll, nil),
