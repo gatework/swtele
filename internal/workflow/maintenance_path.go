@@ -34,11 +34,17 @@ func (w *withdrawal) removed(e topology.End) (bool, string) {
 	if b == nil || b.ActiveAfter == nil {
 		return false, "member_state_unknown"
 	}
-	if *b.ActiveAfter == 0 || slices.Contains(b.Risks, "min_links") {
+	if *b.ActiveAfter == 0 || slices.Contains(b.Risks, "min_links") || slices.Contains(w.report.Risks, "peer_min_links") {
 		return true, ""
 	}
-	if slices.Contains(b.Gaps, "lacp_unverified") || slices.Contains(b.Risks, "lacp_unhealthy") {
-		return false, "lacp_unverified"
+	if w.peerGap != "" {
+		return false, w.peerGap
+	}
+	if slices.Contains(w.report.Gaps, "peer_min_links_unknown") {
+		return false, "peer_min_links_unknown"
+	}
+	if gap := w.report.lacpGap(); gap != "" {
+		return false, gap
 	}
 	if slices.Contains(b.Gaps, "min_links_unknown") {
 		return false, "min_links_unknown"
@@ -47,6 +53,9 @@ func (w *withdrawal) removed(e topology.End) (bool, string) {
 }
 
 func (w *withdrawal) edge(l topology.Link, window topology.Window, vlan int, physical, after bool) (topology.Window, string, bool) {
+	if w.peerGap == "peer_bundle_conflict" && (w.affected(l.A) || w.affected(l.B)) {
+		return window, w.peerGap, false
+	}
 	if after {
 		for _, e := range []topology.End{l.A, l.B} {
 			if cut, gap := w.removed(e); cut || gap != "" {
@@ -55,7 +64,7 @@ func (w *withdrawal) edge(l topology.Link, window topology.Window, vlan int, phy
 		}
 	}
 	if l.B.Device == nil {
-		if l.State == topology.Unmanaged && w.v.Graph.Role(l.A.Device, l.A.Port) == topology.RoleEdge {
+		if l.State == topology.Unmanaged && (w.v.Graph.Role(l.A.Device, l.A.Port) == topology.RoleEdge || w.apUplink(l.A.Device, l.A.Port)) {
 			return window, "", false
 		}
 		return window, "neighbor_" + string(l.State), false
@@ -72,7 +81,7 @@ func (w *withdrawal) edge(l topology.Link, window topology.Window, vlan int, phy
 		return next, gap, false
 	}
 	if physical {
-		return next, "", true
+		return physicalCarriage(l, next)
 	}
 	out, in := path.LinkCarriage(l.A, l.B, vlan), path.LinkCarriage(l.B, l.A, vlan)
 	if out == "blocked" || in == "blocked" {
@@ -80,6 +89,21 @@ func (w *withdrawal) edge(l topology.Link, window topology.Window, vlan int, phy
 	}
 	if out != "allowed" || in != "allowed" {
 		return next, "carriage_unverified", false
+	}
+	return next, "", true
+}
+
+func physicalCarriage(l topology.Link, next topology.Window) (topology.Window, string, bool) {
+	// The fallback is physical adjacency only. Even this weaker
+	// witness needs two operational ends, not just a cached LLDP row.
+	for _, end := range []topology.End{l.A, l.B} {
+		i := end.Device.Interfaces.Get(end.Port)
+		if i == nil || i.Oper == swtele.StateUnknown {
+			return next, "port_incomplete", false
+		}
+		if i.ForwardingDown() {
+			return next, "", false
+		}
 	}
 	return next, "", true
 }
@@ -112,13 +136,13 @@ func (w *withdrawal) walk(ctx context.Context, origin *swtele.Device, g goal, vl
 			slices.Reverse(links)
 			return reach{state: "reachable", path: links}
 		}
-		if ctx.Err() != nil || w.budget <= 0 {
+		if ctx.Err() != nil || (*w.budget) <= 0 {
 			return reach{state: "unknown", gaps: []string{"traversal_limit"}}
 		}
 		addCode(&gaps, w.ref(cur.device, swtele.DimNeighbors).Gap)
 		for _, l := range w.v.Graph.LinksOf(cur.device) {
-			w.budget--
-			if w.budget < 0 {
+			(*w.budget)--
+			if (*w.budget) < 0 {
 				return reach{state: "unknown", gaps: []string{"traversal_limit"}}
 			}
 			peer := l.B.Device
@@ -157,7 +181,16 @@ func (w *withdrawal) checkPath(ctx context.Context, d *swtele.Device, g goal, vl
 	a, b := w.walk(ctx, d, g, vlan, false, nil), w.walk(ctx, d, g, vlan, true, nil)
 	p.Before, p.After = a.state, b.state
 	p.BeforePath, p.AfterPath = publicHops(a.path), publicHops(b.path)
-	for _, gap := range slices.Concat(a.gaps, b.gaps) {
+	for _, gap := range a.gaps {
+		addCode(&p.Gaps, gap)
+	}
+	if g.kind == "gateway" && a.state == "reachable" && d != g.device {
+		exits := w.exits(ctx, d, g, &p, false)
+		p.ExitsBefore = &exits
+		p.ObservedSharedTransit = w.sharedOnWitness(ctx, &p, d, g, a)
+	}
+	p.observationGap = len(p.Gaps) > 0
+	for _, gap := range b.gaps {
 		addCode(&p.Gaps, gap)
 	}
 	switch {
@@ -166,10 +199,12 @@ func (w *withdrawal) checkPath(ctx context.Context, d *swtele.Device, g goal, vl
 		if a.state == "reachable" && (b.state == "removed" || b.state == "blocked") {
 			addCode(&p.Risks, "core_path_lost")
 		}
+	case a.state == "blocked":
+		p.State = "preexisting"
 	case a.state == "unknown" || b.state == "unknown":
 		p.State = "unknown"
-	case a.state != "reachable":
-		p.State = "preexisting"
+	case w.localEdge && slices.Contains(w.report.Risks, "local_attachment_removed"):
+		p.State, p.After, p.AfterPath = "lost", "removed", nil
 	case b.state != "reachable":
 		p.State = "lost"
 	default:
@@ -186,6 +221,24 @@ func (w *withdrawal) checkPath(ctx context.Context, d *swtele.Device, g goal, vl
 		w.checkExits(ctx, &p, d, g)
 	}
 	return p
+}
+
+// Record a mandatory transit before withdrawal independently of the
+// hypothetical path. An unknown alternative cannot prove a single point.
+func (w *withdrawal) sharedOnWitness(ctx context.Context, p *MaintenancePath, d *swtele.Device, g goal, a reach) string {
+	for _, l := range a.path {
+		if l.B.Device == g.device {
+			break
+		}
+		alt := w.walk(ctx, d, g, p.VLAN, false, l.B.Device)
+		switch alt.state {
+		case "blocked":
+			return swtele.ObservationKey(l.B.Device.Identity)
+		case "unknown":
+			addCode(&p.Gaps, "independence_unverified")
+		}
+	}
+	return ""
 }
 
 // Test each intermediate device on the surviving witness. Parallel cables
@@ -216,10 +269,16 @@ func (w *withdrawal) linkWindow(l topology.Link, next topology.Window, physical 
 		if reason := w.ref(e.Device, swtele.DimNeighbors).Gap; reason != "" {
 			return next, reason
 		}
-		if physical {
-			continue
+		dims := []evidence.Dimension{swtele.DimInterfaces}
+		if !physical {
+			if at := e.Device.L2.STP.ObservedThrough; !at.IsZero() {
+				if at.After(w.opts.Now) {
+					return next, "invalid_evidence_time"
+				}
+				next = next.With(at)
+			}
+			dims = append(dims, swtele.DimSTP)
 		}
-		dims := []evidence.Dimension{swtele.DimInterfaces, swtele.DimSTP}
 		if i := e.Device.Interfaces.Get(e.Port); i != nil && (i.Aggregate != "" || i.Kind == swtele.KindAggregate) {
 			dims = append(dims, swtele.DimAggregates)
 		}

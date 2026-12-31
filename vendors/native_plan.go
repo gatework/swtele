@@ -10,8 +10,6 @@ import (
 	"github.com/gatework/swtele/vendors/internal/clidoc"
 )
 
-//go:generate go -C ../../net-connector run $PWD/gendependent.go -out $PWD/dependent_generated.go
-
 // DependentRead is one vendor read gated by device configuration or discovered instances.
 type DependentRead struct {
 	ExceptModels []string

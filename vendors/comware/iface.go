@@ -355,6 +355,7 @@ func finishVLANs(i *swtele.Interface, b *ifBlock) {
 	}
 	sw := switching(i)
 	sw.Untagged = b.lists["untagged vlans"]
+	sw.Passing = b.lists["vlan passing"]
 	if permitted := b.lists["vlan permitted"]; permitted != nil {
 		sw.Allowed = permitted
 		return
@@ -388,20 +389,8 @@ func (b *ifBlock) addVLANs(doc *clidoc.Doc, l parse.Line, text string) {
 
 // vlanSet parses "1(default vlan), 2-998, 1000" and "None".
 func vlanSet(text string) (*set.Set[int], bool) {
-	if strings.EqualFold(text, "none") {
-		return &set.Set[int]{}, true
-	}
 	text = strings.TrimSuffix(strings.ReplaceAll(text, "(default vlan)", ""), ",")
-	s, err := set.Parse[int](text)
-	if err != nil || strings.TrimSpace(text) == "" {
-		return nil, false
-	}
-	for r := range s.All() {
-		if r.Min < 1 || r.Max > 4094 {
-			return nil, false
-		}
-	}
-	return &s, true
+	return clidoc.VLANList(text)
 }
 
 func switching(i *swtele.Interface) *swtele.Switchport {

@@ -5,11 +5,15 @@ const (
 	errPrefix    = "错误："
 	errUsageHint = "（运行 swtele --help 查看用法）"
 
-	shortRoot = "查询设备运行状态、定位终端并比较台账批次"
-	longRoot  = `按环境和设备查询端口、光功率、互联拓扑与风险。--offline 从本地证据读取，--live 读取设备当前状态。
+	shortRoot = "值班摘要、终端定位、端口诊断与维护影响评估"
+	longRoot  = `不带参数查看值班摘要。输入 IP、MAC 或设备名直接诊断，输入设备和端口查看该口状态。
+只读已有台账。补采需显式使用采集命令或诊断的 --collect，先加 --dry-run 预览。
 用 cache import 导入回显，以 ledger build --snapshot ID 生成历史批次。分析命令用 --batch BATCH 读取已解析的批次。`
-	rootExamples = `  swtele diag 192.0.2.10
-  swtele port edge01 GE1/0/1
+	rootExamples = `  swtele
+  swtele 192.0.2.10
+  swtele edge01 GE1/0/1
+  swtele diag edge01 GE1/0/1 --detail
+  swtele maintenance edge01 GE1/0/1
   swtele impact edge01 --port GE1/0/1 --maintenance
   swtele patrol
 

@@ -102,6 +102,10 @@ func (d *dutyOptions) run(cmd *cobra.Command, a *app, args []string) error {
 			Assessment *ruleCoverage `json:"assessment,omitempty"`
 		}{doc.Batch, page, d.assessment(a)})
 	}
+	if a.summary {
+		a.printDutySummary(cmd, doc)
+		return reportedStatus(doc.ResultStatus())
+	}
 	d.print(cmd, a, doc, page)
 	return nil
 }
@@ -167,6 +171,38 @@ func (d *dutyOptions) input(cmd *cobra.Command, a *app, s *session, args []strin
 	}
 	in.Snapshot, in.Records, in.Now = preview.snapshot, preview.rows, preview.now
 	return in, nil
+}
+
+// The landing view uses the same ordering, exclusions and evidence as duty.
+func (a *app) printDutySummary(cmd *cobra.Command, doc workflow.DutyReport) {
+	w := a.out()
+	s := doc.Summary
+	fmt.Fprintf(w, "网络值班摘要　环境 %s　批次 %s\n", term.SingleLine(doc.Environment), term.SingleLine(doc.Batch))
+	when := "未知"
+	if !doc.LastObserved.IsZero() {
+		age := a.env.Now().Sub(doc.LastObserved)
+		label := since(age)
+		if age < 0 {
+			label = "观测时间晚于当前时间，请核对时钟"
+		}
+		when = doc.LastObserved.Format(time.RFC3339) + "（" + label + "）"
+	}
+	fmt.Fprintf(w, "最近有效观测 %s　本批观测 %d/%d 台　接口缺口 %d　聚合缺口 %d\n", when, s.Devices-s.Unobserved, s.Devices, s.InterfaceGaps, s.AggregateGaps)
+	fmt.Fprintf(w, "优先处置 %d　待复核 %d　静默 %d\n", s.Urgent, s.Pending, s.Silenced)
+	next := []string{"duty", "--detail"}
+	if len(doc.Items) == 0 {
+		fmt.Fprintln(w, "暂无优先处置项。缺少观测不能判定为正常。")
+	} else {
+		x := doc.Items[0]
+		fmt.Fprintf(w, "优先查看 %s　%s\n", x.Priority, term.SingleLine(strings.TrimSpace(x.Device+" "+x.Mgmt+" "+x.Port)+"　"+x.Summary))
+		if x.Mgmt != "" {
+			next = []string{"diag", x.Mgmt, "--device"}
+			if x.Port != "" {
+				next = append(next, "--port", x.Port)
+			}
+		}
+	}
+	fmt.Fprintln(w, "下一步", a.diagnosticCommand(cmd, doc.Batch, next...))
 }
 
 func (d *dutyOptions) print(cmd *cobra.Command, a *app, doc workflow.DutyReport, page pageMetadata) {

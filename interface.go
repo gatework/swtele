@@ -122,12 +122,21 @@ func (i *Interface) NegotiationMismatch(peer *Interface) (speed, duplex bool) {
 // Up reports an operationally up interface.
 func (i *Interface) Up() bool { return i.Oper == StateUp }
 
+// ForwardingDown reports explicit evidence against traffic forwarding. A
+// physical link may still be up when its line protocol has failed.
+func (i *Interface) ForwardingDown() bool {
+	return i.Admin == StateDown || i.Protocol == StateDown || i.Oper != StateUnknown && !i.Up()
+}
+
 // Switchport is the layer-2 configuration of a port.
 type Switchport struct {
 	Mode PortMode `json:"mode,omitempty"`
 	PVID Opt[int] `json:"pvid,omitzero"`
 	// VLAN lists are nil when not observed. An explicit empty list is a known value.
-	Allowed  *set.Set[int] `json:"allowed,omitempty"`
+	Allowed *set.Set[int] `json:"allowed,omitempty"`
+	// Passing records the active VLAN list independently of permitted VLANs.
+	Passing  *set.Set[int] `json:"passing,omitempty"`
+	Disabled *set.Set[int] `json:"disabled,omitempty"` // VLANs explicitly err-disabled on this trunk.
 	Untagged *set.Set[int] `json:"untagged,omitempty"`
 }
 

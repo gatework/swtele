@@ -40,3 +40,17 @@
 - `go test . ./vendors/... ./adapter/snapshot ./operator` 在工作区验证合成回显、来源优先级、表编码、命令归属和快照校验。
 - `go test ./vendors -run '^$' -fuzz '^FuzzDecodeVendors$' -fuzztime 30s` 在六个平台的默认与可选清单中变换命令和正文，检查诊断计数及模型 JSON 编码。
 - [私有语料验收](design.md#厂商解码)单独执行。合成样例和模糊测试无法证明某型号或固件的实机支持范围。
+
+## 离线转发证据
+
+下表列出可从离线回显识别的附加信息。使用合成样例验证解析，尚未完成新增命令的实机验证。默认清单和可选在线命令均未增加。
+
+| 平台 | 生成树与 VLAN 映射 | 其他运行态 |
+|---|---|---|
+| H3C Comware | `display stp brief`、`display stp region-configuration` | 区分接口允许和实际通过的 VLAN，记录聚合两端端口索引 |
+| Cisco NX-OS | `show spanning-tree`、`show spanning-tree mst configuration` | `show interface trunk`、`show lacp interface` |
+| Cisco IOS / IOS XE | `show spanning-tree`、`show spanning-tree mst configuration` | `show interfaces trunk`、`show lacp internal`、`show lacp neighbor` |
+
+MST 实例必须有适用于当前 VLAN 的唯一映射，PVST 必须命中对应 VLAN。聚合摘要选中标志不证明 LACP 两端都在同步收发。协议明确 Down 的接口不能证明可转发。缺数据、来源冲突、旧台账未记录新增字段时保留缺口，配置不能替代运行态。
+
+命令目录来自 net-connector v0.33.0 的可选驱动声明。执行 `GOWORK=off go generate ./vendors` 更新目录，执行 `GOWORK=off make check-generated` 在临时目录中重新生成并比较三份清单。旧版驱动缺少读取接口时，生成器会在写入前停止。

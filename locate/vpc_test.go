@@ -20,6 +20,7 @@ func TestVPCCandidate(t *testing.T) {
 	makeLeaf := func(name, mgmt string) *swtele.Device {
 		d := sw(name, mgmt, "0000.0000.0000")
 		d.Observe(swtele.DimNeighbors, evidence.StatusComplete)
+		d.Observe(swtele.DimMAC, evidence.StatusComplete)
 		d.L2.MACs = []swtele.MACEntry{{Port: "Po7", MAC: mac("0200.0000.0011"), Kind: swtele.MACDynamic, VLAN: 10}}
 		d.Config = &swtele.DeviceConfig{
 			At: at.Add(-time.Hour), VPCDomain: "40",

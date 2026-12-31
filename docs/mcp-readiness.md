@@ -8,7 +8,13 @@
 
 ## 检修影响
 
-使用 `swtele.impact` 的 `maintenance=true`，可指定 `port`、`vlan`、`compare` 和 `detail`。缺省 `port` 代表整台设备。该操作只读固定台账。见[权限、分页和结果判读](maintenance.md)。
+使用环境级只读操作 `swtele.impact`，传 `maintenance=true`，可指定 `port`、`vlan`、`compare` 和 `detail`。缺省 `port` 表示整台设备，指定聚合组默认撤掉整组。用户只想知道拔其中一根的影响时，先检查工具参数中是否有 `each-member`。旧版工具缺少该参数时需询问具体物理端口。
+
+```json
+{"operation":"swtele.impact","arguments":{"target":"edge01","maintenance":true,"port":"Po1","each-member":true,"vlan":10}}
+```
+
+逐根结果在 `result.maintenance.member_scenarios`，总计取最严重的一次。缺证或有未核实成员时保留 `partial`。同名设备由用户在 `result.candidates` 中选择。后续按 `next_actions` 保留原批次和设备键，翻页或下钻到物理成员。两批实测的 `observed_changes` 与检修推演各自判读，不能据此确认业务恢复。见[分页和结果判读](maintenance.md)。
 
 ## 从用户报障到复核
 

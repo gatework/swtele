@@ -278,10 +278,12 @@ func (t *etherchannelTable) start(m []string) bool {
 		return false
 	}
 	t.numbers[id.V] = true
-	a := swtele.Aggregate{Name: longName("Po" + m[2])}
+	a := swtele.Aggregate{Name: longName("Po" + m[2]), Status: m[3]}
 	switch m[4] {
 	case "LACP":
 		a.Mode = swtele.AggLACP
+	case "PAgP":
+		a.Mode = swtele.AggPAgP
 	case "-":
 		a.Mode = swtele.AggStatic
 	}

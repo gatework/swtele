@@ -1,7 +1,14 @@
 # Shared gates come from the published go-standards; see standard.mk.
+CATALOG_WORKSPACE := $(or $(GOWORK),auto)
 include standard.mk
 
 CHECK_EXTRA := modverify
+
+# Resolve the generator against the selected module or workspace and compare
+# in a disposable directory. The standalone build uses the checked-in files.
+.PHONY: check-generated
+check-generated:
+	@GO="$(GO)" GOWORK="$(CATALOG_WORKSPACE)" sh qa/generate-vendors.sh --check
 
 .PHONY: modverify build corpus fuzz
 modverify:

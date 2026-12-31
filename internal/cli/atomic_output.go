@@ -90,7 +90,13 @@ func (o *atomicOptions) network(cmd *cobra.Command, a *app, v *workflow.View, d 
 		meta["page"] = page
 		return a.invocation.WriteResult(result, meta)
 	}
-	return printNetwork(a, result, page)
+	if err := printNetwork(a, result, page); err != nil {
+		return err
+	}
+	if r, ok := result.(workflow.ExposureReport); ok {
+		return reportedStatus(r.ResultStatus())
+	}
+	return nil
 }
 
 func networkPage[T any](o *outFlags, rows []T) ([]T, pageMetadata) {

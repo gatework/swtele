@@ -58,6 +58,13 @@ var steps = []clidoc.Step[*state]{
 	clidoc.NewStep(cmdErrors, decodeErrors, swtele.DimCounters),
 	clidoc.NewStep(cmdTransceiver, decodeTransceiver, swtele.DimOptics, swtele.DimOpticsInv),
 	{Command: cmdPortChannel, DecodeContext: decodePortChannel, Dims: []evidence.Dimension{swtele.DimAggregates}},
+	// Additional switch tables are for offline replay only.
+	clidoc.NewStep("show lacp interface", decodeLACP, swtele.DimAggregates),
+	clidoc.NewStep("show interface trunk", func(d *clidoc.Doc, st *state) {
+		d.CiscoTrunk(func(name string) *swtele.Interface { return port(st, name) })
+	}, swtele.DimInterfaces),
+	clidoc.NewStep("show spanning-tree", func(d *clidoc.Doc, st *state) { d.CiscoSpanningTree(&st.dev.L2.STP, longName) }, swtele.DimSTP),
+	clidoc.NewStep("show spanning-tree mst configuration", func(d *clidoc.Doc, st *state) { d.MSTConfiguration(&st.dev.L2.STP, false) }, swtele.DimSTP),
 	clidoc.NewStep(cmdResources, decodeResources, swtele.DimCPU, swtele.DimMemory),
 	clidoc.NewStep(cmdEnvironment, decodeEnvironment, swtele.DimEnvironment),
 	clidoc.NewStep("show ip route", decodeRoutes, swtele.DimForwarding),

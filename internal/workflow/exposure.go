@@ -15,11 +15,18 @@ type Exposure struct {
 	State string `json:"state"`
 }
 
+// ImpactCandidate identifies a visible device without exporting its management address.
+type ImpactCandidate struct {
+	DeviceKey string `json:"device_key"`
+	Site      string `json:"site,omitempty"`
+}
+
 // ExposureReport counts unique downstream devices, not affected users.
 // MAC learning is scoped to the queried device or interface only.
 type ExposureReport struct {
 	NetworkScope
 
+	Candidates    []ImpactCandidate  `json:"candidates,omitempty"`
 	Maintenance   *MaintenanceReport `json:"maintenance,omitempty"`
 	Devices       int                `json:"devices"`
 	Ports         int                `json:"ports"`

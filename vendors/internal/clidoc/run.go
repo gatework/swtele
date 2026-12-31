@@ -159,6 +159,10 @@ func run[S any](ctx context.Context, dev *swtele.Device, out capture.Output, ind
 	}
 	if doc.Failed() == "" && !doc.Empty() {
 		doc.checkResources(s.Dims, dev.System.CPU[cpu:], dev.System.Memory[memory:])
+		// A timed mapping cannot lend its clock to an untimed port table, or vice versa.
+		if out.RecordedAt.IsZero() && slices.Contains(s.Dims, swtele.DimSTP) {
+			doc.Degrade(swtele.DimSTP, "missing_observation_time", nil)
+		}
 	}
 	status, issues := doc.Finish()
 	for i := prefixes; i < len(dev.L3.Prefixes); i++ {

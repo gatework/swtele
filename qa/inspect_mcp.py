@@ -20,7 +20,7 @@ def require(ok, message):
 
 def compact(binary, env, session_type):
     queries = {
-        "swtele.situation": ["值班全网态势", "哪些站点在恶化"],
+        "swtele.situation": ["交换网络值班全网态势", "哪些站点在恶化"],
         "swtele.telemetry.catalog": ["发现可查询的遥测维度"],
         "swtele.telemetry.coverage": ["遥测覆盖盲区"],
         "swtele.telemetry.summary": ["全网遥测指标分布和排名"],
@@ -31,8 +31,8 @@ def compact(binary, env, session_type):
         "swtele.redundancy": ["聚合口还剩几条链路", "还有多少冗余带宽", "堆叠冗余"],
         "swtele.impact": ["这条上联断了会影响哪些设备", "下游会影响多少终端"],
         "swtele.errors": ["交换机错包排行"],
-        "swtele.triage": ["值班交接", "今天先处理什么", "核心交换机告警优先级"],
-        "swtele.diagnose": ["用户反馈网络很卡", "终端丢包", "昨天的问题恢复了吗", "间歇掉线"],
+        "swtele.triage": ["交换机值班交接", "今天先处理什么", "核心交换机告警优先级"],
+        "swtele.diagnose": ["用户反馈网络很卡", "交换机终端丢包", "昨天的问题恢复了吗", "间歇掉线"],
     }
     with subprocess.Popen([binary, "--catalog", "compact", "--allow", ""],
                           env=env, cwd=env["HOME"], stdin=subprocess.PIPE,
@@ -151,8 +151,13 @@ def compare(host, client, cli, env, records):
     require(impact["devices"] == 1 and impact["items"][0]["mgmt"] == edge and impact["potential_macs"] == 1,
             "Impact drift")
     redundancy = call("swtele_redundancy", {"batch": latest, "target": edge})
-    require(redundancy["status"] == "partial" and "aggregates_incomplete" in redundancy["result"]["gaps"]
-            and not redundancy["result"]["items"], "Missing redundancy evidence masked")
+    # The lab has two selected members, but no LACP peer state or link speeds.
+    group, = redundancy["result"]["items"]
+    require(group["port"] == "port-channel101" and group["active"] == group["members"] == 2,
+            "Lost observed aggregate members")
+    require(redundancy["status"] == "partial"
+            and {"lacp_unverified", "capacity_unknown"} <= set(redundancy["result"]["gaps"]),
+            "Selected members were treated as verified protection")
     target = host["IPS"][0]
     native = host["native"](cli, env, "diag", target, "--symptom", "loss", "--compare", earlier,
                             "--batch", latest, "--limit", "20")

@@ -54,7 +54,7 @@ func bindAtomic(item *op.Operation) {
 	case "swtele.redundancy":
 		item.Description = "检查交换机链路聚合和堆叠冗余。聚合口还剩几条链路，堆叠成员是否有冗余，剩余链路容量是多少。按活动成员线速合计，不保证可用带宽。只读。"
 	case "swtele.impact":
-		item.Description = "评估故障影响范围。maintenance 离线推演检修单端口、聚合组或整台设备对 VLAN 网关路径、冗余和容量的影响。上联断了会影响哪些设备，列出可能波及的下游设备及端口，统计本地学习的 MAC。无法据此确定中断的用户数。只读。"
+		item.Description = "评估故障影响范围。maintenance 离线推演检修单端口、聚合组或整台设备对 VLAN 网关路径、冗余和容量的影响。指定聚合组的 port 并传 each-member=true 逐根模拟，默认移除整组。上联断了会影响哪些设备，列出可能波及的下游设备及端口，统计本地学习的 MAC。无法据此确定中断的用户数。只读。"
 	}
 	p, _ := item.InputSchema["properties"].(fields)
 	if item.ID == "swtele.impact" {
@@ -63,7 +63,10 @@ func bindAtomic(item *op.Operation) {
 		item.InputSchema["allOf"] = []any{fields{
 			"if":   fields{"required": []string{"maintenance"}, "properties": fields{"maintenance": fields{"const": true}}},
 			"then": fields{"not": fields{"required": []string{"depth"}}},
-			"else": fields{"not": fields{"anyOf": []any{fields{"required": []string{"vlan"}}, fields{"required": []string{"compare"}}, fields{"required": []string{"detail"}}}}},
+			"else": fields{"not": fields{"anyOf": []any{fields{"required": []string{"vlan"}}, fields{"required": []string{"compare"}}, fields{"required": []string{"detail"}}, fields{"required": []string{"each-member"}}}}},
+		}, fields{
+			"if":   fields{"required": []string{"each-member"}, "properties": fields{"each-member": fields{"const": true}}},
+			"then": fields{"required": []string{"port", "maintenance"}},
 		}}
 	}
 	p["target"] = operand()
@@ -139,9 +142,7 @@ func bindReadResult(item *op.Operation, task bool) {
 		}
 		switch id {
 		case "swtele.impact":
-			if input["maintenance"] == true {
-				err = maintenanceAction(doc, input)
-			}
+			err = maintenanceAction(doc, input)
 		case "swtele.diagnose":
 			err = projectDiagnosis(doc)
 		case "swtele.triage":

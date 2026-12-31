@@ -91,3 +91,7 @@ func advertisedPeer(n swtele.Neighbor) Peer {
 	}
 	return p
 }
+
+// AdvertisesAP requires a recognized model or explicit wireless capability.
+// A neighbor's display name alone does not identify an access point.
+func AdvertisesAP(n swtele.Neighbor) bool { return advertisedPeer(n).Kind == PeerAP }

@@ -125,6 +125,9 @@ func (t *Tracer) walkLinks(from *swtele.Device, fromPort string, to *swtele.Devi
 				continue
 			}
 			carriage := LinkCarriage(l.A, l.B, vlan)
+			if skew := t.x.ObservationSkew(); skew > 0 && !segmentEvidence(&sampleWindow{}, l, skew) {
+				carriage = "unknown"
+			}
 			if carriage == "blocked" || carriage == "unknown" && !allowUnchecked {
 				continue
 			}

@@ -20,13 +20,13 @@ import (
 // All atomic commands resolve one root against the publication. A name, an
 // inventory ID and a management IP are not general inventory selectors.
 type atomicOptions struct {
-	target, key, port   string
-	metric, compare     string
-	maintenance, detail bool
-	vlan                int
-	depth               int
-	direction           string
-	out                 outFlags
+	target, key, port               string
+	metric, compare                 string
+	maintenance, detail, eachMember bool
+	vlan                            int
+	depth                           int
+	direction                       string
+	out                             outFlags
 }
 
 func (a *app) addAtomicQueries(root *cobra.Command) {
@@ -36,6 +36,7 @@ func (a *app) addAtomicQueries(root *cobra.Command) {
 		{"measurement", "核实单项实测值，比较两批 CRC、错包、丢弃、速率、收光或设备资源", "core01 --port GE1/0/1 --metric crc --compare 2026-12-28_20-20-00"},
 		{"dependencies", "查询上下游设备依赖和双向确认的直连链路，按角色推断方向", "edge01 --direction upstream --depth 2"},
 		{"redundancy", "检查链路聚合和堆叠冗余，核对活动成员与剩余链路容量", "core01 --port Bridge-Aggregation1"},
+		{"maintenance", "离线推演交换机、端口或聚合组检修，核对剩余路径和风险", "SW01 Po1 --each-member"},
 		{"impact", "评估下游影响，或离线推演单端口、聚合组、整机检修", "core01 --port GE1/0/1 --maintenance"},
 	} {
 		var o atomicOptions
@@ -44,6 +45,9 @@ func (a *app) addAtomicQueries(root *cobra.Command) {
 			Long:    query.description + "。只读已发布台账，使用管理地址、设备 ID 或唯一名称。也可仅用 --device-key 和 --batch 脱敏查询。缺少观测时保留缺口。",
 			Example: "  swtele " + query.name + " " + query.example,
 			RunE: func(cmd *cobra.Command, args []string) error {
+				if err := splitPortArg(cmd, args, &o.port); err != nil {
+					return err
+				}
 				if len(args) != 0 {
 					if cmd.Flags().Changed("target") || strings.TrimSpace(args[0]) == "" {
 						return invalid("请只指定一个非空设备目标")
@@ -72,14 +76,11 @@ func (a *app) addAtomicQueries(root *cobra.Command) {
 		default:
 			f.IntVar(&o.out.limit, "limit", 20, "每页 1 到 100 项")
 			f.IntVar(&o.out.offset, "offset", 0, "跳过的条数，续页需固定 --batch")
-			if query.name != "redundancy" {
+			if query.name != "redundancy" && query.name != "maintenance" {
 				f.IntVar(&o.depth, "depth", 1, "最大拓扑深度，1 到 3 跳")
 			}
-			if query.name == "impact" {
-				f.BoolVar(&o.maintenance, "maintenance", false, "在当前台账中模拟移除设备或指定端口，核对剩余路径与缺证")
-				f.BoolVar(&o.detail, "detail", false, "逐项展示检修证据与风险")
-				f.IntVar(&o.vlan, "vlan", 0, "仅推演一个 VLAN，范围 1 到 4094")
-				f.StringVar(&o.compare, "compare", "", "用更早批次独立复核观测变化")
+			if query.name == "maintenance" || query.name == "impact" {
+				o.maintenanceFlags(cmd)
 			}
 			if query.name == "dependencies" {
 				f.StringVar(&o.direction, "direction", "both", "依赖方向，both、upstream 或 downstream")
@@ -117,8 +118,10 @@ func (o *atomicOptions) validate(cmd *cobra.Command, batch string) error {
 		if workflow.MeasurementNeedsPort(o.metric) != (o.port != "") {
 			return invalid("端口指标必须指定 --port，设备指标请去掉 --port")
 		}
-	case cmd.Name() == "impact" && !o.maintenance && (f.Changed("vlan") || f.Changed("compare") || o.detail):
+	case cmd.Name() == "impact" && !o.maintenance && (f.Changed("vlan") || f.Changed("compare") || f.Changed("each-member") || o.detail):
 		return invalid("检修参数请配合 --maintenance 使用")
+	case o.eachMember && o.port == "":
+		return invalid("--each-member 需要指定聚合组，例如 SW01 Po1")
 	case o.maintenance && f.Changed("depth"):
 		return invalid("检修会检查剩余路径，请去掉仅限下游列表的 --depth")
 	case o.maintenance && f.Changed("vlan") && (o.vlan < 1 || o.vlan > 4094):
@@ -159,9 +162,17 @@ func (o *atomicOptions) run(cmd *cobra.Command, a *app) error {
 	if err != nil {
 		return o.readError(err)
 	}
-	d, err := o.device(v.Ledger)
+	d, candidates, err := o.device(v.Ledger)
+	if len(candidates) > 1 && (cmd.Name() == "impact" || o.maintenance) && o.key == "" {
+		return o.impactChoices(cmd, a, v.Ledger.Batch, candidates)
+	}
 	if err != nil {
 		return err
+	}
+	if o.eachMember {
+		if i := d.Interfaces.Get(o.port); i != nil && i.Kind == swtele.KindPhysical {
+			return invalid("--each-member 仅适用于聚合组，模拟单个端口请去掉该选项")
+		}
 	}
 	if !single && !o.maintenance {
 		return o.network(cmd, a, v, d)
@@ -196,29 +207,31 @@ func (o *atomicOptions) run(cmd *cobra.Command, a *app) error {
 	return nil
 }
 
-func (o *atomicOptions) device(l *ledger.Ledger) (*swtele.Device, error) {
-	var found *swtele.Device
+func (o *atomicOptions) device(l *ledger.Ledger) (*swtele.Device, []*swtele.Device, error) {
+	var matches []*swtele.Device
 	match := diagnosticOptions{target: o.target}
+	changed := false
 	for _, d := range l.Devices() {
-		if o.target == "" {
-			if swtele.ObservationKey(d.Identity) != o.key {
-				continue
-			}
-		} else if !match.names(d.Identity, d.Name()) {
+		if o.target != "" && !match.names(d.Identity, d.Name()) {
 			continue
 		}
-		if found != nil {
-			return nil, term.WithIssue(invalid("设备匹配不唯一，请使用管理 IP"), term.Issue{Code: "ambiguous_device", Field: "target"})
+		if o.key != "" && swtele.ObservationKey(d.Identity) != o.key {
+			changed = o.target != ""
+			continue
 		}
-		found = d
+		matches = append(matches, d)
 	}
-	if found == nil {
-		return nil, o.readError(ledger.ErrNoDevice)
+	switch len(matches) {
+	case 0:
+		if changed {
+			return nil, nil, term.WithIssue(invalid("设备身份已变化，请重新核实目标"), term.Issue{Code: "target_changed", Field: "device-key"})
+		}
+		return nil, nil, o.readError(ledger.ErrNoDevice)
+	case 1:
+		return matches[0], nil, nil
+	default:
+		return nil, matches, term.WithIssue(invalid("设备匹配不唯一，请使用管理 IP"), term.Issue{Code: "ambiguous_device", Field: "target"})
 	}
-	if o.key != "" && swtele.ObservationKey(found.Identity) != o.key {
-		return nil, term.WithIssue(invalid("设备身份已变化，请重新核实目标"), term.Issue{Code: "target_changed", Field: "device-key"})
-	}
-	return found, nil
 }
 
 // A storage error may include a device path, IP or rejected inventory text.
@@ -240,4 +253,21 @@ func (o *atomicOptions) readError(err error) error {
 		return term.WithIssue(errors.New("指定批次需要重建"), term.Issue{Code: "rebuild_required"})
 	}
 	return errors.New("无法读取指定批次，请核对批次和台账状态")
+}
+
+func (o *atomicOptions) maintenanceFlags(cmd *cobra.Command) {
+	f := cmd.Flags()
+	cmd.Use += " [端口或聚合组]"
+	if cmd.Name() == "maintenance" {
+		o.maintenance = true
+		ncli.SetResultSchema(cmd, "swtele.impact.v1")
+		cmd.Example = "  swtele maintenance SW01 GE1/0/1\n  swtele maintenance SW01 Po1\n  swtele maintenance SW01 Po1 --each-member\n  swtele maintenance SW01"
+	} else {
+		f.BoolVar(&o.maintenance, "maintenance", false, "在当前台账中模拟移除设备或指定端口，核对剩余路径与缺证")
+	}
+	cmd.Args = cobra.MaximumNArgs(2)
+	f.BoolVar(&o.eachMember, "each-member", false, "对指定聚合组的每个活动成员分别推演单根退出")
+	f.BoolVar(&o.detail, "detail", false, "逐项展示检修证据与风险")
+	f.IntVar(&o.vlan, "vlan", 0, "仅推演一个 VLAN，范围 1 到 4094")
+	f.StringVar(&o.compare, "compare", "", "用更早批次独立复核观测变化")
 }

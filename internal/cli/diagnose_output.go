@@ -19,8 +19,12 @@ import (
 
 func (a *app) diagnosticCommand(cmd *cobra.Command, batch string, args ...string) string {
 	words := append(a.commandPrefix(), args...)
-	if a.environment != "" {
-		words = append(words, "--environment", a.environment)
+	environment := a.environment
+	if environment == "" && a.res != nil && a.res.Environment != nil {
+		environment = a.res.Environment.Name
+	}
+	if environment != "" {
+		words = append(words, "--environment", environment)
 	}
 	if a.config != "" {
 		words = append(words, "--settings", a.config)
@@ -51,7 +55,7 @@ func (a *app) diagnosticCommand(cmd *cobra.Command, batch string, args ...string
 
 func (a *app) diagnosticCommands(cmd *cobra.Command, d *diagnosticSnapshot, o diagnosticOptions) ([]string, []workflow.Action) {
 	if d.ambiguous {
-		return nil, nil
+		return a.diagnosticChoices(cmd, d, o)
 	}
 	var commands []string
 	filterParams := map[string]any{}
@@ -170,12 +174,7 @@ func (a *app) printDiagnosis(r diagnosticResult, detail bool) {
 		line("台账 %s　%s", r.Batch, r.At.UTC().Format(time.RFC3339))
 	}
 	if slices.ContainsFunc(r.Locations, func(e diagnosticEnd) bool { return e.Confidence == locate.Ambiguous }) {
-		printDiagnosticCandidates(r.Locations, detail, line)
-		if r.Request.Device {
-			line("请用 --site 限定站点，或用候选管理 IP 并指定 --device")
-		} else {
-			line("请用 --site、--scope、--vlan 或 --vrf 限定范围后复查")
-		}
+		printDiagnosticChoices(r, detail, line)
 		return
 	}
 	if r.Impact != nil {
@@ -213,6 +212,24 @@ func (a *app) printDiagnosis(r diagnosticResult, detail bool) {
 	printDiagnosticChecks(r.Checks, detail, line)
 	printDiagnosticStages(r, detail, line)
 	printDiagnosticActions(r, detail, line)
+}
+
+func printDiagnosticChoices(r diagnosticResult, detail bool, line diagnosticLine) {
+	printDiagnosticCandidates(r.Locations, detail, line)
+	if len(r.Commands) > 0 {
+		line("请确认目标后选择一条命令复查")
+		for i, command := range r.Commands {
+			if !detail && i == 5 {
+				line("使用 --detail 查看更多范围")
+				break
+			}
+			line("  限定范围 %s", command)
+		}
+	} else if r.Request.Device {
+		line("请用 --site 限定站点，或用候选管理 IP 并指定 --device")
+	} else {
+		line("请用 --site、--scope、--vlan 或 --vrf 限定范围后复查")
+	}
 }
 
 func printDiagnosticActions(r diagnosticResult, detail bool, line diagnosticLine) {

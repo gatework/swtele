@@ -315,7 +315,7 @@ func (w *routingWalk) nextOwners(key routeKey, addr netip.Addr, out string) ([]r
 }
 
 func portDown(port *swtele.Interface) bool {
-	return port.Admin == swtele.StateDown || port.Oper != swtele.StateUnknown && !port.Up()
+	return port.ForwardingDown()
 }
 
 func sharesSubnet(out, in *swtele.Interface, next netip.Addr) bool {

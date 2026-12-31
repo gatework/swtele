@@ -101,6 +101,8 @@ func fleet() *ledger.Ledger {
 	devices := []*swtele.Device{core, a1, a2, a3}
 	for _, d := range devices {
 		d.L2.STP.Enabled = swtele.Some(false)
+		d.Observe(swtele.DimARP, evidence.StatusComplete)
+		d.Observe(swtele.DimMAC, evidence.StatusComplete)
 		d.Collect(swtele.DimARP, time.Unix(0, 0))
 		d.Collect(swtele.DimMAC, time.Unix(0, 0))
 		d.Collect(swtele.DimNeighbors, time.Unix(0, 0))

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/diagnosis"
 	"github.com/gatework/swtele/locate"
@@ -64,11 +66,11 @@ func TestDiagnosticNextStepIsPinnedAndUnambiguous(t *testing.T) {
 	t.Parallel()
 	l, batch := diagnosticLedger(t)
 	args := []string{"diag", "edge", "--port", "GE1/0/1", "--symptom", "loss", "--batch", batch, "--offline"}
-	body := diagnosticCLI(t, l.home, 0, args...)
+	body := diagnosticCLI(t, l.home, 1, args...)
 	if strings.Count(body, "下一步 ") != 1 || !strings.Contains(body, "--batch "+batch) || strings.Contains(body, "--collect") {
 		t.Fatalf("unbounded primary action: %s", body)
 	}
-	if body := diagnosticCLI(t, l.home, 0, append(args, "--detail")...); strings.Count(body, "下一步 ") < 2 {
+	if body := diagnosticCLI(t, l.home, 1, append(args, "--detail")...); strings.Count(body, "下一步 ") < 2 {
 		t.Fatalf("missing detailed follow-ups: %s", body)
 	}
 	var out bytes.Buffer
@@ -94,14 +96,95 @@ func TestDiagnosticDeviceAmbiguityKeepsSelection(t *testing.T) {
 	b.Identity.Mgmt, hidden.Identity.Mgmt = netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.3")
 	batch := l.save(t, hidden, b, a)
 	args := []string{"diag", "edge", "--site", "east", "--batch", batch}
-	text := diagnosticCLI(t, l.home, 0, args...)
+	text := diagnosticCLI(t, l.home, 1, args...)
 	if strings.Count(text, "候选 edge") != 2 || !strings.Contains(text, "192.0.2.1") || !strings.Contains(text, "192.0.2.2") ||
 		strings.Contains(text, "192.0.2.3") || strings.Contains(text, "下一步") || strings.Contains(text, "--vrf") {
 		t.Fatalf("incorrectly scoped candidates: %s", text)
 	}
 	var r diagnosticResult
 	l.run(t, 1, &r, args...)
-	if len(r.Locations) != 1 || len(r.Locations[0].Candidates) != 2 || len(r.Commands)+len(r.Actions)+len(r.Checks) != 0 {
+	if len(r.Locations) != 1 || len(r.Locations[0].Candidates) != 2 || len(r.Commands) != 2 || len(r.Actions) != 2 || len(r.Checks) != 0 {
 		t.Fatalf("ambiguous device inspected: %+v", r)
+	}
+	for i, action := range r.Actions {
+		host := r.Locations[0].Candidates[i].Mgmt
+		if action.Operation != "swtele.diagnose" || action.Arguments["device"] != true || action.Arguments["target"] != host ||
+			action.Arguments["batch"] != batch || action.Arguments["site"] != "east" || !strings.Contains(text, "限定范围 "+r.Commands[i]) {
+			t.Fatalf("missing exact candidate retry: %s %+v", text, action)
+		}
+	}
+}
+
+func TestDiagnosticVLANChoicesRetainScope(t *testing.T) {
+	t.Parallel()
+	l := newRiskLedger(t)
+	at := time.Unix(200, 0)
+	d := counterSwitch(at, 1)
+	d.Identity.Site = "east"
+	for _, dim := range []evidence.Dimension{swtele.DimNeighbors, swtele.DimMAC, swtele.DimARP} {
+		d.Observe(dim, evidence.StatusComplete)
+		d.Collect(dim, at)
+	}
+	for _, vlan := range []int{20, 10} {
+		mac := swtele.MAC{2, 0, 0, 0, 0, byte(vlan)}
+		d.L2.MACs = append(d.L2.MACs, swtele.MACEntry{MAC: mac, VLAN: vlan, Kind: swtele.MACDynamic, Port: "GE1/0/1"})
+		d.L3.ARP = append(d.L3.ARP, swtele.ARPEntry{IP: netip.MustParseAddr("192.0.2.10"), VLAN: vlan, VRF: "blue", MAC: mac})
+	}
+	batch := l.save(t, d)
+	args := []string{"192.0.2.10", "--site", "east", "--vrf", "blue", "--batch", batch, "--select", "site=east", "--offline"}
+	var r diagnosticResult
+	l.run(t, ExitError, &r, args...)
+	if len(r.Actions) != 2 || len(r.Commands) != 2 || len(r.Checks) != 0 {
+		t.Fatalf("missing scope choices or inspected ambiguous binding: %+v", r)
+	}
+	for i, action := range r.Actions {
+		p := action.Arguments
+		vlan := (i + 1) * 10
+		if action.Operation != "swtele.diagnose" || p["site"] != "east" || p["vrf"] != "blue" || p["batch"] != batch || p["vlan"] != float64(vlan) || p["target"] != "192.0.2.10" {
+			t.Fatalf("lost scope %v", p)
+		}
+		for _, part := range []string{"--vlan " + strconv.Itoa(vlan), "--select site=east", "--offline", "--batch " + batch} {
+			if !strings.Contains(r.Commands[i], part) || strings.Contains(r.Commands[i], "--collect") {
+				t.Fatalf("bad retry: %s", r.Commands[i])
+			}
+		}
+		var narrowed diagnosticResult
+		l.run(t, ExitError, &narrowed, strings.Fields(r.Commands[i])[1:]...)
+		if len(narrowed.Locations) != 1 || narrowed.Locations[0].Confidence == locate.Ambiguous {
+			t.Fatalf("retry failed to narrow scope: %+v", narrowed.Locations)
+		}
+	}
+}
+
+func TestDiagnosticSameScopeDoesNotInventChoice(t *testing.T) {
+	t.Parallel()
+	var loc located
+	loc.Bindings = []locate.Binding{{Site: "east", VRF: "blue", VLAN: 10}, {Site: "east", VRF: "blue", VLAN: 10}}
+	d := diagnosticSnapshot{}
+	if got := d.narrowerScopes(loc, locationFilter{}); len(got) != 0 {
+		t.Fatal(got)
+	}
+}
+
+func TestDiagnosticRetryPreservesChosenScope(t *testing.T) {
+	t.Parallel()
+	current := locationFilter{scope: "prod", site: "east", vrf: "red"}
+	var l located
+	l.Bindings = []locate.Binding{{Site: "east", VRF: "red", VLAN: 10}, {Site: "east", VRF: "red", VLAN: 20}}
+	d := diagnosticSnapshot{}
+	for _, f := range d.narrowerScopes(l, locationFilter{scope: "prod"}) {
+		if f.site != "" || f.vrf != "" || f.scope != "prod" {
+			t.Fatalf("reporter overrides catalog scope: %+v", f)
+		}
+	}
+	filters := d.narrowerScopes(l, current)
+	if len(filters) != 2 {
+		t.Fatal(filters)
+	}
+	for _, f := range filters {
+		args, p := choiceArgs("192.0.2.10", f, diagnosticOptions{})
+		if p["scope"] != "prod" || p["site"] != "east" || p["vrf"] != "red" || !strings.Contains(strings.Join(args, " "), "--scope prod") {
+			t.Fatalf("caller scope lost %v %v", args, p)
+		}
 	}
 }

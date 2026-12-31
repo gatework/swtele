@@ -192,15 +192,11 @@ func (a *app) portCmd() *cobra.Command {
 				return err
 			}
 			if exact {
-				if len(s.devs) != 1 {
-					return invalid("当前范围匹配 %d 台设备，请改用唯一的管理 IP", len(s.devs))
+				if len(s.devs) > 1 && !s.runtime && s.v.Ledger.Batch != "" && (a.human(&o) || a.outputFormat(o.format) == "json") {
+					return a.portChoices(cmd, s, &o, f.port, detail)
 				}
-				i := s.devs[0].Interfaces.Get(f.port)
-				if i == nil {
-					return invalid("该设备未观测到端口 %s，请核对端口名和接口采集记录", f.port)
-				}
-				if i.Kind != swtele.KindPhysical && i.Kind != swtele.KindAggregate && i.Kind != swtele.KindMgmt {
-					return invalid("端口查询支持物理口、聚合口和管理口，请核对 %s 的接口类型", f.port)
+				if err := s.validateExactPort(f.port); err != nil {
+					return err
 				}
 			}
 			return a.listPorts(cmd, s, &o, f, pred, exact && !detail)
@@ -210,6 +206,20 @@ func (a *app) portCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&detail, "detail", false, "展开单个端口的流量、错包、配置和风险证据")
 	o.add(cmd, 200)
 	return cmd
+}
+
+func (s *session) validateExactPort(name string) error {
+	if len(s.devs) != 1 {
+		return invalid("当前范围匹配 %d 台设备，请改用唯一的管理 IP", len(s.devs))
+	}
+	i := s.devs[0].Interfaces.Get(name)
+	if i == nil {
+		return invalid("该设备未观测到端口 %s，请核对端口名和接口采集记录", name)
+	}
+	if i.Kind != swtele.KindPhysical && i.Kind != swtele.KindAggregate && i.Kind != swtele.KindMgmt {
+		return invalid("端口查询支持物理口、聚合口和管理口，请核对 %s 的接口类型", name)
+	}
+	return nil
 }
 
 func (a *app) listPorts(cmd *cobra.Command, s *session, o *outFlags, f portFilters, pred query.Port, brief bool) error {

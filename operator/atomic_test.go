@@ -46,7 +46,7 @@ func TestAtomicReadContract(t *testing.T) {
 			bad = append(bad, map[string]any{"limit": 0}, map[string]any{"limit": 101}, map[string]any{"offset": 1}, map[string]any{"depth": 4}, map[string]any{"direction": "unknown"})
 		}
 		if id == "impact" {
-			bad = append(bad, map[string]any{"vlan": 10}, map[string]any{"maintenance": true, "depth": 2}, map[string]any{"maintenance": true, "vlan": 4095})
+			bad = append(bad, map[string]any{"each-member": true, "port": "Po1"}, map[string]any{"maintenance": true, "each-member": true}, map[string]any{"vlan": 10}, map[string]any{"maintenance": true, "depth": 2}, map[string]any{"maintenance": true, "vlan": 4095})
 		}
 		line, err := task.CommandLine(args)
 		if err != nil || !strings.Contains(strings.Join(line, " "), "--offline") {

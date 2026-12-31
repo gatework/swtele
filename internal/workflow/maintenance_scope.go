@@ -18,8 +18,8 @@ type goal struct {
 	window    topology.Window
 }
 
-func (w *withdrawal) analyze(ctx context.Context) error {
-	origins := w.origins()
+func (w *withdrawal) analyze(ctx context.Context, r *ExposureReport) error {
+	origins := w.origins(r)
 	for _, origin := range origins {
 		vlans := w.vlans(origin)
 		for _, vlan := range slices.Sorted(maps.Keys(vlans)) {
@@ -27,7 +27,7 @@ func (w *withdrawal) analyze(ctx context.Context) error {
 				return err
 			}
 			for _, target := range w.goals(origin, vlan) {
-				if len(w.report.Paths) >= maxNetworkItems || w.budget <= 0 {
+				if len(w.report.Paths) >= maxNetworkItems || (*w.budget) <= 0 {
 					w.gap("traversal_limit")
 					return nil
 				}
@@ -45,7 +45,8 @@ func (w *withdrawal) analyze(ctx context.Context) error {
 
 // Include the local attachment even when an uplink has no downstream LLDP
 // entries. Only the first hop is filtered by the maintenance object.
-func (w *withdrawal) origins() []*swtele.Device {
+func (w *withdrawal) origins(r *ExposureReport) []*swtele.Device {
+	scoped := map[[2]string]bool{}
 	seen := map[*swtele.Device]bool{w.root: true}
 	nodes := []*swtele.Device{w.root}
 	for n := 0; n < len(nodes); n++ {
@@ -55,21 +56,20 @@ func (w *withdrawal) origins() []*swtele.Device {
 				continue
 			}
 			peer := l.B.Device
-			if peer == nil || seen[peer] {
+			if peer == nil || seen[peer] && w.opts.VLAN == 0 {
 				continue
 			}
-			if _, gap := w.v.checkedLink(w.obs, topology.Window{}, l); gap != "" {
-				w.gap(gap)
-				continue
+			if *w.budget <= 0 {
+				w.gap("traversal_limit")
+				w.restrictExposure(r, scoped)
+				return nodes
 			}
-			switch topology.CompareTier(d, peer) {
-			case -1:
-				continue
-			case 0:
-				w.gap("direction_unknown")
+			(*w.budget)--
+			if !w.downstream(l, scoped) || seen[peer] {
 				continue
 			}
 			if len(nodes) >= maxNetworkItems {
+				w.restrictExposure(r, scoped)
 				w.gap("traversal_limit")
 				return nodes
 			}
@@ -77,7 +77,31 @@ func (w *withdrawal) origins() []*swtele.Device {
 			seen[peer] = true
 		}
 	}
+	w.restrictExposure(r, scoped)
 	return nodes
+}
+
+func (w *withdrawal) downstream(l topology.Link, scoped map[[2]string]bool) bool {
+	if _, gap := w.v.checkedLink(w.obs, topology.Window{}, l); gap != "" {
+		w.gap(gap)
+		return false
+	}
+	switch topology.CompareTier(l.A.Device, l.B.Device) {
+	case -1:
+		return false
+	case 0:
+		w.gap("direction_unknown")
+		return false
+	}
+	if w.opts.VLAN != 0 {
+		_, code, ok := w.edge(l, topology.Window{}, w.opts.VLAN, false, false)
+		if !ok {
+			w.gap(code)
+			return false
+		}
+		scoped[[2]string{swtele.ObservationKey(l.B.Device.Identity), swtele.InterfaceKey(l.B.Port)}] = true
+	}
+	return true
 }
 
 func (w *withdrawal) affected(e topology.End) bool {
@@ -101,50 +125,6 @@ func (w *withdrawal) affected(e topology.End) bool {
 		}
 	}
 	return false
-}
-
-// Scope defaults to actual endpoint VLANs. A bare trunk PVID or the set of
-// all allowed tags alone is not a list of attached users.
-func (w *withdrawal) vlans(d *swtele.Device) map[int]int {
-	out := map[int]int{}
-	if w.opts.VLAN != 0 {
-		out[w.opts.VLAN] = 0
-	}
-	for _, i := range d.Interfaces.All() {
-		if i.Switching == nil || i.Switching.Mode != swtele.ModeAccess || !i.Up() || i.Admin == swtele.StateDown || i.Aggregate != "" || w.v.Graph.Role(d, i.Name) != topology.RoleEdge {
-			continue
-		}
-		id, ok := i.Switching.PVID.Get()
-		if !ok || id < 1 || id > 4094 {
-			w.gap("vlan_unknown")
-			continue
-		}
-		if w.opts.VLAN == 0 || id == w.opts.VLAN {
-			out[id]++
-		}
-	}
-	if len(out) == 0 {
-		for _, mac := range d.L2.MACs {
-			if mac.OnPort() && mac.VLAN >= 1 && mac.VLAN <= 4094 {
-				out[mac.VLAN] = 0
-			}
-		}
-		if len(out) > 0 {
-			w.gap(w.ref(d, swtele.DimMAC).Gap)
-		}
-	}
-	if len(out) == 0 {
-		for _, sub := range w.opts.Network.Subnets {
-			if sub.VLAN > 0 && sub.VLAN <= 4094 && w.scopeMatch(sub, d) {
-				out[sub.VLAN] = 0
-			}
-		}
-	}
-	if len(out) == 0 {
-		out[0] = 0
-		w.gap("vlan_unknown")
-	}
-	return out
 }
 
 func (w *withdrawal) scopeMatch(sub catalog.Subnet, d *swtele.Device) bool {
@@ -228,7 +208,7 @@ func (w *withdrawal) gateway(d *swtele.Device, sub catalog.Subnet) goal {
 			owner, match = peer, i
 		}
 	}
-	if owner == nil || !match.Up() || match.Admin == swtele.StateDown || match.Protocol == swtele.StateDown {
+	if owner == nil || !match.Up() || match.ForwardingDown() {
 		return invalid
 	}
 	if sub.Interface != "" && swtele.InterfaceKey(sub.Interface) != match.Key() {

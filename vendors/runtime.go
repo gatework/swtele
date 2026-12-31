@@ -16,7 +16,7 @@ type RuntimeProfile struct {
 	RouteFamily string
 }
 
-//go:generate go -C ../../net-connector run $PWD/genrouting.go -out $PWD/routing_commands_generated.go -telemetry $PWD/telemetry_commands_generated.go
+//go:generate sh ../qa/generate-vendors.sh
 
 // routingProbe is the subset of the driver declaration used for query planning.
 type routingProbe struct {
