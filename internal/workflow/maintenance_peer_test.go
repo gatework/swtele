@@ -145,3 +145,83 @@ func TestMaintenanceBundleAlreadyDown(t *testing.T) {
 		})
 	}
 }
+
+// The switches advertise matching totals but the slow interfaces are
+// on different cables. Reversing the peer list rules out matching by index.
+func asymmetricSwitches() (*swtele.Device, *swtele.Device) {
+	edge, core := pairedSwitches()
+	networkCable(edge, "GE1/0/3", core, "GE2/0/2")
+	for _, d := range []*swtele.Device{edge, core} {
+		a := &d.Aggregates[0]
+		port, actor, partner := "GE1/0/3", "3", "2"
+		if d == core {
+			port, actor, partner = "GE2/0/2", "2", "3"
+		}
+		m := a.Members[0]
+		m.Port, m.LocalPort, m.PartnerPort = port, actor, partner
+		a.Members = append(a.Members, m)
+		for _, member := range a.Members {
+			i := d.Interfaces.Get(member.Port)
+			i.Aggregate, i.Speed = a.Name, swtele.Some[uint64](10e9)
+			i.Rates = swtele.Rates{Window: time.Minute, InBps: swtele.Some(0.25e9), OutBps: swtele.Some(0.25e9)}
+		}
+	}
+	edge.Interfaces.Get("GE1/0/2").Speed = swtele.Some[uint64](1e9)
+	core.Interfaces.Get("GE2/0/4").Speed = swtele.Some[uint64](1e9)
+	edge.Interfaces.Get("GE1/0/3").Rates.OutBps = swtele.Some(3.5e9)
+	core.Interfaces.Get("GE2/0/2").Rates.InBps = swtele.Some(3.5e9)
+	slices.Reverse(core.Aggregates[0].Members)
+	return edge, core
+}
+
+func TestMaintenanceCapacityFollowsConfirmedCables(t *testing.T) {
+	t.Parallel()
+	edge, core := asymmetricSwitches()
+	v, o := maintenanceFixture(edge, core)
+	m := simulate(t, v, edge, "GigabitEthernet1/0/3", o)
+	if m.EffectiveCapacityBefore == nil || *m.EffectiveCapacityBefore != 12e9 || m.EffectiveCapacityAfter == nil ||
+		*m.EffectiveCapacityAfter != 2e9 || *m.Bundle.CapacityAfter != 11e9 || *m.PeerBundle.CapacityAfter != 11e9 ||
+		m.Verdict != "overload" || !slices.Contains(m.Risks, "out_overload") || !slices.Contains(m.Risks, "peer_in_overload") {
+		t.Fatalf("mismatched speeds masked overload: %+v", m)
+	}
+	o.EachMember = true
+	rows := simulate(t, v, edge, "Po1", o).MemberScenarios
+	if len(rows) != 3 || rows[0].Port != "GE1/0/3" || rows[0].Verdict != "overload" ||
+		rows[0].EffectiveCapacityAfter == nil || *rows[0].EffectiveCapacityAfter != 2e9 {
+		t.Fatalf("the only overloaded withdrawal should be first: %+v", rows)
+	}
+	for _, row := range rows[1:] {
+		if row.Verdict == "overload" || row.EffectiveCapacityAfter == nil || *row.EffectiveCapacityAfter != 11e9 {
+			t.Fatalf("unexpected overload with the fast link remaining: %+v", row)
+		}
+	}
+}
+
+func TestMaintenanceCapacityRequiresBaselineLACP(t *testing.T) {
+	t.Parallel()
+	edge, core := pairedSwitches()
+	core.Aggregates[0].Members[0].PartnerFlags = ""
+	v, o := maintenanceFixture(edge, core)
+	for _, port := range []string{"GE1/0/1", "Po1"} {
+		m := simulate(t, v, edge, port, o)
+		if m.EffectiveCapacityBefore != nil || !slices.Contains(m.Gaps, "peer_lacp_unverified") {
+			t.Fatalf("%s: missing flags on a removed link fabricated baseline capacity: %+v", port, m)
+		}
+		if port == "GE1/0/1" && (m.EffectiveCapacityAfter == nil || *m.EffectiveCapacityAfter != 10e9 || m.Paths[0].After != "reachable") {
+			t.Fatalf("missing flags on the removed link hid a verified survivor: %+v", m)
+		}
+	}
+}
+
+func TestMaintenanceCapacityBelowObservedMinimum(t *testing.T) {
+	t.Parallel()
+	edge, core := pairedSwitches()
+	core.Aggregates[0].MinLinks = swtele.Some(3)
+	v, o := maintenanceFixture(edge, core)
+	m := simulate(t, v, edge, "GE1/0/1", o)
+	if m.Preexisting != 1 || m.Lost != 0 || m.EffectiveCapacityBefore == nil || *m.EffectiveCapacityBefore != 0 ||
+		m.EffectiveCapacityAfter == nil || *m.EffectiveCapacityAfter != 0 || !slices.Contains(m.Risks, "peer_already_down") ||
+		slices.Contains(m.Risks, "last_member") {
+		t.Fatalf("an unmet peer minimum was already blocking forwarding: %+v", m)
+	}
+}

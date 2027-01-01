@@ -188,3 +188,70 @@ func TestDiagnosticRetryPreservesChosenScope(t *testing.T) {
 		}
 	}
 }
+
+func TestSameScopeARPConflictOffersOnePinnedLookup(t *testing.T) {
+	t.Parallel()
+	l := newRiskLedger(t)
+	d := counterSwitch(time.Unix(200, 0), 1)
+	d.Identity.Site = "east"
+	for _, dim := range []evidence.Dimension{swtele.DimNeighbors, swtele.DimMAC, swtele.DimARP} {
+		d.Observe(dim, evidence.StatusComplete)
+		d.Collect(dim, d.Observed)
+	}
+	for _, n := range []byte{2, 1} {
+		mac := swtele.MAC{2, 0, 0, 0, 0, n}
+		d.L2.MACs = append(d.L2.MACs, swtele.MACEntry{MAC: mac, VLAN: 10, Kind: swtele.MACDynamic, Port: "GE1/0/1"})
+		d.L3.ARP = append(d.L3.ARP, swtele.ARPEntry{IP: netip.MustParseAddr("192.0.2.10"), VLAN: 10, VRF: "blue", MAC: mac})
+	}
+	d.L3.ARP = append(d.L3.ARP, d.L3.ARP[1])
+	batch := l.save(t, d)
+	args := []string{"192.0.2.10", "--select", "site=east", "--offline", "--vrf", "blue"}
+	var r diagnosticResult
+	l.run(t, ExitError, &r, args...)
+	if len(r.Actions) != 1 || len(r.Commands) != 1 || len(r.Checks) > 0 || r.Locations[0].Attachment != nil || r.Locations[0].Confidence != locate.Ambiguous {
+		t.Fatalf("expected one read without choosing an owner: %+v", r)
+	}
+	next := r.Actions[0]
+	p := next.Arguments
+	if next.Operation != "swtele.locate" || p["batch"] != batch || p["site"] != "east" || p["vrf"] != "blue" || p["vlan"] != float64(10) || p["why"] != true || p["select"] == nil || p["target"] != nil {
+		t.Fatal(next)
+	}
+	targets, ok := p["targets"].([]any)
+	if !ok || len(targets) != 2 || targets[0] != "02:00:00:00:00:01" || targets[1] != "02:00:00:00:00:02" {
+		t.Fatal(next)
+	}
+	body := diagnosticCLI(t, l.home, ExitError, args...)
+	if strings.Count(body, "下一步 ") != 1 || strings.Contains(body, "--collect") || strings.Contains(body, "消歧") || !strings.Contains(body, "下一步 "+r.Commands[0]) || !strings.Contains(body, "--offline") || !strings.Contains(body, "--select site=east") {
+		t.Fatal(body)
+	}
+	var rows []located
+	l.run(t, 0, &rows, strings.Fields(r.Commands[0])[1:]...)
+	if len(rows) != 2 || rows[0].Query != targets[0] || rows[1].Query != targets[1] {
+		t.Fatalf("unexpected lookup: %+v", rows)
+	}
+}
+
+func TestConfirmedEndpointFirstReadIsItsPort(t *testing.T) {
+	t.Parallel()
+	l, batch := diagnosticLedger(t)
+	for _, target := range []string{"192.0.2.10", "02:00:00:00:00:01"} {
+		args := []string{target, "--offline", "--batch", batch}
+		var result diagnosticResult
+		l.run(t, ExitError, &result, args...)
+		if len(result.Actions) < 2 || result.Actions[0].Operation != "swtele.port" || result.Actions[1].Operation != "swtele.locate" {
+			t.Fatalf("expected port then location evidence for %s: %+v", target, result.Actions)
+		}
+		step := result.Actions[0].Arguments
+		if step["batch"] != batch || step["port"] != "GE1/0/1" || step["select"].([]any)[0] != "ip=192.0.2.1" {
+			t.Fatal(step)
+		}
+		body := diagnosticCLI(t, l.home, ExitError, args...)
+		if strings.Count(body, "下一步 ") != 1 || !strings.Contains(body, "下一步 "+result.Commands[0]) || !strings.Contains(body, "自动诊断") {
+			t.Fatal(body)
+		}
+		port := diagnosticCLI(t, l.home, 0, strings.Fields(result.Commands[0])[1:]...)
+		if !strings.Contains(port, "GE1/0/1") || strings.Contains(port, "--collect") {
+			t.Fatal(port)
+		}
+	}
+}

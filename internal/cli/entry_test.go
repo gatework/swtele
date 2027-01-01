@@ -11,6 +11,7 @@ import (
 	"time"
 
 	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/swtele"
 )
 
@@ -140,4 +141,22 @@ func TestLandingWithoutEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("swtele collect --all --dry-run", "--settings", settings)
+}
+
+func TestLandingKeepsCoverageWarningBeforeNextStep(t *testing.T) {
+	t.Parallel()
+	l := newRiskLedger(t)
+	at := time.Date(2026, 2, 1, 1, 0, 0, 0, time.UTC)
+	d := triageSwitch(at, "192.0.2.1", "core", swtele.StateUp)
+	d.Observe(swtele.DimNeighbors, evidence.StatusPartial)
+	batch := l.save(t, d, triageSwitch(at, "192.0.2.2", "edge", swtele.StateUp))
+	var out, diag bytes.Buffer
+	env := Env{Home: l.home, Stdout: &out, Stderr: &diag, Now: func() time.Time { return at.Add(time.Minute) }}
+	if code := Run(t.Context(), nil, env); code != ExitError || diag.Len() != 0 {
+		t.Fatalf("exit %d: %s / %s", code, &out, &diag)
+	}
+	before, after, ok := strings.Cut(out.String(), "下一步 ")
+	if !ok || !strings.Contains(before, "证据不完整 1/2 台") || !strings.Contains(after, "--batch "+batch) || strings.Count(after, "\n") != 1 {
+		t.Fatal(out.String())
+	}
 }

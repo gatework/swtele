@@ -264,3 +264,36 @@ func TestRoleRequiresUnambiguousObservedAccessIntent(t *testing.T) {
 		t.Fatal("partial configuration established an access port")
 	}
 }
+
+func TestSilentTrunkIsNotAccessEvidence(t *testing.T) {
+	t.Parallel()
+	d := swtele.New(device.Device{Mgmt: netip.MustParseAddr("192.0.2.1")}, time.Unix(10, 0))
+	d.Observe(swtele.DimNeighbors, evidence.StatusComplete)
+	d.Observe(swtele.DimSTP, evidence.StatusComplete)
+	for n, mode := range map[string]swtele.PortMode{
+		"Ethernet1/1": swtele.ModeTrunk, "Ethernet1/2": swtele.ModeRouted,
+		"Ethernet1/3": swtele.ModeHybrid, "Ethernet1/4": swtele.ModeAccess,
+		"Ethernet1/5": swtele.ModeTrunk, "port-channel6": swtele.ModeTrunk,
+		"Ethernet1/7": swtele.ModeTrunk, "Ethernet1/8": swtele.ModeTrunk,
+	} {
+		i := d.Interfaces.Ensure(n)
+		i.Oper, i.Kind = swtele.StateUp, swtele.KindPhysical
+		i.Switching = &swtele.Switchport{Mode: mode}
+	}
+	d.Interfaces.Get("Po6").Kind = swtele.KindAggregate
+	member := d.Interfaces.Ensure("Ethernet1/6")
+	member.Kind, member.Oper, member.Aggregate = swtele.KindPhysical, swtele.StateUp, "Po6"
+	d.Interfaces.Get("Eth1/7").Oper = swtele.StateDown
+	d.L2.STP.Ports = []swtele.STPPort{{Port: "Eth1/5", Edge: swtele.Some(true)}}
+	d.Neighbors = []swtele.Neighbor{{LocalPort: "Eth1/8", Protocol: "lldp", Platform: "host", Capabilities: []string{"S"}}}
+	g := topology.Build(ledger.New("test", d.Observed, []*swtele.Device{d}))
+	for port, want := range map[string]topology.Role{
+		"Eth1/1": topology.RoleUnknown, "Eth1/2": topology.RoleUnknown, "Eth1/3": topology.RoleUnknown,
+		"Eth1/4": topology.RoleEdge, "Eth1/5": topology.RoleEdge, "Eth1/6": topology.RoleUnknown,
+		"Po6": topology.RoleUnknown, "Eth1/7": topology.RoleUnused, "Eth1/8": topology.RoleEdge,
+	} {
+		if got := g.Role(d, port); got != want {
+			t.Errorf("%s: got %s, want %s", port, got, want)
+		}
+	}
+}

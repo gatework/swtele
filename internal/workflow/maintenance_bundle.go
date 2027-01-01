@@ -14,7 +14,7 @@ type bundlePeer struct {
 	device *swtele.Device
 	group  *swtele.Aggregate
 	remove string
-	seen   map[string]bool
+	pairs  map[string]string // peer interface key to local port
 }
 
 func (w *withdrawal) pairedMember(local swtele.AggMember) (*swtele.Device, *swtele.Aggregate, swtele.AggMember, string) {
@@ -61,7 +61,7 @@ func (w *withdrawal) pairedMember(local swtele.AggMember) (*swtele.Device, *swte
 
 func (w *withdrawal) pairedBundle(a *swtele.Aggregate, remove string) (bundlePeer, string) {
 	const conflict = "peer_bundle_conflict"
-	p := bundlePeer{seen: map[string]bool{}}
+	p := bundlePeer{pairs: map[string]string{}}
 	for _, local := range a.Members {
 		removed := swtele.InterfaceKey(local.Port) == swtele.InterfaceKey(remove)
 		if !local.Selected && !removed {
@@ -72,14 +72,14 @@ func (w *withdrawal) pairedBundle(a *swtele.Aggregate, remove string) (bundlePee
 			return bundlePeer{}, gap
 		}
 		key := swtele.InterfaceKey(remote.Port)
-		if p.seen[key] || local.Selected != remote.Selected || p.device != nil && (p.device != d || p.group != peer) {
+		if p.pairs[key] != "" || local.Selected != remote.Selected || p.device != nil && (p.device != d || p.group != peer) {
 			return bundlePeer{}, conflict
 		}
 		if a.Mode != "" && peer.Mode != "" && a.Mode != peer.Mode ||
 			local.PartnerConflict(remote, peer.SystemID) || remote.PartnerConflict(local, a.SystemID) {
 			return bundlePeer{}, conflict
 		}
-		p.device, p.group, p.seen[key] = d, peer, true
+		p.device, p.group, p.pairs[key] = d, peer, local.Port
 		if removed {
 			p.remove = remote.Port
 		}
@@ -91,7 +91,7 @@ func (w *withdrawal) pairedBundle(a *swtele.Aggregate, remove string) (bundlePee
 		p.remove = p.group.Name
 	}
 	for _, m := range p.group.Members {
-		if m.Selected && !p.seen[swtele.InterfaceKey(m.Port)] {
+		if m.Selected && p.pairs[swtele.InterfaceKey(m.Port)] == "" {
 			return bundlePeer{}, conflict
 		}
 	}
@@ -135,7 +135,7 @@ func (w *withdrawal) bundle(group, port string) {
 		return
 	}
 	w.bindPeer(w.root.Aggregate(group), port)
-	if slices.Contains(m.Risks, "peer_already_down") {
+	if w.recordExistingMinimumFailure() || slices.Contains(m.Risks, "peer_already_down") {
 		return
 	}
 	switch {
@@ -158,6 +158,27 @@ func (w *withdrawal) bundle(group, port string) {
 	if m.PeerBundle != nil {
 		w.overload(m.PeerBundle, m.EffectiveCapacityAfter, "peer_")
 	}
+}
+
+// A minimum already missed before withdrawal blocks both models. A
+// positive selected count is still useful, but it is not usable capacity.
+func (w *withdrawal) recordExistingMinimumFailure() bool {
+	m := w.report
+	below := func(b *BundleAssessment) bool {
+		return b != nil && b.ActiveBefore != nil && b.MinLinks != nil && *b.ActiveBefore < *b.MinLinks
+	}
+	local, peer := below(m.Bundle), below(m.PeerBundle)
+	if !local && !peer {
+		return false
+	}
+	if local {
+		w.risk("already_down")
+	}
+	if peer {
+		w.risk("peer_already_down")
+	}
+	m.EffectiveCapacityBefore, m.EffectiveCapacityAfter = new(uint64), new(uint64)
+	return true
 }
 
 func (w *withdrawal) overload(b *BundleAssessment, effective *uint64, prefix string) {
@@ -204,17 +225,33 @@ func (w *withdrawal) bindPeer(a *swtele.Aggregate, port string) {
 		w.gap(w.peerGap)
 		return
 	}
+	w.pairedCapacity(a, peer)
+}
+
+func (w *withdrawal) pairedCapacity(a *swtele.Aggregate, peer bundlePeer) {
+	m, b := w.report, w.report.PeerBundle
 	if a.Mode != peer.group.Mode && (a.Mode == swtele.AggLACP || peer.group.Mode == swtele.AggLACP) {
-		w.peerGap = "peer_lacp_unverified"
-		w.gap(w.peerGap)
+		w.gap("peer_lacp_unverified")
 	}
-	if gap := m.lacpGap(); gap != "" {
-		w.gap(gap)
+	// Only survivor gaps affect the remaining path. Missing flags on
+	// withdrawn cables still invalidate the observed baseline and review.
+	w.peerGap = m.lacpGap()
+	w.gap(w.peerGap)
+	if missingLACP(*a) {
+		w.gap("lacp_unverified")
+	}
+	if missingLACP(*peer.group) {
+		w.gap("peer_lacp_unverified")
+	}
+	if w.peerGap != "" {
 		return
 	}
-	m.EffectiveCapacityBefore = lowerCapacity(m.Bundle.CapacityBefore, b.CapacityBefore)
-	if !slices.Contains(m.Gaps, "min_links_unknown") && !slices.Contains(m.Gaps, "peer_min_links_unknown") {
-		m.EffectiveCapacityAfter = lowerCapacity(m.Bundle.CapacityAfter, b.CapacityAfter)
+	if m.Bundle.CapacityBefore != nil && b.CapacityBefore != nil && m.lacpGap() == "" {
+		m.EffectiveCapacityBefore = peer.capacity(w.root, "")
+	}
+	if m.Bundle.CapacityAfter != nil && b.CapacityAfter != nil &&
+		!slices.Contains(m.Gaps, "min_links_unknown") && !slices.Contains(m.Gaps, "peer_min_links_unknown") {
+		m.EffectiveCapacityAfter = peer.capacity(w.root, peer.remove)
 	}
 }
 
@@ -230,10 +267,21 @@ func (m *MaintenanceReport) lacpGap() string {
 	return ""
 }
 
-func lowerCapacity(local, remote *uint64) *uint64 {
-	if local == nil || remote == nil {
-		return nil
+// Each cable is limited by its slower end. Taking the lower group total
+// would allow a fast port on one cable to offset a slow port on another.
+// Both one-ended sums have already been checked for missing rates and overflow.
+func (p bundlePeer) capacity(root *swtele.Device, remove string) *uint64 {
+	var total uint64
+	if remove == p.group.Name {
+		return &total
 	}
-	result := min(*local, *remote)
-	return &result
+	for _, m := range p.group.Members {
+		if !m.Selected || m.Port == remove {
+			continue
+		}
+		local := root.Interfaces.Get(p.pairs[swtele.InterfaceKey(m.Port)])
+		remote := p.device.Interfaces.Get(m.Port)
+		total += min(local.Speed.V, remote.Speed.V)
+	}
+	return &total
 }

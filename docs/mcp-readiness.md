@@ -32,6 +32,8 @@
 
 ### 有人报丢包，昨天的问题恢复了吗
 
+没有指定对象的恢复问题先用 `netops.review` 查看跨模块复核。已明确为交换机故障复核时用 `swtele.review`。已知终端或具体端口的丢包问题可用 `swtele.diagnose` 对照原批次与后续观测。
+
 ```json
 {"operation":"swtele.diagnose","arguments":{"target":"192.0.2.10","symptom":"loss"}}
 ```
@@ -40,7 +42,7 @@
 {"operation":"swtele.diagnose","arguments":{"target":"192.0.2.1","device":true,"port":"GE1/0/1","symptom":"loss","compare":"2026-12-28_20-20-00","batch":"2026-12-29_08-00-00"}}
 ```
 
-1. IP 和 MAC 默认定位终端，管理地址需设 `device:true`。终端路径增加 `to`，同址冲突时用 `site`、`scope`、`vrf` 或 `vlan` 消歧。症状支持 `auto`、`offline`、`slow`、`loss`、`intermittent`。
+1. IP 和 MAC 默认定位终端，管理地址需设 `device:true`。终端路径增加 `to`，跨范围冲突时用 `site`、`scope`、`vrf` 或 `vlan` 消歧。同一范围内一个 IP 有多个 MAC 时，可按 `next_actions` 调用一次 `swtele.locate`，分别核对学习位置。不得据此选定 IP 所有者。症状支持 `auto`、`offline`、`slow`、`loss`、`intermittent`。
 2. 向用户说明观测范围和时间，分开报告 `checks`、`issues`、`hypotheses` 和 `gaps`。优先级相同时，优先展示最能解释当前症状的证据。引用 `impact` 时注明直连设备和本口学习的 MAC，不能据此推算停机人数。
 3. 复核时把示例中的 `compare` 换成原故障台账批次，`batch` 换成后来发布的批次，省略后者则使用最新台账。按[复核状态表](duty.md#修复后怎样复核)解读 `review.status` 和逐项变化。即使原问题已确认清除，仍要保留其他维度的 `partial`，不能宣称业务已经恢复。
 4. 继续排查使用 `next_actions` 的 `operation` 和 `arguments`，无需解析终端文字。未固定批次且唯一目标通过清单核验时，证据不足可给出单设备、缺失维度的 `swtele.collect.preview` 只读预览。定位冲突、全选、历史回放或对比查询均不自动建议补采。

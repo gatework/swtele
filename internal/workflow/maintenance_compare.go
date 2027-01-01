@@ -55,6 +55,7 @@ func (w *withdrawal) compare(ctx context.Context, port string) error {
 	}
 	m.PreviousBundle = m.compareBundle(prior.Bundle, m.Bundle)
 	m.PreviousPeerBundle = m.compareBundle(prior.PeerBundle, m.PeerBundle)
+	m.compareCapacity(prior.EffectiveCapacityBefore, m.EffectiveCapacityBefore)
 	if swtele.InterfaceKey(m.PeerPort) != swtele.InterfaceKey(prior.PeerPort) {
 		addCode(&m.ObservedChanges, "path_changed")
 	}
@@ -226,14 +227,21 @@ func (m *MaintenanceReport) compareBundle(old, now *BundleAssessment) *ObservedB
 	case *old.ActiveBefore < *now.ActiveBefore:
 		addCode(&m.ObservedChanges, "redundancy_increased")
 	}
-	switch {
-	case *old.CapacityBefore > *now.CapacityBefore:
-		addCode(&m.ObservedChanges, "capacity_reduced")
-	case *old.CapacityBefore < *now.CapacityBefore:
-		addCode(&m.ObservedChanges, "capacity_increased")
-	}
+	m.compareCapacity(old.CapacityBefore, now.CapacityBefore)
 	if old.MinLinks != nil && now.MinLinks != nil && *old.MinLinks != *now.MinLinks {
 		addCode(&m.ObservedChanges, "min_links_changed")
 	}
 	return &ObservedBundle{Active: old.ActiveBefore, Capacity: old.CapacityBefore, Members: old.ActivePorts, MinLinks: old.MinLinks}
+}
+
+func (m *MaintenanceReport) compareCapacity(old, now *uint64) {
+	if old == nil || now == nil {
+		return
+	}
+	switch {
+	case *old > *now:
+		addCode(&m.ObservedChanges, "capacity_reduced")
+	case *old < *now:
+		addCode(&m.ObservedChanges, "capacity_increased")
+	}
 }

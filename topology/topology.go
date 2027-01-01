@@ -293,6 +293,27 @@ func markStack(g *Graph, d *swtele.Device) {
 	}
 }
 
+// SilentEdge reports whether a complete neighbor table without a peer can
+// support an edge inference. A trunk can carry uplink traffic even with LLDP
+// disabled on its peer. Check the logical interface for physical members too.
+// This check does not establish neighbor coverage or observation freshness.
+func SilentEdge(d *swtele.Device, port string) bool {
+	eligible := func(i *swtele.Interface) bool {
+		if i == nil || i.Switching == nil {
+			return true
+		}
+		return i.Switching.Mode == swtele.ModeUnknown || i.Switching.Mode == swtele.ModeAccess
+	}
+	i := d.Interfaces.Get(port)
+	if !eligible(i) {
+		return false
+	}
+	if i != nil && i.Aggregate != "" {
+		return eligible(d.Interfaces.Get(i.Aggregate))
+	}
+	return true
+}
+
 // Role returns the role of port on d: infra or stack when the topology
 // says so, unused when down, and edge only with neighbor or port evidence.
 func (g *Graph) Role(d *swtele.Device, port string) Role {
@@ -319,7 +340,7 @@ func (g *Graph) Role(d *swtele.Device, port string) Role {
 			return RoleEdge
 		}
 	}
-	if role == RoleEdge || d.Coverage.Status(swtele.DimNeighbors).Complete() {
+	if role == RoleEdge || d.Coverage.Complete(swtele.DimNeighbors) && SilentEdge(d, port) {
 		return RoleEdge
 	}
 	if g.configuredEdges[key] {

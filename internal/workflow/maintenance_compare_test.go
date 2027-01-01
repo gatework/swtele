@@ -125,3 +125,18 @@ func TestMaintenanceReviewDoesNotConfuseOutageWithRedundancy(t *testing.T) {
 		}
 	}
 }
+
+func TestMaintenanceReviewEffectiveCapacity(t *testing.T) {
+	t.Parallel()
+	a, b := asymmetricSwitches()
+	b.Interfaces.Get("GE2/0/4").Speed = swtele.Some[uint64](10e9)
+	b.Interfaces.Get("GE2/0/3").Speed = swtele.Some[uint64](1e9)
+	prev, _ := maintenanceFixture(a, b)
+	edge, core := asymmetricSwitches()
+	advanceMaintenance(edge, core)
+	now, o := maintenanceFixture(edge, core)
+	m := compareMaintenance(t, prev, now, edge, "Po1", o)
+	if m.Comparison != "observed_changed" || !slices.Equal(m.ObservedChanges, []string{"capacity_reduced"}) {
+		t.Fatalf("unchanged totals concealed a lower observed two-ended capacity: %+v", m)
+	}
+}

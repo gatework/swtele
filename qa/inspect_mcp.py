@@ -32,7 +32,10 @@ def compact(binary, env, session_type):
         "swtele.impact": ["这条上联断了会影响哪些设备", "下游会影响多少终端"],
         "swtele.errors": ["交换机错包排行"],
         "swtele.triage": ["交换机值班交接", "今天先处理什么", "核心交换机告警优先级"],
-        "swtele.diagnose": ["用户反馈网络很卡", "交换机终端丢包", "昨天的问题恢复了吗", "间歇掉线"],
+        "swtele.diagnose": ["用户反馈网络很卡", "交换机终端丢包", "间歇掉线"],
+        "swtele.locate": ["交换台账 192.0.2.1 接在哪"],
+        "swtele.review": ["交换机故障复核，业务恢复了吗"],
+        "netops.review": ["昨天的问题恢复了吗"],
     }
     with subprocess.Popen([binary, "--catalog", "compact", "--allow", ""],
                           env=env, cwd=env["HOME"], stdin=subprocess.PIPE,
@@ -158,6 +161,19 @@ def compare(host, client, cli, env, records):
     require(redundancy["status"] == "partial"
             and {"lacp_unverified", "capacity_unknown"} <= set(redundancy["result"]["gaps"]),
             "Selected members were treated as verified protection")
+    for port, operation in [("Po999", "redundancy"), ("GE1/0/18", "dependencies")]:
+        query = {"batch": latest, "target": edge, "maintenance": True, "port": port, "vlan": 171}
+        if port == "Po999":
+            query["each-member"] = True
+        unresolved = call("swtele_impact", query)
+        follow, = unresolved["next_actions"]
+        params = follow["arguments"]
+        require(unresolved["status"] == "partial" and follow["operation"] == "swtele." + operation
+                and params["batch"] == latest and params["device-key"] == link["from"]["device_key"]
+                and set(params) <= {"batch", "device-key", "environment"}, "Missing port was retried or broadened")
+        inventory = call("swtele_" + operation, params)["result"]
+        require(inventory["items"] and inventory["device_key"] == params["device-key"]
+                and "198.51.100." not in json.dumps(inventory), "Key-only lookup lost scope or disclosed a host")
     target = host["IPS"][0]
     native = host["native"](cli, env, "diag", target, "--symptom", "loss", "--compare", earlier,
                             "--batch", latest, "--limit", "20")
@@ -168,8 +184,20 @@ def compare(host, client, cli, env, records):
             "Missing comparison evidence must not prove recovery")
     ambiguous = call("swtele_diagnose", {"target": "192.0.2.99"})
     require(ambiguous["status"] == "partial" and ambiguous["result"]["gaps"], "Expected ambiguous ARP")
-    require(not any(a["operation"] == "swtele.collect.preview" for a in ambiguous["next_actions"]),
-            "Ambiguous target suggested collection")
+    action, = ambiguous["next_actions"]
+    params = action["arguments"]
+    require(action["operation"] == "swtele.locate" and params.get("batch") == latest
+            and params.get("targets") == ["02:00:00:00:00:71", "02:00:00:00:00:72"]
+            and params.get("why") and params.get("vlan") == 171 and "target" not in params,
+            "Conflicting ARP must offer one pinned read of both MAC addresses")
+    rows = call("swtele_locate", params)["result"]
+    require([r["access"][0]["device"] for r in rows] == list(host["DEVICES"])
+            and all(r["level"] == "exact" for r in rows), "Failed to replay the MAC comparison")
+    step = doc["next_actions"][0]
+    require(step["operation"] == "swtele.port" and step["arguments"]["batch"] == latest
+            and step["arguments"]["port"] == "Ethernet1/7" and step["arguments"]["select"] == ["ip=" + edge],
+            "Confirmed attachment did not lead to the same port")
+    call("swtele_port", step["arguments"])
     missing = call("swtele_triage", {"decisions": True})
     require(missing["issues"][0]["code"] == "decisions_unavailable", "Absent watch became zero decisions")
 

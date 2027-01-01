@@ -7,6 +7,7 @@ import (
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/diagnosis"
+	"github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/metrics"
 )
 
@@ -77,7 +78,14 @@ func DiagnosticSteps(req diagnosis.Request, target, batch, previous string, loca
 func (seq *diagnosticSequence) endpoints(target, to, batch string, locations []DiagnosticEnd, filtered bool) {
 	at := batch
 	if len(locations) > 0 {
-		at = locations[0].Batch
+		end := locations[0]
+		at = end.Batch
+		// The location has already been shown. Lead with the verified
+		// access port only for a single endpoint in this publication.
+		if p := end.Attachment; to == "" && len(locations) == 1 && at == batch && end.Confidence == locate.Exact &&
+			p != nil && p.Mgmt != "" && swtele.ValidPortName(p.Port) {
+			seq.detail(-1, p.Mgmt, p.Port, batch)
+		}
 	}
 	if to != "" && len(locations) > 1 && at != locations[1].Batch {
 		seq.add(-1, DiagnosticStep{Operation: "locate", Batch: at, Target: target})

@@ -466,6 +466,10 @@ func (x *Locator) resolveIP(loc *Location, includeGateways bool) {
 		loc.MAC = loc.Bindings[0].MAC
 	default:
 		loc.Confidence = Ambiguous
+		if len(loc.ConflictingMACs()) > 0 {
+			loc.Notes = append(loc.Notes, "同一范围存在多个 MAC，需核对各自的学习位置和 IP 归属")
+			return
+		}
 		loc.Notes = append(loc.Notes, "发现多个 MAC 或网络范围，请按站点、VRF、VLAN 核对地址绑定")
 	}
 }
@@ -572,6 +576,11 @@ func (x *Locator) port(r ledger.MACRef) (Port, topology.End, bool) {
 	p := Port{ObservedAt: d.CollectedAt(swtele.DimMAC), Device: d.Name(), Mgmt: d.Identity.Mgmt.String(), Interface: r.Entry.Port, VLAN: r.Entry.VLAN, MACs: x.l.PortMACs(d, r.Entry.Port)}
 	role := x.g.Role(d, r.Entry.Port)
 	peer, hasPeer := x.g.Peer(d, r.Entry.Port)
+	if peer.Ambiguous {
+		if remote := x.bundlePeer(d, p); remote != nil {
+			peer = topology.End{Device: remote}
+		}
+	}
 	if i := d.Interfaces.Get(r.Entry.Port); i != nil {
 		p.Desc, p.Up = i.Desc, i.Up()
 		p.Speed = i.Speed.Or(0)

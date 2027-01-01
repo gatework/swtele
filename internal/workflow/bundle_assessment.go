@@ -141,11 +141,17 @@ func (x *MeasurementIndex) aligned(d *swtele.Device, dim evidence.Dimension, w t
 	return ok && usableForWithdrawal(ref)
 }
 
+func missingLACP(a swtele.Aggregate) bool {
+	return a.Mode == swtele.AggLACP && slices.ContainsFunc(a.Members, func(m swtele.AggMember) bool {
+		return m.Selected && (m.Flags == "" || m.PartnerFlags == "")
+	})
+}
+
 func (b *BundleAssessment) checkSurvivors(x *MeasurementIndex, d *swtele.Device, a swtele.Aggregate, w topology.Window) {
 	irf := d.Stack != nil && d.Stack.Kind == swtele.StackIRF && len(d.Stack.Members) > 1
 	placed := irf && x.aligned(d, swtele.DimStack, w)
 	units := map[int]bool{}
-	var lacpBad, lacpMissing, quality bool
+	var lacpBad, quality bool
 	before := x.view.previous.Measurements()
 	for _, m := range a.Members {
 		if placed {
@@ -157,7 +163,6 @@ func (b *BundleAssessment) checkSurvivors(x *MeasurementIndex, d *swtele.Device,
 			lacpBad = true
 			b.MemberRisks = append(b.MemberRisks, BundleMemberRisk{Port: PublicPort(m.Port), Reason: "lacp_unhealthy"})
 		}
-		lacpMissing = lacpMissing || a.Mode == swtele.AggLACP && (m.Flags == "" || m.PartnerFlags == "")
 		if reason := x.survivorRisk(d, m.Port, w, before); reason != "" {
 			quality = true
 			b.MemberRisks = append(b.MemberRisks, BundleMemberRisk{Port: PublicPort(m.Port), Reason: reason})
@@ -166,7 +171,7 @@ func (b *BundleAssessment) checkSurvivors(x *MeasurementIndex, d *swtele.Device,
 	if lacpBad {
 		b.Risks = append(b.Risks, "lacp_unhealthy")
 	}
-	if lacpMissing {
+	if missingLACP(a) {
 		b.Gaps = append(b.Gaps, "lacp_unverified")
 	}
 	if quality {

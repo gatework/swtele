@@ -169,7 +169,8 @@ func (d *diagnosticSnapshot) canPreview(o diagnosticOptions) bool {
 
 func (a *app) printDiagnosis(r diagnosticResult, detail bool) {
 	line := func(format string, args ...any) { fmt.Fprintln(a.out(), term.SingleLine(fmt.Sprintf(format, args...))) }
-	line("%s · %s　%s", r.Target, r.Request.Symptom, r.Summary)
+	symptoms := map[string]string{"auto": "自动诊断", "offline": "离线", "slow": "网速慢", "loss": "丢包", "intermittent": "间歇掉线"}
+	line("%s · %s　%s", r.Target, symptoms[r.Request.Symptom], r.Summary)
 	if r.Batch != "" {
 		line("台账 %s　%s", r.Batch, r.At.UTC().Format(time.RFC3339))
 	}
@@ -216,6 +217,10 @@ func (a *app) printDiagnosis(r diagnosticResult, detail bool) {
 
 func printDiagnosticChoices(r diagnosticResult, detail bool, line diagnosticLine) {
 	printDiagnosticCandidates(r.Locations, detail, line)
+	if len(r.Commands) == 1 && len(r.Actions) == 1 && r.Actions[0].Operation == "swtele.locate" {
+		line("下一步 %s", r.Commands[0])
+		return
+	}
 	if len(r.Commands) > 0 {
 		line("请确认目标后选择一条命令复查")
 		for i, command := range r.Commands {

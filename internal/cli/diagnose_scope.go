@@ -199,7 +199,11 @@ func (d *diagnosticSnapshot) location(l located, end locate.Location, batch stri
 	switch {
 	case end.Confidence == locate.Ambiguous || l.ScopeAmbiguous:
 		d.ambiguous = true
-		d.result.Gaps = append(d.result.Gaps, "定位存在冲突，请按站点、网络范围、VLAN 或 VRF 消歧")
+		gap := "定位存在冲突，请按站点、网络范围、VLAN 或 VRF 消歧"
+		if macs := end.ConflictingMACs(); !l.ScopeAmbiguous && len(macs) > 0 {
+			gap = fmt.Sprintf("同一范围的 IP %s 对应 %d 个 MAC，需分别核对学习位置，尚未确认 IP 归属", end.IP, len(macs))
+		}
+		d.result.Gaps = append(d.result.Gaps, gap)
 		for _, p := range end.Access {
 			record.Candidates = append(record.Candidates, point(p))
 		}

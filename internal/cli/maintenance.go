@@ -96,15 +96,7 @@ func (o *atomicOptions) printMaintenance(cmd *cobra.Command, a *app, v *workflow
 		stamp = m.ObservedAt.Format(time.RFC3339)
 	}
 	fmt.Fprintf(w, "批次 %s　观测 %s　按设备、VLAN 和目标统计\n", term.SingleLine(r.Batch), stamp)
-	if o.eachMember {
-		fmt.Fprintf(w, "逐根推演 %d 个活动成员，另有 %d 个成员待核或未完成。以下统计取最严重的单次结果。\n", page.Total, m.UnverifiedMembers)
-	} else {
-		fmt.Fprintf(w, "可能波及下游 %d 台设备、%d 个端口。\n", r.Devices, r.Ports)
-	}
-	fmt.Fprintf(w, "新增失联 %d　冗余下降 %d　原有异常 %d　待核 %d　业务连通性未验证\n", m.Lost, m.Degraded, m.Preexisting, m.Unknown)
-	if r.PotentialMACs != nil {
-		fmt.Fprintf(w, "本地学习 %d 个不同 MAC，不能换算为受影响用户数。\n", *r.PotentialMACs)
-	}
+	printMaintenanceCounts(w, r, page, o.eachMember)
 	printMaintenanceBundle(w, m.Group, m.Bundle, o.detail)
 	if m.PeerBundle != nil {
 		printMaintenanceBundle(w, "对端 "+label(m.PeerDeviceKey)+" "+m.PeerGroup, m.PeerBundle, o.detail)
@@ -150,13 +142,42 @@ func (o *atomicOptions) printMaintenance(cmd *cobra.Command, a *app, v *workflow
 	}
 }
 
+func printMaintenanceCounts(w io.Writer, r workflow.ExposureReport, page pageMetadata, eachMember bool) {
+	m := r.Maintenance
+	if eachMember && page.Total == 0 || slices.Contains(m.Gaps, "port_unavailable") ||
+		slices.Contains(m.Gaps, "aggregate_conflict") || slices.Contains(m.Gaps, "restricted_topology") {
+		fmt.Fprintln(w, "检修目标或范围待核，暂无法统计影响。业务连通性未验证")
+		if eachMember && m.UnverifiedMembers > 0 {
+			fmt.Fprintf(w, "有 %d 个成员待核或未完成。\n", m.UnverifiedMembers)
+		}
+		return
+	}
+	if eachMember {
+		fmt.Fprintf(w, "逐根推演 %d 个活动成员，另有 %d 个成员待核或未完成。以下统计取最严重的单次结果。\n", page.Total, m.UnverifiedMembers)
+	} else {
+		fmt.Fprintf(w, "可能波及下游 %d 台设备、%d 个端口。\n", r.Devices, r.Ports)
+	}
+	fmt.Fprintf(w, "新增失联 %d　冗余下降 %d　原有异常 %d　待核 %d　业务连通性未验证\n", m.Lost, m.Degraded, m.Preexisting, m.Unknown)
+	if r.PotentialMACs != nil {
+		fmt.Fprintf(w, "本地学习 %d 个不同 MAC，不能换算为受影响用户数。\n", *r.PotentialMACs)
+	}
+}
+
 // Invalid clocks invalidate every recommendation. Keep them visible even
 // when the default display only has room for two reasons.
 func orderedGaps(gaps []string) []string {
 	out := slices.Clone(gaps)
+	// Preserve the specific target problem alongside any clock issue.
+	for i, code := range out {
+		if code == "port_unavailable" || code == "members_unverified" || code == "aggregate_conflict" {
+			out[0], out[i] = out[i], out[0]
+			break
+		}
+	}
 	for i, x := range out {
 		if x == "stale_evidence" || x == "invalid_evidence_time" || x == "reused_sample" {
-			out[0], out[i] = out[i], out[0]
+			copy(out[1:], out[:i])
+			out[0] = x
 			break
 		}
 	}
@@ -258,6 +279,8 @@ func (o *atomicOptions) maintenanceArgs(cmd *cobra.Command, next workflow.Action
 }
 
 var maintenanceLabels = map[string]string{
+	"port_unavailable":         "此批次未确认指定的物理端口或聚合组，请先核对已确认的邻接端口",
+	"aggregate_conflict":       "端口所属的聚合组不一致，请核对成员清单",
 	"members_unverified":       "未找到可核实的聚合活动成员，请核对组名与成员清单",
 	"member_state_unknown":     "成员身份或活动状态待核",
 	"peer_bundle_unverified":   "缺少两端聚合成员对应证据",
