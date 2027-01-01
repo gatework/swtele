@@ -90,13 +90,7 @@ func (o *atomicOptions) network(cmd *cobra.Command, a *app, v *workflow.View, d 
 		meta["page"] = page
 		return a.invocation.WriteResult(result, meta)
 	}
-	if err := printNetwork(a, result, page); err != nil {
-		return err
-	}
-	if r, ok := result.(workflow.ExposureReport); ok {
-		return reportedStatus(r.ResultStatus())
-	}
-	return nil
+	return o.printNetwork(cmd, a, result, page)
 }
 
 func networkPage[T any](o *outFlags, rows []T) ([]T, pageMetadata) {
@@ -104,7 +98,7 @@ func networkPage[T any](o *outFlags, rows []T) ([]T, pageMetadata) {
 	return rows[start:end], page
 }
 
-func printNetwork(a *app, result any, page pageMetadata) error {
+func (o *atomicOptions) printNetwork(cmd *cobra.Command, a *app, result any, page pageMetadata) error {
 	var scope workflow.NetworkScope
 	var rows []string
 	switch r := result.(type) {
@@ -148,11 +142,19 @@ func printNetwork(a *app, result any, page pageMetadata) error {
 	if page.Returned == 0 {
 		fmt.Fprintln(w, "本页没有符合条件的记录。")
 	}
-	if page.NextOffset != 0 {
-		fmt.Fprintf(w, "沿用筛选条件，指定 --batch %s --offset %d 继续\n", term.SingleLine(scope.Batch), page.NextOffset)
-	}
 	printAtomicGaps(a, scope.Gaps)
-	return nil
+	if page.NextOffset != 0 && !a.quiet {
+		args := []string{cmd.Name(), "--device-key", scope.DeviceKey, "--offset", strconv.Itoa(page.NextOffset)}
+		if o.target != "" {
+			args = append(args, "--target", o.target)
+		}
+		if o.port != "" {
+			args = append(args, "--port", o.port)
+		}
+		args = append(args, changedArgs(cmd, "direction", "depth", "limit")...)
+		fmt.Fprintln(w, "下一步", a.diagnosticCommand(cmd, scope.Batch, args...))
+	}
+	return reportedStatus(scope.ResultStatus())
 }
 
 func redundancyLine(x workflow.Redundancy) string {

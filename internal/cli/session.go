@@ -367,7 +367,9 @@ type ledgerCoverageError struct{ incomplete, total int }
 func (*ledgerCoverageError) Error() string { return "所选设备的证据不完整" }
 
 func (a *app) recordLedgerGaps(s *session, sp *refreshSpec, missing int) {
-	if sp == nil || sp.routeFamily == "" || a.readErr != nil {
+	// The landing summary and route lookups display an exact coverage
+	// count. Never fold a separate operational error into that count.
+	if a.readErr != nil || !a.summary && (sp == nil || sp.routeFamily == "") {
 		if missing > 0 || selectedEvidenceIncomplete(s, sp) {
 			a.readErr = errors.Join(a.readErr, errors.New("所选设备的证据不完整"))
 		}

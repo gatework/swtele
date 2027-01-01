@@ -190,3 +190,33 @@ func TestImpactAmbiguityNeverWithdrawsAnArbitraryDevice(t *testing.T) {
 		}
 	}
 }
+
+func TestMaintenanceMissingObject(t *testing.T) {
+	t.Parallel()
+	l := newRiskLedger(t)
+	d := counterSwitch(time.Now().UTC().Add(-time.Minute), 0)
+	d.Identity.Name = "LAB-EDGE"
+	batch := l.save(t, d)
+	for _, tc := range []struct{ port, gap, follow string }{
+		{"Po999", "聚合活动成员", "redundancy"},
+		{"GE1/0/18", "物理端口", "dependencies"},
+	} {
+		args := []string{"maintenance", "LAB-EDGE", tc.port, "--batch", batch}
+		if tc.port == "Po999" {
+			args = append(args, "--each-member")
+		}
+		out := diagnosticCLI(t, l.home, 1, args...)
+		_, cmd, found := strings.Cut(out, "下一步 swtele ")
+		if !found || !strings.HasPrefix(cmd, tc.follow+" ") || !strings.Contains(cmd, "--batch "+batch) ||
+			!strings.Contains(cmd, "--device-key "+swtele.ObservationKey(d.Identity)) || strings.Contains(cmd, "--port") ||
+			!strings.Contains(out, tc.gap) || !strings.Contains(out, "业务连通性未验证") {
+			t.Errorf("missing scoped read: %s", out)
+		}
+		for _, zero := range []string{"下游 0", "逐根推演 0", "失联 0", "待核 0", "学习 0"} {
+			if strings.Contains(out, zero) {
+				t.Errorf("unverified count %q in %s", zero, out)
+				break
+			}
+		}
+	}
+}

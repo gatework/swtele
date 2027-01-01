@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/ledger"
 	"github.com/gatework/swtele/topology"
 )
 
@@ -15,32 +16,45 @@ func sameWindow(a, b time.Time, limit time.Duration) bool {
 	return !a.IsZero() && !b.IsZero() && a.Sub(b).Abs() <= limit
 }
 
+// The STP state and mapping tables can span multiple observations.
+type roleSample struct{ at, through time.Time }
+
+func (s roleSample) include(w observationWindow, skew time.Duration) (observationWindow, bool) {
+	return w.With(s.through).Add(s.at, skew)
+}
+
 // portEvidence lists observations that can independently support the observed
 // access role. A positive neighbor identification specifically requires LLDP/CDP.
-func portEvidence(d *swtele.Device, port string, peer bool) []time.Time {
-	var times []time.Time
-	if peer || d.Coverage.Complete(swtele.DimNeighbors) {
-		times = append(times, d.CollectedAt(swtele.DimNeighbors))
+func portEvidence(d *swtele.Device, port string, peer bool) []roleSample {
+	var samples []roleSample
+	if peer || d.Coverage.Complete(swtele.DimNeighbors) && topology.SilentEdge(d, port) {
+		samples = append(samples, roleSample{at: d.CollectedAt(swtele.DimNeighbors)})
 	}
 	if peer {
-		return times
+		return samples
 	}
 	if i := d.Interfaces.Get(port); i != nil && i.Switching != nil && i.Switching.Mode == swtele.ModeAccess {
-		times = append(times, d.CollectedAt(swtele.DimInterfaces))
+		samples = append(samples, roleSample{at: d.CollectedAt(swtele.DimInterfaces)})
 	}
-	if c := d.Config.Port(port); c != nil && (c.Edge.Or(false) || c.Mode == swtele.ModeAccess) {
-		times = append(times, d.Config.At)
+	// A file timestamp must not refresh a role inferred from old LLDP data.
+	if d.Coverage.Complete(swtele.DimConfig) && ledger.ObservedConfig(d) {
+		if c := d.Config.Port(port); c != nil && (c.Edge.Or(false) || c.Mode == swtele.ModeAccess) {
+			samples = append(samples, roleSample{at: d.Config.At})
+		}
 	}
 	for _, stp := range d.L2.STP.Ports {
 		if stp.Edge.Or(false) && swtele.InterfaceKey(stp.Port) == swtele.InterfaceKey(port) {
-			times = append(times, d.CollectedAt(swtele.DimSTP))
+			samples = append(samples, roleSample{at: d.CollectedAt(swtele.DimSTP), through: d.L2.STP.ObservedThrough})
 			break
 		}
 	}
-	return times
+	return samples
 }
 
 func (x *Locator) attachmentEvidence(bindings []Binding, edge *swtele.Device, p *Port, peer bool) string {
+	if reason := aggregateConflict(edge, p.Interface); reason != "" {
+		return reason
+	}
 	if !edge.Coverage.Complete(swtele.DimMAC) {
 		return "MAC 表不完整，无法确认唯一接入口"
 	}
@@ -55,9 +69,9 @@ func (x *Locator) attachmentEvidence(bindings []Binding, edge *swtele.Device, p 
 	if !ok {
 		return "MAC 表采样时间未知"
 	}
-	for _, at := range portEvidence(edge, p.Interface, peer) {
-		p.RoleObservedAt = at
-		w, ok := base.Add(at, skew)
+	for _, sample := range portEvidence(edge, p.Interface, peer) {
+		p.RoleObservedAt = sample.at
+		w, ok := sample.include(base, skew)
 		if !ok {
 			continue
 		}

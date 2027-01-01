@@ -323,3 +323,35 @@ func TestMissingWirelessControllerCannotEstablishIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestConflictingMACsRequireOneScopeAndNoOwner(t *testing.T) {
+	t.Parallel()
+	ip := netip.MustParseAddr("192.0.2.99")
+	first := locate.Binding{IP: ip, MAC: mac("0200-0000-0001"), Site: "east", VLAN: 10}
+	second := first
+	second.MAC, second.VRF = mac("0200-0000-0002"), "default"
+	l := locate.Location{IP: ip, Confidence: locate.Ambiguous, Bindings: []locate.Binding{second, first, first}}
+	if got := l.ConflictingMACs(); len(got) != 2 || got[0] != first.MAC.String() || got[1] != second.MAC.String() {
+		t.Fatal(got)
+	}
+	l.Owners = []locate.AddressOwner{{Mgmt: "192.0.2.1"}}
+	if got := l.ConflictingMACs(); len(got) > 0 {
+		t.Fatal(got)
+	}
+	l.Owners = nil
+	for _, change := range []func(*locate.Binding){
+		func(b *locate.Binding) { b.Site = "west" },
+		func(b *locate.Binding) { b.VRF = "blue" },
+		func(b *locate.Binding) { b.VLAN = 11 },
+		func(b *locate.Binding) { b.IP = netip.MustParseAddr("192.0.2.98") },
+		func(b *locate.Binding) { b.MAC = first.MAC },
+		func(b *locate.Binding) { b.MAC = swtele.MAC{} },
+		func(b *locate.Binding) { b.MAC = swtele.MAC{1, 0, 0, 0, 0, 2} },
+	} {
+		l.Bindings[0] = second
+		change(&l.Bindings[0])
+		if got := l.ConflictingMACs(); len(got) > 0 {
+			t.Fatalf("unexpected lookup for %+v: %v", l.Bindings, got)
+		}
+	}
+}

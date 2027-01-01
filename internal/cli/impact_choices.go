@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/spf13/cobra"
 
@@ -27,21 +28,15 @@ func (o *atomicOptions) impactChoices(cmd *cobra.Command, a *app, batch string, 
 		return a.invocation.WriteResult(r, meta)
 	}
 	fmt.Fprintf(a.out(), "匹配 %d 台设备，尚未分析影响。请按站点和管理地址选择。\n", page.Total)
+	flags := changedArgs(cmd, "maintenance", "each-member", "detail", "depth", "vlan", "compare", "limit")
+	if o.port != "" {
+		flags = append([]string{"--port", o.port}, flags...)
+	}
 	for i, c := range r.Candidates {
 		args := []string{cmd.Name(), rows[i].Identity.Mgmt.String(), "--device-key", c.DeviceKey}
-		if o.port != "" {
-			args = append(args, "--port", o.port)
-		}
-		for _, key := range []string{"maintenance", "each-member", "detail", "depth", "vlan", "compare", "limit"} {
-			if cmd.Flags().Changed(key) {
-				args = append(args, "--"+key+"="+cmd.Flags().Lookup(key).Value.String())
-			}
-		}
-		fmt.Fprintf(a.out(), "%s　%s\n", term.SingleLine(cmp.Or(c.Site, "未标站点")), a.diagnosticCommand(cmd, batch, args...))
+		fmt.Fprintf(a.out(), "%s　%s\n", term.SingleLine(cmp.Or(c.Site, "未标站点")), a.diagnosticCommand(cmd, batch, append(args, flags...)...))
 	}
-	if page.NextOffset != 0 {
-		fmt.Fprintf(a.out(), "更多候选请用 --batch %s --offset %d 续查。\n", term.SingleLine(batch), page.NextOffset)
-	}
+	a.moreChoices(cmd, batch, page, append([]string{cmd.Name(), o.target}, flags...))
 	return reportedStatus(r.ResultStatus())
 }
 
@@ -74,20 +69,34 @@ func (a *app) portChoices(cmd *cobra.Command, s *session, o *outFlags, port stri
 		return a.invocation.WriteResult(ambiguousPorts{}, map[string]any{"batch": batch, "candidates": candidates, "page": page, "gaps": []string{"ambiguous_device"}})
 	}
 	fmt.Fprintf(a.out(), "匹配 %d 台设备，尚未判断端口状态。请选择站点和管理地址。\n", page.Total)
+	flags := changedArgs(cmd, "vlan", "status", "idle", "flapping", "speed-below", "util-above", "rate-above", "mode", "role", "desc", "macs-above", "errors", "growing", "half-duplex", "no-desc", "desc-mismatch", "drift", "kind")
+	if detail {
+		flags = append([]string{"--detail"}, flags...)
+	}
 	for _, d := range rows {
-		args := []string{"port", d.Identity.Mgmt.String(), port}
-		if detail {
-			args = append(args, "--detail")
-		}
-		for _, key := range []string{"vlan", "status", "idle", "flapping", "speed-below", "util-above", "rate-above", "mode", "role", "desc", "macs-above", "errors", "growing", "half-duplex", "no-desc", "desc-mismatch", "drift", "kind"} {
-			if cmd.Flags().Changed(key) {
-				args = append(args, "--"+key+"="+cmd.Flags().Lookup(key).Value.String())
-			}
-		}
+		args := append([]string{"port", d.Identity.Mgmt.String(), port}, flags...)
 		fmt.Fprintf(a.out(), "%s　%s\n", term.SingleLine(cmp.Or(d.Identity.Site, "未标站点")), a.diagnosticCommand(cmd, batch, args...))
 	}
-	if page.NextOffset != 0 {
-		fmt.Fprintf(a.out(), "更多候选请用 --batch %s --offset %d 续查。\n", term.SingleLine(batch), page.NextOffset)
-	}
+	args := append([]string{"port", cmd.Flags().Arg(0), port}, flags...)
+	a.moreChoices(cmd, batch, page, append(args, changedArgs(cmd, "limit")...))
 	return reportedStatus("partial")
+}
+
+// Only replay flags belonging to the read. Scope, environment and the
+// publication are bound by diagnosticCommand, never copied from raw argv.
+func changedArgs(cmd *cobra.Command, names ...string) []string {
+	var args []string
+	for _, key := range names {
+		if cmd.Flags().Changed(key) {
+			args = append(args, "--"+key+"="+cmd.Flags().Lookup(key).Value.String())
+		}
+	}
+	return args
+}
+
+func (a *app) moreChoices(cmd *cobra.Command, batch string, page pageMetadata, args []string) {
+	if page.NextOffset > 0 {
+		args = append(args, "--offset", strconv.Itoa(page.NextOffset))
+		fmt.Fprintln(a.out(), "更多候选", a.diagnosticCommand(cmd, batch, args...))
+	}
 }

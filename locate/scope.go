@@ -239,3 +239,26 @@ func (x *Locator) ownedInterface(i *swtele.Interface) bool {
 	}
 	return i.Key() == "vlan"+strconv.Itoa(x.options.VLAN) || i.Switching != nil && i.Switching.PVID.Or(0) == x.options.VLAN
 }
+
+// ConflictingMACs lists the distinct unicast respondents when narrowing an
+// IP by site, VRF and VLAN cannot resolve it. An owner or a second scope
+// instead needs explicit disambiguation. No respondent is selected as owner.
+func (l Location) ConflictingMACs() []string {
+	if l.Confidence != Ambiguous || !l.IP.IsValid() || !l.MAC.IsZero() || len(l.Owners) != 0 || len(l.Bindings) < 2 {
+		return nil
+	}
+	first := l.Bindings[0]
+	var macs []string
+	for _, b := range l.Bindings {
+		if b.IP != l.IP || b.MAC.IsZero() || b.MAC.Multicast() || b.Site != first.Site || vrfKey(b.VRF) != vrfKey(first.VRF) || b.VLAN != first.VLAN {
+			return nil
+		}
+		macs = append(macs, b.MAC.String())
+	}
+	slices.Sort(macs)
+	macs = slices.Compact(macs)
+	if len(macs) < 2 {
+		return nil
+	}
+	return macs
+}

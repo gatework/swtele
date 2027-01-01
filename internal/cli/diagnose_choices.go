@@ -19,6 +19,13 @@ func (a *app) diagnosticChoices(cmd *cobra.Command, d *diagnosticSnapshot, o dia
 	if cmd == nil || d.s == nil || d.result.Batch == "" || o.collect {
 		return nil, nil
 	}
+	if len(d.locations) == 1 && len(d.result.Locations) == 1 && d.result.Locations[0].Batch == d.result.Batch {
+		if args, params := bindingLookup(d.locations[0], o.filter); args != nil {
+			params["batch"] = d.result.Batch
+			a.bindActionScope(cmd, d.s, params)
+			return []string{a.diagnosticCommand(cmd, d.result.Batch, args...)}, []workflow.Action{{Operation: "swtele.locate", Arguments: params}}
+		}
+	}
 	var commands []string
 	var actions []workflow.Action
 	add := func(target string, f locationFilter) {
@@ -114,17 +121,31 @@ func (d *diagnosticSnapshot) narrowerScopes(l located, current locationFilter) [
 // A path's two ends can belong to different sites. Resolve only the ambiguous
 // end first, instead of silently applying its narrower filter to the other.
 func choiceArgs(target string, f locationFilter, o diagnosticOptions) ([]string, map[string]any) {
+	flags, params := locationScopeArgs(f)
 	args := []string{"diag", target}
-	params := map[string]any{"target": target}
+	params["target"] = target
 	if o.Device {
 		args = append(args, "--device")
 		params["device"] = true
 	}
 	for _, item := range []struct{ key, value string }{
-		{"site", f.site}, {"scope", f.scope}, {"vrf", f.vrf}, {"port", o.Port},
-		{"symptom", o.Symptom}, {"compare", o.compare},
+		{"port", o.Port}, {"symptom", o.Symptom}, {"compare", o.compare},
 	} {
 		if item.value != "" && !(item.key == "symptom" && item.value == "auto") {
+			args = append(args, "--"+item.key, item.value)
+			params[item.key] = item.value
+		}
+	}
+	return append(args, flags...), params
+}
+
+func locationScopeArgs(f locationFilter) ([]string, map[string]any) {
+	var args []string
+	params := map[string]any{}
+	for _, item := range []struct{ key, value string }{
+		{"site", f.site}, {"scope", f.scope}, {"vrf", f.vrf},
+	} {
+		if item.value != "" {
 			args = append(args, "--"+item.key, item.value)
 			params[item.key] = item.value
 		}
@@ -134,4 +155,32 @@ func choiceArgs(target string, f locationFilter, o diagnosticOptions) ([]string,
 		params["vlan"] = f.vlan
 	}
 	return args, params
+}
+
+// Compare learning positions in one read. A MAC lookup cannot establish
+// ownership of the original IP, so it must never turn into a diagnosis
+// of one chosen host, or inherit a request to collect new data.
+func bindingLookup(l located, f locationFilter) ([]string, map[string]any) {
+	if l.ScopeAmbiguous || f.at != "" || f.fabric != "" || f.vni != 0 {
+		return nil, nil
+	}
+	macs := l.ConflictingMACs()
+	if len(macs) == 0 {
+		return nil, nil
+	}
+	if len(macs) > 10 {
+		// Bound the command size. The original lookup lists every binding.
+		flags, params := locationScopeArgs(f)
+		params["target"], params["why"] = l.Query, true
+		return append([]string{"locate", l.Query, "--why"}, flags...), params
+	}
+	b := l.Bindings[0]
+	if f.scope == "" {
+		f.site = cmp.Or(f.site, b.Site)
+		f.vrf = cmp.Or(f.vrf, b.VRF, "default")
+	}
+	f.vlan = cmp.Or(f.vlan, b.VLAN)
+	flags, params := locationScopeArgs(f)
+	params["targets"], params["why"] = macs, true
+	return slices.Concat([]string{"locate"}, macs, []string{"--why"}, flags), params
 }

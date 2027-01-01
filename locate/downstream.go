@@ -39,6 +39,10 @@ type forwardWalk struct {
 func (w *forwardWalk) follow(result *Location, d *swtele.Device, port string, window observationWindow) {
 	ref := ledger.MACRef{Device: d, Entry: swtele.MACEntry{Port: port, MAC: w.mac, VLAN: w.vlan}}
 	p, peer, known := w.locator.port(ref)
+	if p.Reason = aggregateConflict(d, p.Interface); p.Reason != "" {
+		result.Candidates = append(result.Candidates, p)
+		return
+	}
 	if w.visited[d] || len(w.visited) >= 32 {
 		p.Reason = "经过设备重复或已达跳数上限"
 		result.Candidates = append(result.Candidates, p)
@@ -73,8 +77,8 @@ func (w *forwardWalk) terminal(result *Location, d *swtele.Device, p Port, known
 	}
 	if p.Role == string(topology.RoleEdge) || known && p.Role == string(topology.RoleInfra) {
 		for _, sample := range portEvidence(d, p.Interface, known) {
-			if _, ok := window.Add(sample, w.skew); ok {
-				p.RoleObservedAt = sample
+			if _, ok := sample.include(window, w.skew); ok {
+				p.RoleObservedAt = sample.at
 				if !slices.ContainsFunc(result.Access, func(existing Port) bool {
 					return existing.Mgmt == p.Mgmt && swtele.InterfaceKey(existing.Interface) == swtele.InterfaceKey(p.Interface)
 				}) {

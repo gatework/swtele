@@ -43,9 +43,6 @@ func (w *withdrawal) removed(e topology.End) (bool, string) {
 	if slices.Contains(w.report.Gaps, "peer_min_links_unknown") {
 		return false, "peer_min_links_unknown"
 	}
-	if gap := w.report.lacpGap(); gap != "" {
-		return false, gap
-	}
 	if slices.Contains(b.Gaps, "min_links_unknown") {
 		return false, "min_links_unknown"
 	}

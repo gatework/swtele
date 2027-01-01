@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/v2/report"
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/gatework/swtele"
 	"github.com/gatework/swtele/locate"
@@ -45,7 +46,7 @@ func (a *app) locateCmd() *cobra.Command {
 			if len(all) == 1 && !o.paged() && (o.format == "table" || o.format == "text") && !a.json {
 				a.printLocation(s, all[0], why)
 				if len(args) == 1 {
-					return a.endpointFollowUp(cmd, s, nil, args...)
+					return a.locationFollowUp(cmd, s, all[0], f, why)
 				}
 				return nil
 			}
@@ -106,6 +107,16 @@ func candidateLines(l locate.Location) []string {
 	return rows
 }
 
+func (a *app) locationFollowUp(cmd *cobra.Command, s *session, l located, f locationFilter, why bool) error {
+	if args, params := bindingLookup(l, f); args != nil {
+		if why && params["target"] != nil {
+			return nil // The current read already includes the complete list of bindings.
+		}
+		return a.followUp(cmd, s, nil, args...)
+	}
+	return a.endpointFollowUp(cmd, s, nil, l.Query)
+}
+
 func (a *app) printLocation(s *session, answer located, why bool) {
 	l := answer.Location
 	w := a.out()
@@ -145,6 +156,15 @@ func (a *app) printLocation(s *session, answer located, why bool) {
 	}
 	for _, candidate := range candidateLines(l) {
 		fmt.Fprintf(w, "  候选：%s\n", candidate)
+	}
+	if len(l.ConflictingMACs()) > 0 {
+		for i, binding := range l.Bindings {
+			if i == 5 && !why {
+				fmt.Fprintln(w, "  更多绑定请用 --why 查看")
+				break
+			}
+			fmt.Fprintf(w, "  ARP 观测　%s　来自 %s　%s\n", binding.MAC, term.SingleLine(binding.Mgmt), term.SingleLine(binding.Interface))
+		}
 	}
 	printGateways(w, l, why)
 	printPath(w, l, why)
